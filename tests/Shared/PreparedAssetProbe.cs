@@ -251,7 +251,9 @@ internal static class PreparedAssetProbe
                 {
                     var query = await ReadFrames(stream, "PBDES", token); var sql = Encoding.UTF8.GetString(query[0]);
                     Require(sql.Contains("pg_catalog.pg_type", StringComparison.Ordinal));
-                    Require(sql.Contains("NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace)", StringComparison.Ordinal));
+                    Require(name == "TypeAttributes"
+                        ? sql.Contains("NOT pg_catalog.pg_is_other_temp_schema(n.oid)", StringComparison.Ordinal)
+                        : sql.Contains("NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace)", StringComparison.Ordinal));
                     Require(!sql.Contains("MiXeD汉%_'", StringComparison.Ordinal));
                     Require(Encoding.UTF8.GetString(query[1]).Contains("MiXeD汉%_'", StringComparison.Ordinal));
                     var fields = UdtSchemaFixtures.Fields(name);
@@ -908,4 +910,3 @@ internal static class PreparedAssetProbe
     internal static byte[] Description(int count, int oid = 25, int size = -1) => Frame('T', Join(Count(count), Join(Enumerable.Range(0, count)
         .Select(i => Join(Encoding.UTF8.GetBytes("c" + i + "\0"), new byte[6], Int32(oid), Count(size), Int32(-1), Count(0))).ToArray())));
 }
-
