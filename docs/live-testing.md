@@ -735,3 +735,14 @@ Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after 
 - Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the `Schemas` SQL-shape assertion moved to the catalog join.
 
 Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
+
+## Catalog-derived column facts in every mode (E106)
+
+`Columns` now serves the MySQL mode: the data type, nullability and default remain the server's own values, while the type limits, radix, interval, UDT, domain, collation, identity and generation facts come from the catalog through the same information_schema helpers the view uses. The MySQL view reports `-1` lengths and omits those columns, and the SQL Server mode lacks the record-taking `_pg_truetypid` helper, so the domain indirection is written out.
+
+- The full LIVE suite is 624 cases on net10.0 with no skips; four new cases read the collection on each mode and two prove identity start/increment/cycle and generated-expression rows on PostgreSQL and MySQL.
+- The parity case now serves 19 of 22 object collections on the MySQL profile; `Functions`, `Procedures` and `ProcedureParameters` stay rejected with the collection and mode named.
+- The SQL Server mode keeps its own `varchar` data type and `sys.varcharbyte` UDT: the view's values are preserved where they exist, and only the previously absent facts are derived.
+- Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the `Columns` SQL-shape assertion moved to the catalog join.
+
+Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
