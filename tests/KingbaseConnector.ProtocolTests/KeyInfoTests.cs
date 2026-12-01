@@ -118,6 +118,39 @@ public sealed class KeyInfoTests
         connection.Close(); await peer.WaitAsync(guard.Token);
     }
 
+    [Fact]
+    public async Task StreamingBatchKeyInfoResolvesEachItemShapeAndDrainsBetweenItems()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token); using var stream = socket.GetStream(); await Initialize(stream, guard.Token);
+            for (var item = 0; item < 2; item++)
+            {
+                await Preflight(stream, guard.Token);
+                await ReadExtended(stream, guard.Token);
+                await stream.WriteAsync(Join(Frame('1'), Frame('2'), Origin(), Row([item == 0 ? "7" : "8"]), Complete(), Ready()), guard.Token);
+            }
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var batch = new KingbaseBatch(connection);
+        batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT id AS alias FROM public.items"));
+        batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT id AS alias FROM public.items"));
+        using var reader = await batch.ExecuteReaderAsync(CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess, guard.Token);
+        var first = Assert.Single(reader.GetColumnSchema());
+        Assert.Equal("items", first.BaseTableName); Assert.Equal("id", first.BaseColumnName); Assert.True(first.IsKey);
+        Assert.True(await reader.ReadAsync(guard.Token)); Assert.Equal(7, reader.GetInt32(0));
+        Assert.False(await reader.ReadAsync(guard.Token));
+        Assert.True(await reader.NextResultAsync(guard.Token));
+        var second = Assert.Single(reader.GetColumnSchema());
+        Assert.Equal("items", second.BaseTableName); Assert.Equal("id", second.BaseColumnName);
+        Assert.True(await reader.ReadAsync(guard.Token)); Assert.Equal(8, reader.GetInt32(0));
+        Assert.False(await reader.ReadAsync(guard.Token));
+        reader.Close(); connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
     [Theory]
     [InlineData("missing")]
     [InlineData("changed-type")]
