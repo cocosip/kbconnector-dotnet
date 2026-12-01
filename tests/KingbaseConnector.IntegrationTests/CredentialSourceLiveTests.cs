@@ -69,6 +69,62 @@ public sealed class CredentialSourceLiveTests
             }
         });
 
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task ReplacedPassfileAppliesToTheNextPhysicalSession(KingbaseCompatibilityMode mode) =>
+        Run(mode, async (settings, token) =>
+        {
+            var password = settings.Password;
+            var directory = Path.Combine(Path.GetTempPath(), "kbc-rotation-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            var previousPassfile = Environment.GetEnvironmentVariable("PGPASSFILE");
+            var previousPassword = Environment.GetEnvironmentVariable("PGPASSWORD");
+            try
+            {
+                var passfile = Path.Combine(directory, "pgpass");
+                var stripped = new KingbaseConnectionStringBuilder(settings.ConnectionString) { Password = string.Empty };
+                await WriteAsync(passfile, Entry(settings, password));
+                Environment.SetEnvironmentVariable("PGPASSFILE", passfile);
+                Environment.SetEnvironmentVariable("PGPASSWORD", null);
+
+                // The first physical session reads the file at startup.
+                await using var first = new KingbaseConnection(stripped.ConnectionString);
+                await first.OpenAsync(token);
+                Assert.Equal(1, await ScalarAsync(first, token));
+
+                // A replaced file applies to the next physical session, and the open session keeps working.
+                await WriteAsync(passfile, Entry(settings, "not-the-password"));
+                var failure = await Assert.ThrowsAsync<KingbaseException>(async () =>
+                {
+                    await using var rotated = new KingbaseConnection(stripped.ConnectionString);
+                    await rotated.OpenAsync(token);
+                });
+                Assert.Equal("28P01", failure.SqlState);
+                Assert.Equal(1, await ScalarAsync(first, token));
+
+                // Restoring the credential restores new logins.
+                await WriteAsync(passfile, Entry(settings, password));
+                await using var restored = new KingbaseConnection(stripped.ConnectionString);
+                await restored.OpenAsync(token);
+                Assert.Equal(1, await ScalarAsync(restored, token));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PGPASSFILE", previousPassfile);
+                Environment.SetEnvironmentVariable("PGPASSWORD", previousPassword);
+                try { Directory.Delete(directory, recursive: true); } catch { }
+            }
+        });
+
+    static async Task WriteAsync(string path, string contents)
+    {
+        await File.WriteAllTextAsync(path, contents);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
     static async Task Run(KingbaseCompatibilityMode mode, Func<KingbaseConnectionStringBuilder, CancellationToken, Task> action)
     {
         var skip = LiveProfile.SkipReason(writes: false);
@@ -108,6 +164,12 @@ public sealed class CredentialSourceLiveTests
     {
         await using var connection = new KingbaseConnection(connectionString);
         await connection.OpenAsync(token);
+        using var command = new KingbaseCommand("SELECT 1", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(token), CultureInfo.InvariantCulture);
+    }
+
+    static async Task<int> ScalarAsync(KingbaseConnection connection, CancellationToken token)
+    {
         using var command = new KingbaseCommand("SELECT 1", connection);
         return Convert.ToInt32(await command.ExecuteScalarAsync(token), CultureInfo.InvariantCulture);
     }
