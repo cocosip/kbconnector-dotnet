@@ -88,12 +88,14 @@ public sealed class UnknownTypeLiveTests
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task ArrayColumnsStayUnsupported(KingbaseCompatibilityMode mode) =>
+    public Task ArrayColumnsDecodeThroughTheirElementCodec(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
             await using var connection = await Open(settings, token);
             await using var command = new KingbaseCommand("SELECT '{1,2}'::pg_catalog._int4", connection);
-            await Assert.ThrowsAsync<NotSupportedException>(() => command.ExecuteReaderAsync(token));
+            await using var reader = await command.ExecuteReaderAsync(token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(reader.GetValue(0)));
         });
 
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)

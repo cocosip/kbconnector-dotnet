@@ -673,7 +673,7 @@ public sealed class LiveProfileTests
         await Scalar(connection, "CREATE TEMP TABLE kb_live_batch_count (id int)", token);
         await Scalar(connection, "INSERT INTO kb_live_batch_count VALUES (0)", token);
         using var batch = connection.CreateBatch();
-        batch.BatchCommands.Add(new("UPDATE kb_live_batch_count SET id=id+1 RETURNING ARRAY[id]"));
+        batch.BatchCommands.Add(new("UPDATE kb_live_batch_count SET id=id+1 RETURNING ROW(id)"));
         batch.BatchCommands.Add(new("UPDATE kb_live_batch_count SET id=id+100"));
         await Assert.ThrowsAsync<NotSupportedException>(() => batch.ExecuteNonQueryAsync(token));
         Assert.Equal(0, batch.FailedCommandIndex); Assert.Equal(1, batch.BatchCommands[0].RecordsAffected);

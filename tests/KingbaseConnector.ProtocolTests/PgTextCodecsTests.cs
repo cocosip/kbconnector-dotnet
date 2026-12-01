@@ -337,6 +337,11 @@ public sealed class PgTextCodecsTests
     }
     static IEnumerable<PgTypeDescription> Descriptions(uint first) => Types.Select((type, i) =>
         new PgTypeDescription(first + (uint)i, 90, type.Name, type.Size, 'b', 'U', 0, 0, 0, -1));
+    internal static async Task<PgTypeCatalog> LoadCatalog(IEnumerable<PgTypeDescription> descriptions)
+    {
+        using var session = Session(new QueryStream(PgTestPeer.Catalog(descriptions)));
+        return await PgTypeCatalog.LoadAsync(session, Identity());
+    }
     internal static async Task<PgTypeCatalog> LoadCatalog(uint first = 7000, Func<PgTypeDescription, PgTypeDescription>? change = null)
     {
         using var session = Session(new QueryStream(PgTestPeer.Catalog(Descriptions(first).Select(type => change?.Invoke(type) ?? type))));

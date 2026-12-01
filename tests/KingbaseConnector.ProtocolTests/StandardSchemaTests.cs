@@ -271,7 +271,8 @@ public sealed class StandardSchemaTests
         Assert.True(KingbaseProductVersion.TryParse("KingbaseES V009R001C001B0001", out var version));
         var catalog = await PgTypeCatalog.LoadAsync(session, new(version!, "14", KingbaseCompatibilityMode.PostgreSql, KingbaseCompatibilityMode.PostgreSql, null, null));
         using var table = KingbaseSchema.Create("DataTypes", version!, catalog);
-        Assert.Equal(kind == "valid" ? 7 : 6, table.Rows.Count);
+        // An array type now has a CLR mapping, so the collection reports it like any other mapped type.
+        Assert.Equal(kind is "valid" or "array" ? 7 : 6, table.Rows.Count);
         if (kind == "valid") Assert.Equal(uint.MaxValue, Assert.Single(table.Rows.Cast<DataRow>(), row => (string)row["TypeName"] == "xml")["TypeOid"]);
     }
 
