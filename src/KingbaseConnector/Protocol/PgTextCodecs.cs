@@ -64,6 +64,7 @@ internal sealed class PgTextCodecs
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Decode(name, text, dateStyle, provider: false);
         switch (name)
         {
+            case "array": return DecodeArray(oid, text);
             case "bool": return text switch { "t" => true, "f" => false, _ => throw InvalidText() };
             case "sqlserver_bit": return text switch { "1" => true, "0" => false, _ => throw InvalidText() };
             case "bit":
@@ -133,6 +134,7 @@ internal sealed class PgTextCodecs
     {
         var (name, clrType) = Resolve(oid);
         if (value is null || value is DBNull) return null;
+        if (name == "array") return EncodeArray(oid, value);
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Encode(name, value);
         if (name == "int16" && value is BigInteger wide) { ValidateWide(wide); return wide.ToString(CultureInfo.InvariantCulture); }
         if (name == "int16" && value is ulong unsignedWide) return ((BigInteger)unsignedWide).ToString(CultureInfo.InvariantCulture);
@@ -203,7 +205,14 @@ internal sealed class PgTextCodecs
     {
         // Array types are identified by their catalog category: KingbaseES reports pg_catalog.name with element type "char",
         // so a nonzero typelem alone does not mean the type is an array.
-        if (!_catalog.ByOid.TryGetValue(oid, out var type) || type.Category == 'A') throw Unsupported();
+        if (!_catalog.ByOid.TryGetValue(oid, out var type)) throw Unsupported();
+        // An array keeps the element's codec, and its CLR type is the element's one-dimensional array.
+        if (type.Category == 'A')
+        {
+            if (type.ElementTypeOid == 0 || type.ElementTypeOid == oid) throw Unsupported();
+            var element = Resolve(type.ElementTypeOid).ClrType;
+            return ("array", element.MakeArrayType());
+        }
         // Functions such as pg_sleep expose a void result whose text form is the empty string.
         if (type.Kind == 'p' && (type.Name == "void" || oid == VoidOid)) return ("text", typeof(string));
         if (!Supported(type)) throw Unsupported();
@@ -258,6 +267,87 @@ internal sealed class PgTextCodecs
         };
         if (type.Size != size) throw Unsupported();
         return (codec, clrType);
+    }
+
+    // PG array text: {a,"b c",NULL}. A nested brace would be a multi-dimensional value, which one CLR array cannot hold.
+    object DecodeArray(uint oid, string text)
+    {
+        var elementOid = _catalog.ByOid[oid].ElementTypeOid;
+        var fields = SplitArray(text);
+        var element = Resolve(elementOid).ClrType;
+        var values = Array.CreateInstance(element, fields.Length);
+        for (var i = 0; i < fields.Length; i++)
+        {
+            if (fields[i] is not { } field)
+            {
+                if (element.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
+                continue;
+            }
+            values.SetValue(Decode(elementOid, field), i);
+        }
+        return values;
+    }
+
+    string EncodeArray(uint oid, object value)
+    {
+        if (value is not Array array || array.Rank != 1) throw Unsupported();
+        var elementOid = _catalog.ByOid[oid].ElementTypeOid;
+        var parts = new string[array.Length];
+        for (var i = 0; i < array.Length; i++)
+        {
+            var item = array.GetValue(i);
+            if (item is null or DBNull) { parts[i] = "NULL"; continue; }
+            var element = Encode(elementOid, item) ?? throw Unsupported();
+            var quoted = new StringBuilder(element.Length + 2).Append('"');
+            foreach (var c in element)
+            {
+                if (c is '"' or '\\') quoted.Append('\\');
+                quoted.Append(c);
+            }
+            parts[i] = quoted.Append('"').ToString();
+        }
+        var text = "{" + string.Join(",", parts) + "}";
+        ValidateText(text);
+        return text;
+    }
+
+    static string?[] SplitArray(string text)
+    {
+        if (text.Length < 2 || text[0] != '{' || text[text.Length - 1] != '}') throw InvalidText();
+        if (text.Length == 2) return [];
+        var fields = new List<string?>();
+        var current = new StringBuilder();
+        var quoted = false;
+        var wasQuoted = false;
+        for (var i = 1; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (quoted)
+            {
+                if (c == '\\')
+                {
+                    if (++i >= text.Length) throw InvalidText();
+                    current.Append(text[i]);
+                }
+                else if (c == '"') quoted = false;
+                else current.Append(c);
+                continue;
+            }
+            switch (c)
+            {
+                case '"': quoted = true; wasQuoted = true; continue;
+                case '{': throw new NotSupportedException("A multi-dimensional array value is unsupported.");
+                case ',':
+                case '}':
+                    fields.Add(wasQuoted ? current.ToString() : current.Length == 0 || current.ToString() == "NULL" ? null : current.ToString());
+                    current.Clear();
+                    wasQuoted = false;
+                    if (c == '}') { if (i != text.Length - 1) throw InvalidText(); return fields.ToArray(); }
+                    continue;
+                default: current.Append(c); continue;
+            }
+        }
+        throw InvalidText();
     }
 
     bool Supported(PgTypeDescription type) => type.Kind switch

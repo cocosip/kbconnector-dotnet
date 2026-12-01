@@ -30,6 +30,14 @@ internal static class KingbaseParameterTypes
         _ => null
     };
 
+    // An array binds as its element's array type; the element is inferred from the CLR array element type.
+    internal static KingbaseDbType? InferElement(Type element) =>
+        element == typeof(string) ? KingbaseDbType.Text
+        : element == typeof(byte[]) ? KingbaseDbType.Bytea
+        : element == typeof(Guid) ? KingbaseDbType.Uuid
+        : element == typeof(DateTime) ? KingbaseDbType.Timestamp
+        : element.IsValueType ? Infer(Activator.CreateInstance(element)) : null;
+
     internal static string Name(KingbaseDbType type) => type switch
     {
         KingbaseDbType.Boolean => "bool", KingbaseDbType.Smallint => "int2", KingbaseDbType.Integer => "int4",

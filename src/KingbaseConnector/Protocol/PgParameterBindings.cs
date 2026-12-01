@@ -75,8 +75,19 @@ internal sealed class PgParameterBindings
         PgTypeDescription? selected = null;
         if (p.DataTypeName is { } explicitName)
         {
-            var key = explicitName.IndexOf('.') < 0 ? "pg_catalog." + explicitName : explicitName;
-            if (!catalog.ByName.TryGetValue(key, out selected)) throw KingbaseParameterTypes.Unsupported();
+            if (explicitName.EndsWith("[]", StringComparison.Ordinal))
+            {
+                // The catalog stores an array under its element, so the explicit "elem[]" form resolves the element first.
+                var elementName = explicitName.Substring(0, explicitName.Length - 2);
+                var elementKey = elementName.IndexOf('.') < 0 ? "pg_catalog." + elementName : elementName;
+                if (!catalog.ByName.TryGetValue(elementKey, out var elementType) ||
+                    !catalog.ByElement.TryGetValue(elementType.Oid, out selected)) throw KingbaseParameterTypes.Unsupported();
+            }
+            else
+            {
+                var key = explicitName.IndexOf('.') < 0 ? "pg_catalog." + explicitName : explicitName;
+                if (!catalog.ByName.TryGetValue(key, out selected)) throw KingbaseParameterTypes.Unsupported();
+            }
         }
         if (p.ExplicitProviderType is { } provider)
         {
@@ -96,10 +107,21 @@ internal sealed class PgParameterBindings
             }
             else selected = Lookup(KingbaseParameterTypes.FromDbType(dbType), catalog);
         }
+        // byte[] is an Array but its codec is bytea, so only other one-dimensional arrays infer an element type.
+        if (selected is null && p.Value is Array array && array is not byte[] && array.Rank == 1 && array.GetType().GetElementType() is { } element)
+            selected = LookupArray(element, catalog);
         if (selected is not null) return selected;
         if (p.Value is null or DBNull) throw new ArgumentException("SQL NULL requires an explicit parameter type.");
         var inferred = KingbaseParameterTypes.Infer(p.Value) ?? throw KingbaseParameterTypes.Unsupported();
         return Lookup(inferred, catalog);
+    }
+
+    static PgTypeDescription LookupArray(Type element, PgTypeCatalog catalog)
+    {
+        var elementType = KingbaseParameterTypes.InferElement(element) is { } inferred ? Lookup(inferred, catalog) : null;
+        if (elementType is null || !catalog.ByElement.TryGetValue(elementType.Oid, out var arrayType))
+            throw KingbaseParameterTypes.Unsupported();
+        return arrayType;
     }
 
     static PgTypeDescription Lookup(KingbaseDbType provider, PgTypeCatalog catalog)

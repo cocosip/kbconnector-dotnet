@@ -43,10 +43,15 @@ internal sealed class PgTypeCatalog
     {
         ByOid = new ReadOnlyDictionary<uint, PgTypeDescription>(byOid);
         ByName = new ReadOnlyDictionary<string, PgTypeDescription>(byName);
+        var byElement = new Dictionary<uint, PgTypeDescription>();
+        foreach (var type in byOid.Values)
+            if (type.Category == 'A' && type.ElementTypeOid != 0 && !byElement.ContainsKey(type.ElementTypeOid)) byElement.Add(type.ElementTypeOid, type);
+        ByElement = new ReadOnlyDictionary<uint, PgTypeDescription>(byElement);
     }
 
     internal IReadOnlyDictionary<uint, PgTypeDescription> ByOid { get; }
     internal IReadOnlyDictionary<string, PgTypeDescription> ByName { get; }
+    internal IReadOnlyDictionary<uint, PgTypeDescription> ByElement { get; }
 
     // The initialization owner holds this session exclusively, as for identity probing.
     internal static async Task<PgTypeCatalog> LoadAsync(PgQuerySession session, PgIdentityResult identity,
