@@ -28,7 +28,7 @@ internal static class PgFrontendMessages
         {
             new("user", username), new("database", database), new("client_encoding", "UTF8")
         };
-        if (applicationName.Length != 0) pairs.Add(new("application_name", applicationName));
+        if (applicationName.Length != 0) pairs.Add(new("application_name", ClipBytes(applicationName, ApplicationNameLimit)));
         if (searchPath.Length != 0) pairs.Add(new("search_path", searchPath));
         if (timezone.Length != 0) pairs.Add(new("TimeZone", timezone));
         var length = 9L;
@@ -74,6 +74,21 @@ internal static class PgFrontendMessages
         return textLength;
     }
     internal static byte[] Terminate() => new byte[] { (byte)'X', 0, 0, 0, 4 };
+
+    // application_name is a NAMEDATALEN-bound server name, so it is clipped before the message is built.
+    internal const int ApplicationNameLimit = 63;
+
+    /// <summary>Clips UTF-8 text to a byte limit without splitting a character.</summary>
+    internal static string ClipBytes(string text, int limit)
+    {
+        byte[] bytes;
+        try { bytes = PgBinary.Utf8.GetBytes(text); }
+        catch (EncoderFallbackException) { throw new ArgumentException("PG text must contain valid Unicode."); }
+        if (bytes.Length <= limit) return text;
+        var length = limit;
+        while (length > 0 && (bytes[length] & 0xC0) == 0x80) length--;
+        return PgBinary.Utf8.GetString(bytes, 0, length);
+    }
 
     internal static int CStringLength(string text)
     {
