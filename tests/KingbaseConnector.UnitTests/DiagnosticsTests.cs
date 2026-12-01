@@ -31,20 +31,30 @@ public sealed class DiagnosticsTests
         KingbaseConnectorEventSource.Log.CommandStarted(9, "scalar");
         KingbaseConnectorEventSource.Log.CommandFinished(9, "scalar", 12, 1, "23505");
         KingbaseConnectorEventSource.Log.PoolDisposed(3);
+        KingbaseConnectorEventSource.Log.TransactionStarted(11, "READ COMMITTED", readOnly: true);
+        KingbaseConnectorEventSource.Log.TransactionEnded(11, "commit");
 
+        var expected = new (string Name, object?[] Payload)[]
+        {
+            ("ConnectionOpened", [7, "PostgreSql", true]),
+            ("PoolRented", [3, 2, 1]),
+            ("PoolReturned", [3, 2, 2]),
+            ("ConnectionClosed", [7]),
+            ("ConnectionBroken", [8]),
+            ("PoolCreated", [3, 8]),
+            ("CommandStarted", [9, "scalar"]),
+            ("CommandFinished", [9, "scalar", 12L, 1, "23505"]),
+            ("PoolDisposed", [3]),
+            ("TransactionStarted", [11, "READ COMMITTED", true]),
+            ("TransactionEnded", [11, "commit"]),
+        };
+        // Other test collections emit into the same process-wide source, so the assertion is an ordered subsequence.
         lock (capture.Events)
         {
-            Assert.Equal(new[] { "ConnectionOpened", "PoolRented", "PoolReturned", "ConnectionClosed", "ConnectionBroken", "PoolCreated", "CommandStarted", "CommandFinished", "PoolDisposed" },
-                capture.Events.Select(e => e.EventName).ToArray());
-            Assert.Equal(new object?[] { 7, "PostgreSql", true }, capture.Events[0].Payload!.ToArray());
-            Assert.Equal(new object?[] { 3, 2, 1 }, capture.Events[1].Payload!.ToArray());
-            Assert.Equal(new object?[] { 3, 2, 2 }, capture.Events[2].Payload!.ToArray());
-            Assert.Equal(new object?[] { 7 }, capture.Events[3].Payload!.ToArray());
-            Assert.Equal(new object?[] { 8 }, capture.Events[4].Payload!.ToArray());
-            Assert.Equal(new object?[] { 3, 8 }, capture.Events[5].Payload!.ToArray());
-            Assert.Equal(new object?[] { 9, "scalar" }, capture.Events[6].Payload!.ToArray());
-            Assert.Equal(new object?[] { 9, "scalar", 12L, 1, "23505" }, capture.Events[7].Payload!.ToArray());
-            Assert.Equal(new object?[] { 3 }, capture.Events[8].Payload!.ToArray());
+            var index = 0;
+            foreach (var item in capture.Events)
+                if (index < expected.Length && item.EventName == expected[index].Name && item.Payload!.SequenceEqual(expected[index].Payload)) index++;
+            Assert.Equal(expected.Length, index);
         }
     }
 
