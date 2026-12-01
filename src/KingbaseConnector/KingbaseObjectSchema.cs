@@ -41,7 +41,7 @@ internal static class KingbaseObjectSchema
                 Text("COLLATION_CATALOG"), Text("COLLATION_SCHEMA"), Text("COLLATION_NAME"),
                 Flag("IS_IDENTITY"), Text("IDENTITY_GENERATION"), LongNumber("IDENTITY_START"), LongNumber("IDENTITY_INCREMENT"),
                 LongNumber("IDENTITY_MAXIMUM"), LongNumber("IDENTITY_MINIMUM"), Flag("IDENTITY_CYCLE", false),
-                Text("IS_GENERATED", true), Text("GENERATION_EXPRESSION")]),
+                Text("IS_GENERATED", true), Text("GENERATION_EXPRESSION")], ColumnsSource()),
         KingbaseGenerationSchema.Sequences,
         .. KingbaseRelationalSchema.All,
         .. KingbaseDirectorySchema.All,
@@ -71,6 +71,60 @@ internal static class KingbaseObjectSchema
         command.CommandText = "SELECT " + projection + " FROM " + definition.Source +
             (predicates.Count == 0 ? "" : " WHERE " + string.Join(" AND ", predicates)) + " ORDER BY " + string.Join(", ", order);
         return command;
+    }
+
+    // The MySQL mode's columns view reports -1 lengths and omits the UDT, interval, radix, identity and generation
+    // columns, so those facts come from the catalog exactly as the information_schema view derives them, while the data
+    // type, nullability and default stay the server's own values. The domain indirection is written out because SQL
+    // Server mode lacks the record-taking _pg_truetypid/_pg_truetypmod helpers.
+    static string ColumnsSource()
+    {
+        const string type = "CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE a.atttypid END";
+        const string mod = "CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typtypmod ELSE a.atttypmod END";
+        const string domain = "CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN ";
+        return "(SELECT i.table_catalog, i.table_schema, i.table_name, i.column_name, i.ordinal_position, " +
+            "i.column_default, i.is_nullable, i.data_type, " +
+            "information_schema._pg_char_max_length(" + type + ", " + mod + ") AS character_maximum_length, " +
+            "information_schema._pg_char_octet_length(" + type + ", " + mod + ") AS character_octet_length, " +
+            "information_schema._pg_numeric_precision(" + type + ", " + mod + ") AS numeric_precision, " +
+            "information_schema._pg_numeric_precision_radix(" + type + ", " + mod + ") AS numeric_precision_radix, " +
+            "information_schema._pg_numeric_scale(" + type + ", " + mod + ") AS numeric_scale, " +
+            "information_schema._pg_datetime_precision(" + type + ", " + mod + ") AS datetime_precision, " +
+            "information_schema._pg_interval_type(" + type + ", " + mod + ") AS interval_type, " +
+            "NULL::pg_catalog.int4 AS interval_precision, " +
+            "CASE WHEN co.oid IS NOT NULL THEN pg_catalog.current_database() END AS collation_catalog, " +
+            "nco.nspname AS collation_schema, co.collname AS collation_name, " +
+            domain + "pg_catalog.current_database() END AS domain_catalog, " +
+            domain + "nt.nspname END AS domain_schema, " + domain + "t.typname END AS domain_name, " +
+            "pg_catalog.current_database() AS udt_catalog, COALESCE(nbt.nspname, nt.nspname) AS udt_schema, " +
+            "COALESCE(bt.typname, t.typname) AS udt_name, " +
+            "CASE WHEN a.attidentity OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" THEN 'YES' ELSE 'NO' END AS is_identity, " +
+            "CASE a.attidentity WHEN 'a'::pg_catalog.\"char\" THEN 'ALWAYS' WHEN 'd'::pg_catalog.\"char\" THEN 'BY DEFAULT' " +
+            "END AS identity_generation, " +
+            "seq.seqstart AS identity_start, seq.seqincrement AS identity_increment, seq.seqmax AS identity_maximum, " +
+            "seq.seqmin AS identity_minimum, CASE WHEN seq.seqcycle THEN 'YES' ELSE 'NO' END AS identity_cycle, " +
+            "CASE WHEN a.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" THEN 'ALWAYS' ELSE 'NEVER' END AS is_generated, " +
+            "CASE WHEN a.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" " +
+            "THEN pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) END AS generation_expression " +
+            "FROM information_schema.columns i " +
+            "JOIN pg_catalog.pg_namespace n ON n.nspname::pg_catalog.text COLLATE pg_catalog.\"C\" " +
+            "OPERATOR(pg_catalog.=) i.table_schema::pg_catalog.text " +
+            "JOIN pg_catalog.pg_class c ON c.relname::pg_catalog.text COLLATE pg_catalog.\"C\" " +
+            "OPERATOR(pg_catalog.=) i.table_name::pg_catalog.text AND c.relnamespace OPERATOR(pg_catalog.=) n.oid " +
+            "JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND " +
+            "a.attname::pg_catalog.text COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) i.column_name::pg_catalog.text " +
+            "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid OPERATOR(pg_catalog.=) ad.adrelid AND a.attnum OPERATOR(pg_catalog.=) ad.adnum " +
+            "JOIN pg_catalog.pg_type t ON a.atttypid OPERATOR(pg_catalog.=) t.oid " +
+            "JOIN pg_catalog.pg_namespace nt ON t.typnamespace OPERATOR(pg_catalog.=) nt.oid " +
+            "LEFT JOIN (pg_catalog.pg_type bt JOIN pg_catalog.pg_namespace nbt ON bt.typnamespace OPERATOR(pg_catalog.=) nbt.oid) " +
+            "ON t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typbasetype OPERATOR(pg_catalog.=) bt.oid " +
+            "LEFT JOIN (pg_catalog.pg_collation co JOIN pg_catalog.pg_namespace nco ON co.collnamespace OPERATOR(pg_catalog.=) nco.oid) " +
+            "ON a.attcollation OPERATOR(pg_catalog.=) co.oid AND (nco.nspname OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.name " +
+            "OR co.collname OPERATOR(pg_catalog.<>) 'default'::pg_catalog.name) " +
+            "LEFT JOIN (pg_catalog.pg_depend dep JOIN pg_catalog.pg_sequence seq ON dep.classid OPERATOR(pg_catalog.=) '_rel'::pg_catalog.regclass::pg_catalog.oid " +
+            "AND dep.objid OPERATOR(pg_catalog.=) seq.seqrelid AND dep.deptype OPERATOR(pg_catalog.=) 'i'::pg_catalog.\"char\") " +
+            "ON dep.refclassid OPERATOR(pg_catalog.=) '_rel'::pg_catalog.regclass::pg_catalog.oid AND dep.refobjid OPERATOR(pg_catalog.=) c.oid " +
+            "AND dep.refobjsubid OPERATOR(pg_catalog.=) a.attnum) AS columns";
     }
 
     static string WireType(Type type) => type == typeof(int) ? "int4" : type == typeof(long) ? "int8" : "text";

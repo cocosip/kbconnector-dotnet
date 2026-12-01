@@ -62,14 +62,14 @@ public sealed partial class KingbaseConnection
         catch { table?.Dispose(); throw; }
     }
 
-    // MySQL mode emulates a MySQL information_schema: its columns/routines/parameters views omit the UDT, interval,
-    // radix, identity and generation columns those projections read. SQL Server mode quotes identifiers with brackets
-    // and has no information_schema.attributes, so only TypeAttributes stays gated there.
+    // MySQL mode emulates a MySQL information_schema: its routines/parameters views omit the UDT, interval, radix and
+    // default columns those projections read. SQL Server mode quotes identifiers with brackets and has no
+    // information_schema.attributes, so only TypeAttributes stays gated there.
     static bool ObjectCollectionSupported(KingbaseCompatibilityMode mode, string name) => mode switch
     {
         KingbaseCompatibilityMode.PostgreSql or KingbaseCompatibilityMode.Oracle => true,
         KingbaseCompatibilityMode.SqlServer => name != "TypeAttributes",
-        KingbaseCompatibilityMode.MySql => name is not ("Columns" or "Functions" or "Procedures" or "ProcedureParameters"),
+        KingbaseCompatibilityMode.MySql => name is not ("Functions" or "Procedures" or "ProcedureParameters"),
         _ => false
     };
 }
