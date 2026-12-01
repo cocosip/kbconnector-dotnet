@@ -725,3 +725,13 @@ E104 serves every SQL Server object collection except `TypeAttributes`, and pins
 - The 1,024-row exchange bound still applies, so the parity cases keep their bounded filters; an unrestricted `Columns` read exceeds it by design and retires the session.
 
 Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after three SQL-shape assertions moved from the subscript text to the unnest text. The full LIVE suite is 614 cases on net10.0 with no skips. Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
+
+## Catalog-owned schema owner in every mode (E105)
+
+`Schemas` now reads each schema's owner from its catalog row (`pg_namespace` joined by name), so the collection is served in MySQL mode, whose `information_schema.schemata` has no `schema_owner` column. The join is by exact name with the C collation, and the value is identical to the information_schema owner in every mode.
+
+- The full LIVE suite is 618 cases on net10.0 with no skips; four new cases read `pg_catalog`'s owner in each mode and assert a non-empty owner, which can only come from the catalog in MySQL mode.
+- The parity case now serves 18 of 22 object collections on the MySQL profile; `Columns`, `Functions`, `Procedures` and `ProcedureParameters` stay rejected with the collection and mode named because the emulated views omit the UDT, interval, radix, identity and generation columns those projections read.
+- Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the `Schemas` SQL-shape assertion moved to the catalog join.
+
+Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
