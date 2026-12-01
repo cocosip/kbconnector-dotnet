@@ -9,6 +9,7 @@ internal sealed class PgTextCodecs
 {
     /// <summary>The PostgreSQL catalog OID of the void pseudo-type.</summary>
     internal const uint VoidOid = 2278;
+    internal const uint RecordOid = 2249;
     const int MaxTextBytes = 1024 * 1024;
     readonly PgTypeCatalog _catalog;
 
@@ -65,6 +66,7 @@ internal sealed class PgTextCodecs
         switch (name)
         {
             case "array": return DecodeArray(oid, text);
+            case "record": return SplitComposite(text);
             case "bool": return text switch { "t" => true, "f" => false, _ => throw InvalidText() };
             case "sqlserver_bit": return text switch { "1" => true, "0" => false, _ => throw InvalidText() };
             case "bit":
@@ -135,6 +137,7 @@ internal sealed class PgTextCodecs
         var (name, clrType) = Resolve(oid);
         if (value is null || value is DBNull) return null;
         if (name == "array") return EncodeArray(oid, value);
+        if (name == "record") throw new NotSupportedException("A record value is read-only; the catalog carries no declared attributes here.");
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Encode(name, value);
         if (name == "int16" && value is BigInteger wide) { ValidateWide(wide); return wide.ToString(CultureInfo.InvariantCulture); }
         if (name == "int16" && value is ulong unsignedWide) return ((BigInteger)unsignedWide).ToString(CultureInfo.InvariantCulture);
@@ -215,6 +218,8 @@ internal sealed class PgTextCodecs
         }
         // Functions such as pg_sleep expose a void result whose text form is the empty string.
         if (type.Kind == 'p' && (type.Name == "void" || oid == VoidOid)) return ("text", typeof(string));
+        // An anonymous record exposes field texts; a declared composite carries no catalogued attributes here.
+        if (type.Kind == 'p' && (type.Name == "record" || oid == RecordOid)) return ("record", typeof(string[]));
         if (!Supported(type)) throw Unsupported();
         // Enum and SET values are their server text form; the server owns the label vocabulary, including empty labels.
         if (type.Kind is 'e' or 's') return ("text", typeof(string));
@@ -343,6 +348,45 @@ internal sealed class PgTextCodecs
                     current.Clear();
                     wasQuoted = false;
                     if (c == '}') { if (i != text.Length - 1) throw InvalidText(); return fields.ToArray(); }
+                    continue;
+                default: current.Append(c); continue;
+            }
+        }
+        throw InvalidText();
+    }
+
+    // PG composite text: (1,"a b",). A quoted field keeps its text; an empty unquoted field is NULL.
+    static string?[] SplitComposite(string text)
+    {
+        if (text.Length < 2 || text[0] != '(' || text[text.Length - 1] != ')') throw InvalidText();
+        if (text.Length == 2) return [];
+        var fields = new List<string?>();
+        var current = new StringBuilder();
+        var quoted = false;
+        var wasQuoted = false;
+        for (var i = 1; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (quoted)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '"') { current.Append('"'); i++; }
+                    else quoted = false;
+                }
+                else if (c == '\\' && i + 1 < text.Length) current.Append(text[++i]);
+                else current.Append(c);
+                continue;
+            }
+            switch (c)
+            {
+                case '"': quoted = true; wasQuoted = true; continue;
+                case ',':
+                case ')':
+                    fields.Add(wasQuoted ? current.ToString() : current.Length == 0 ? null : current.ToString());
+                    current.Clear();
+                    wasQuoted = false;
+                    if (c == ')') { if (i != text.Length - 1) throw InvalidText(); return fields.ToArray(); }
                     continue;
                 default: current.Append(c); continue;
             }
