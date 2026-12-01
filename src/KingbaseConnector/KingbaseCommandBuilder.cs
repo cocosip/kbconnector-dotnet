@@ -16,6 +16,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     DataTable? _refreshSnapshot;
     bool _namesGenerated;
     bool _refreshNames;
+    bool _only;
     public KingbaseCommandBuilder() { }
     public KingbaseCommandBuilder(KingbaseDataAdapter? adapter) => DataAdapter = adapter;
     public new KingbaseDataAdapter? DataAdapter { get => (KingbaseDataAdapter?)base.DataAdapter; set => base.DataAdapter = value; }
@@ -55,10 +56,10 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     static string EscapeIdentifier(string value) => value.Replace("\\", "\\005c").Replace("\"", "\\0022");
     public new KingbaseCommand GetInsertCommand() => (KingbaseCommand)base.GetInsertCommand();
     public new KingbaseCommand GetInsertCommand(bool useColumnsForParameterNames) => (KingbaseCommand)base.GetInsertCommand(useColumnsForParameterNames);
-    public new KingbaseCommand GetUpdateCommand() => (KingbaseCommand)base.GetUpdateCommand();
-    public new KingbaseCommand GetUpdateCommand(bool useColumnsForParameterNames) => (KingbaseCommand)base.GetUpdateCommand(useColumnsForParameterNames);
-    public new KingbaseCommand GetDeleteCommand() => (KingbaseCommand)base.GetDeleteCommand();
-    public new KingbaseCommand GetDeleteCommand(bool useColumnsForParameterNames) => (KingbaseCommand)base.GetDeleteCommand(useColumnsForParameterNames);
+    public new KingbaseCommand GetUpdateCommand() => RestrictOnly((KingbaseCommand)base.GetUpdateCommand());
+    public new KingbaseCommand GetUpdateCommand(bool useColumnsForParameterNames) => RestrictOnly((KingbaseCommand)base.GetUpdateCommand(useColumnsForParameterNames));
+    public new KingbaseCommand GetDeleteCommand() => RestrictOnly((KingbaseCommand)base.GetDeleteCommand());
+    public new KingbaseCommand GetDeleteCommand(bool useColumnsForParameterNames) => RestrictOnly((KingbaseCommand)base.GetDeleteCommand(useColumnsForParameterNames));
     public override void RefreshSchema()
     {
         base.RefreshSchema();
@@ -97,8 +98,8 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     {
         if (_refreshSnapshot is { } snapshot) return snapshot;
         var schema = base.GetSchemaTable(sourceCommand) ?? throw new InvalidOperationException("Command generation requires column metadata.");
-        if (PgDirectProjection.Parse(sourceCommand.CommandText)?.Only == true)
-        { schema.Dispose(); throw new NotSupportedException("Command generation for ONLY projections is not implemented."); }
+        // An ONLY projection keeps generated UPDATE/DELETE on the named relation instead of its inheritance children.
+        _only = PgDirectProjection.Parse(sourceCommand.CommandText)?.Only == true;
         var origins = new HashSet<(uint, short)>();
         schema.Columns.Add(SchemaTableColumn.IsLong, typeof(bool));
         foreach (DataRow row in schema.Rows)
@@ -122,11 +123,27 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         }
         return schema;
     }
+    // The BCL quotes the resolved relation itself, so ONLY is inserted between the verb and the target.
+    KingbaseCommand RestrictOnly(KingbaseCommand command)
+    {
+        if (!_only) return command;
+        const string update = "UPDATE ", delete = "DELETE FROM ";
+        var text = command.CommandText;
+        if (text.StartsWith("UPDATE ONLY ", StringComparison.Ordinal) || text.StartsWith("DELETE FROM ONLY ", StringComparison.Ordinal)) return command;
+        if (text.StartsWith(update, StringComparison.Ordinal)) command.CommandText = update + "ONLY " + text.Substring(update.Length);
+        else if (text.StartsWith(delete, StringComparison.Ordinal)) command.CommandText = delete + "ONLY " + text.Substring(delete.Length);
+        return command;
+    }
     protected override void SetRowUpdatingHandler(DbDataAdapter adapter)
     {
         if (adapter is not KingbaseDataAdapter target) throw new ArgumentException("The command builder requires a KingbaseDataAdapter.", nameof(adapter));
         if (ReferenceEquals(adapter, base.DataAdapter)) target.RowUpdating -= HandleRowUpdating;
         else target.RowUpdating += HandleRowUpdating;
     }
-    void HandleRowUpdating(object? sender, KingbaseRowUpdatingEventArgs args) => RowUpdatingHandler(args);
+    // The BCL rebuilds the statement during row updating, so the adapter path needs the same restriction here.
+    void HandleRowUpdating(object? sender, KingbaseRowUpdatingEventArgs args)
+    {
+        RowUpdatingHandler(args);
+        if (args.Command is { } command) RestrictOnly(command);
+    }
 }
