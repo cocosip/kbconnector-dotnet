@@ -30,6 +30,7 @@ public sealed partial class KingbaseCommand : DbCommand
     bool _designTimeVisible = true;
     bool _executing;
     bool _streamingPublished;
+    bool _procedureCall;
     bool _disposed;
     CancellationTokenSource? _cancel;
     PgPreparedStatement? _prepared;
@@ -42,7 +43,7 @@ public sealed partial class KingbaseCommand : DbCommand
 #if !NETSTANDARD2_0
     [AllowNull]
 #endif
-    public override string CommandText { get { lock (_sync) return _text; } set { lock (_sync) { EnsureEditable(); if (_text != (value ?? "")) _prepared = null; _text = value ?? ""; } } }
+    public override string CommandText { get { lock (_sync) return _text; } set { lock (_sync) { EnsureEditable(); if (_text != (value ?? "")) { _prepared = null; _procedureCall = false; } _text = value ?? ""; } } }
     public override int CommandTimeout
     {
         get { lock (_sync) return _timeout ?? _connection?.DefaultCommandTimeout ?? 30; }
@@ -51,7 +52,7 @@ public sealed partial class KingbaseCommand : DbCommand
     public override CommandType CommandType
     {
         get { lock (_sync) return _type; }
-        set { lock (_sync) { EnsureEditable(); if (!Enum.IsDefined(typeof(CommandType), value)) throw new ArgumentOutOfRangeException(nameof(value)); if (_type != value) _prepared = null; _type = value; } }
+        set { lock (_sync) { EnsureEditable(); if (!Enum.IsDefined(typeof(CommandType), value)) throw new ArgumentOutOfRangeException(nameof(value)); if (_type != value) { _prepared = null; _procedureCall = false; } _type = value; } }
     }
     public override UpdateRowSource UpdatedRowSource
     {
@@ -131,8 +132,23 @@ public sealed partial class KingbaseCommand : DbCommand
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
             : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
 
-    // One start/finish pair per attempted execution; local rejections and cancellations report their state too.
+    // A procedure cannot be selected, and the server says so at parse time before any row is produced, so one
+    // CALL retry is safe. The chosen form stays until CommandText or CommandType changes.
     async Task<T> TracedAsync<T>(string kind, Func<Task<T>> execute)
+    {
+        if (_type != CommandType.StoredProcedure) return await AttemptAsync(kind, execute).ConfigureAwait(false);
+        try { return await AttemptAsync(kind, execute).ConfigureAwait(false); }
+        catch (KingbaseException error) when (error.SqlState == "42809" && !IsProcedureCall)
+        {
+            lock (_sync) _procedureCall = true;
+            return await AttemptAsync(kind, execute).ConfigureAwait(false);
+        }
+    }
+
+    bool IsProcedureCall { get { lock (_sync) return _procedureCall; } }
+
+    // One start/finish pair per attempted execution; local rejections and cancellations report their state too.
+    async Task<T> AttemptAsync<T>(string kind, Func<Task<T>> execute)
     {
         var elapsed = Stopwatch.StartNew();
 #if NET8_0_OR_GREATER
@@ -169,7 +185,7 @@ public sealed partial class KingbaseCommand : DbCommand
 
     // A stored-procedure command is a PG-wire function call. The server resolves the overload from the bound
     // argument types, so the driver never guesses one from the catalog.
-    static string RoutineSql(string routine, KingbaseParameterCollection parameters)
+    static string RoutineSql(string routine, KingbaseParameterCollection parameters, bool procedureCall)
     {
         var name = routine.Trim();
         if (name.IndexOf('\0') >= 0) throw new ArgumentException("The routine name contains an invalid character.", nameof(routine));
@@ -185,8 +201,9 @@ public sealed partial class KingbaseCommand : DbCommand
             if (argument.Length == 0) throw new InvalidOperationException("A routine argument requires a parameter name.");
             arguments.Add("@" + argument);
         }
-        return "SELECT * FROM " + string.Join(".", parts.Select(part => "\"" + part.Replace("\"", "\"\"") + "\"")) +
+        var call = string.Join(".", parts.Select(part => "\"" + part.Replace("\"", "\"\"") + "\"")) +
             "(" + string.Join(", ", arguments) + ")";
+        return procedureCall ? "CALL " + call : "SELECT * FROM " + call;
     }
 
     // Output and InputOutput parameters read the first returned row by column name, like an ADO.NET provider.
@@ -254,7 +271,7 @@ public sealed partial class KingbaseCommand : DbCommand
             }
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             transaction = _transaction;
-            text = _type == CommandType.StoredProcedure ? RoutineSql(_text, _parameters) : _text;
+            text = _type == CommandType.StoredProcedure ? RoutineSql(_text, _parameters, _procedureCall) : _text;
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared;
             preparedGeneration = _preparedGeneration;
