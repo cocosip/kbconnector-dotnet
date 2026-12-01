@@ -167,6 +167,52 @@ public sealed partial class KingbaseCommand : DbCommand
 #endif
     }
 
+    // A stored-procedure command is a PG-wire function call. The server resolves the overload from the bound
+    // argument types, so the driver never guesses one from the catalog.
+    static string RoutineSql(string routine, KingbaseParameterCollection parameters)
+    {
+        var name = routine.Trim();
+        if (name.IndexOf('\0') >= 0) throw new ArgumentException("The routine name contains an invalid character.", nameof(routine));
+        var parts = name.Split('.');
+        if (parts.Length > 2) throw new ArgumentException("A routine name accepts at most a schema and a name.", nameof(routine));
+        var arguments = new List<string>(parameters.Count);
+        foreach (KingbaseParameter parameter in parameters)
+        {
+            if (parameter.Direction == ParameterDirection.ReturnValue)
+                throw new NotSupportedException("A PostgreSQL-wire routine returns values as result columns, so ReturnValue is unsupported.");
+            if (parameter.Direction is not (ParameterDirection.Input or ParameterDirection.InputOutput)) continue;
+            var argument = (parameter.ParameterName ?? "").TrimStart('@', ':');
+            if (argument.Length == 0) throw new InvalidOperationException("A routine argument requires a parameter name.");
+            arguments.Add("@" + argument);
+        }
+        return "SELECT * FROM " + string.Join(".", parts.Select(part => "\"" + part.Replace("\"", "\"\"") + "\"")) +
+            "(" + string.Join(", ", arguments) + ")";
+    }
+
+    // Output and InputOutput parameters read the first returned row by column name, like an ADO.NET provider.
+    void MapRoutineOutputs(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog)
+    {
+        var outputs = new List<KingbaseParameter>();
+        lock (_sync)
+            foreach (KingbaseParameter parameter in _parameters)
+                if (parameter.Direction is ParameterDirection.Output or ParameterDirection.InputOutput) outputs.Add(parameter);
+        if (outputs.Count == 0) return;
+        if (results.Count == 0 || results[0].Rows.Count == 0)
+            throw new InvalidOperationException("The routine returned no row to map output parameters from.");
+        var result = results[0];
+        var row = result.Rows[0];
+        var codecs = new PgTextCodecs(catalog);
+        foreach (var parameter in outputs)
+        {
+            var name = (parameter.ParameterName ?? "").TrimStart('@', ':');
+            var index = -1;
+            for (var i = 0; i < result.Columns.Count; i++)
+                if (string.Equals(result.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
+            if (index < 0) throw new InvalidOperationException($"The routine result has no column for the '{name}' output parameter.");
+            parameter.Value = row[index] is null ? DBNull.Value : codecs.Decode(result.Columns[index].TypeOid, row[index]);
+        }
+    }
+
     async Task<KingbaseDataReader?> OperationCoreAsync(Operation operation, CommandBehavior behavior, CancellationToken caller, bool scalar = false)
     {
         if (_batch is null) caller.ThrowIfCancellationRequested();
@@ -202,12 +248,13 @@ public sealed partial class KingbaseCommand : DbCommand
                 throw new NotSupportedException("This CommandBehavior requires an unimplemented execution contract.");
             if (operation != Operation.Unprepare && _batch is null)
             {
-                if (_type != CommandType.Text) throw new NotSupportedException("Only Text commands are implemented.");
+                if (_type is not (CommandType.Text or CommandType.StoredProcedure))
+                    throw new NotSupportedException("Only Text and StoredProcedure commands are implemented.");
                 if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             }
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             transaction = _transaction;
-            text = _text;
+            text = _type == CommandType.StoredProcedure ? RoutineSql(_text, _parameters) : _text;
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared;
             preparedGeneration = _preparedGeneration;
@@ -271,7 +318,8 @@ public sealed partial class KingbaseCommand : DbCommand
             bool? conforming = queries.Parameters.TryGetValue("standard_conforming_strings", out var status)
                 ? status switch { "on" => true, "off" => false, _ => null } : null;
             CheckMode();
-            var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming);
+            var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
+                _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, _type == CommandType.StoredProcedure);
             largeObjectControl |= bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
             // Only ordinary statement text drains. Driver control operations and raw transaction-ending SQL
             // (COMMIT/END/ABORT/ROLLBACK) keep the prompt abort-and-retire contract and their outcome rules.
@@ -342,6 +390,8 @@ public sealed partial class KingbaseCommand : DbCommand
             }
             if (_transactionOperation == KingbaseTransactionOperation.None) CheckCancellation();
             ValidateResultSchema?.Invoke(results, session.Catalog);
+            if (_type == CommandType.StoredProcedure && operation == Operation.Execute && !schemaOnly)
+                MapRoutineOutputs(results, session.Catalog);
             if ((behavior & CommandBehavior.KeyInfo) != 0)
             {
                 results = await EnrichMetadataAsync(connection, session, generation, results, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);

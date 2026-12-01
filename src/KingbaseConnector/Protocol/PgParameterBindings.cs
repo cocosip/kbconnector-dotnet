@@ -21,12 +21,13 @@ internal sealed class PgParameterBindings
     internal bool InvalidatesLargeObjects { get; }
     internal bool ChangesLargeObjectScopes { get; }
     internal static PgParameterBindings Create(string sql, KingbaseParameterCollection parameters,
-        PgTypeCatalog catalog, KingbaseCompatibilityMode mode, bool? standardConformingStrings)
+        PgTypeCatalog catalog, KingbaseCompatibilityMode mode, bool? standardConformingStrings,
+        IEnumerable<KingbaseParameter>? selected = null, bool allowInputOutput = false)
     {
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
         if (catalog is null) throw new ArgumentNullException(nameof(catalog));
         if (parameters.Count > 1024) throw InvalidBinding();
-        var snapshot = parameters.Cast<KingbaseParameter>().Select(p => p.Snapshot()).ToArray();
+        var snapshot = (selected ?? parameters.Cast<KingbaseParameter>()).Select(p => p.Snapshot()).ToArray();
         var plan = PgParameterPlan.Create(sql, snapshot.Select(p => (string?)p.ParameterName).ToArray(), mode, standardConformingStrings);
         var codecs = new PgTextCodecs(catalog);
         var values = new PgQueryParameter[plan.ParameterIndexes.Count];
@@ -35,7 +36,7 @@ internal sealed class PgParameterBindings
         for (var i = 0; i < values.Length; i++)
         {
             var p = snapshot[plan.ParameterIndexes[i]];
-            if (p.Direction != ParameterDirection.Input)
+            if (p.Direction != ParameterDirection.Input && !(allowInputOutput && p.Direction == ParameterDirection.InputOutput))
                 throw new NotSupportedException("Parameter direction requires an implemented output contract.");
             var type = Resolve(p, catalog);
             var clrType = codecs.GetFieldType(type.Oid);
