@@ -22,7 +22,12 @@ internal static class KingbaseObjectSchema
     internal static readonly Definition[] All =
     [
         new("Schemas", 2, ["Catalog", "Schema"], ["catalog_name", "schema_name"],
-            [Text("CATALOG_NAME", true), Text("SCHEMA_NAME", true), Text("SCHEMA_OWNER", true)]),
+            [Text("CATALOG_NAME", true), Text("SCHEMA_NAME", true), Text("SCHEMA_OWNER", true)],
+            // The MySQL mode's schemata view has no schema_owner column; the owner always comes from the schema's
+            // catalog row, so both shapes resolve it from pg_namespace.
+            "(SELECT s.catalog_name, s.schema_name, pg_catalog.pg_get_userbyid(n.nspowner) AS schema_owner " +
+            "FROM information_schema.schemata s JOIN pg_catalog.pg_namespace n ON " +
+            "n.nspname::pg_catalog.text COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) s.schema_name::pg_catalog.text) AS schemas"),
         new("Tables", 3, ["Catalog", "Schema", "Table", "TableType"], ["table_catalog", "table_schema", "table_name", "table_type"],
             [Text("TABLE_CATALOG", true), Text("TABLE_SCHEMA", true), Text("TABLE_NAME", true), Text("TABLE_TYPE", true)]),
         new("Views", 3, ["Catalog", "Schema", "Table"], ["table_catalog", "table_schema", "table_name"],
