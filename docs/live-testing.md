@@ -757,3 +757,12 @@ Keep raw LIVE records external; real-server TLS remains deferred and offline TLS
 - Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the routine SQL-shape assertions moved to the catalog form.
 
 Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
+
+## Catalog-owned type attributes in every mode (E108)
+
+`TypeAttributes` is built from `pg_attribute`, `pg_attrdef`, `pg_type`, `pg_collation` and the information_schema type helpers, so the SQL Server profile serves it too, and the per-collection mode gate is deleted: all 29 collections serve all four modes.
+
+- The full LIVE suite is 628 cases on net10.0 with no skips; four cases create a composite type with `integer`, `bigint` and `numeric(10,2)` attributes and read the ordinal, name, UDT identity and limits back in each mode.
+- The source keeps the view's rules: `attribute_default` from `pg_get_expr`, `is_nullable` from `attnotnull` plus the domain's `typnotnull`, limits from the `_pg_*` helpers over the domain-resolved type, and collation from `attcollation` excluding the default collation. It adds the driver's temporary-session exclusion on the type's namespace, which the view does not have, so another session's committed temporary type stays hidden like its other UDT rows.
+- SQL Server mode maps `varchar` to a base type that carries no length, so an attribute of it reports `USER-DEFINED` and no character length there; the other modes report the server's spelling and limits. This follows the same base-type rule recorded for the E106 columns.
+- Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the UDT SQL-shape assertions moved to the catalog predicates.
