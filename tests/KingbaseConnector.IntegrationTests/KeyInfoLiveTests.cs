@@ -34,6 +34,24 @@ public sealed class KeyInfoLiveTests
     });
 
     [LiveFact(writes: true)]
+    public Task PgStreamingKeyInfoReportsTheSameOriginsAndReadsRows() => LiveProfile.RunPg(async (settings, token) =>
+    {
+        using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);
+        await Scalar(connection, "CREATE TEMP TABLE kb_stream_keyinfo(id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code varchar(17) NOT NULL UNIQUE)", token);
+        await Scalar(connection, "INSERT INTO kb_stream_keyinfo(code) VALUES('汉')", token);
+        using var command = new KingbaseCommand("SELECT id AS key_id,code FROM kb_stream_keyinfo", connection);
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess, token);
+        var columns = reader.GetColumnSchema();
+        Assert.Equal(2, columns.Count);
+        Assert.Equal("id", columns[0].BaseColumnName); Assert.Equal("kb_stream_keyinfo", columns[0].BaseTableName);
+        Assert.True(columns[0].IsKey); Assert.True(columns[0].IsUnique); Assert.True(columns[0].IsAliased); Assert.True(columns[0].IsIdentity);
+        Assert.Equal("code", columns[1].BaseColumnName); Assert.False(columns[1].AllowDBNull); Assert.Equal(17, columns[1].ColumnSize);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(1, reader.GetInt32(0)); Assert.Equal("汉", reader.GetString(1));
+        Assert.False(await reader.ReadAsync(token));
+    });
+
+    [LiveFact(writes: true)]
     public Task PgKeyInfoRequiresCompleteImmediateNonNullKeysAndUsesOnlyKeySlots() => LiveProfile.RunPg(async (settings, token) =>
     {
         using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);

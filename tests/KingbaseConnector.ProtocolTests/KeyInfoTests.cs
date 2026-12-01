@@ -67,6 +67,57 @@ public sealed class KeyInfoTests
         reader.Close(); connection.Close(); await peer.WaitAsync(guard.Token);
     }
 
+    [Fact]
+    public async Task StreamingKeyInfoPinsDescribedOriginsAndReadsRows()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token); using var stream = socket.GetStream(); await Initialize(stream, guard.Token);
+            await Preflight(stream, guard.Token);
+            // The statement itself starts only after the describe and its metadata lookup; no second lookup follows.
+            await ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Origin(), Row(["7"]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT id AS alias FROM public.items", connection);
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess, guard.Token);
+        var column = Assert.Single(reader.GetColumnSchema());
+        Assert.Equal("app", column.BaseCatalogName); Assert.Equal("public", column.BaseSchemaName);
+        Assert.Equal("items", column.BaseTableName); Assert.Equal("id", column.BaseColumnName);
+        Assert.True(column.IsAliased); Assert.True(column.IsKey); Assert.False(column.AllowDBNull);
+        using var table = reader.GetSchemaTable();
+        Assert.Equal("id", table.Rows[0][SchemaTableColumn.BaseColumnName]);
+        Assert.Equal(true, table.Rows[0][SchemaTableColumn.IsKey]);
+        Assert.True(await reader.ReadAsync(guard.Token)); Assert.Equal(7, reader.GetInt32(0));
+        Assert.False(await reader.ReadAsync(guard.Token));
+        reader.Close(); connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task StreamingKeyInfoRetiresWhenTheExecutionHeaderDriftsFromTheDescribedShape()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token); using var stream = socket.GetStream(); await Initialize(stream, guard.Token);
+            await Preflight(stream, guard.Token);
+            await ReadExtended(stream, guard.Token);
+            // A header that no longer matches the described origins cannot publish streamed rows.
+            await stream.WriteAsync(Join(StreamingReaderExecutionTests.Header(1), Row(["7"]), Complete(), Ready()), guard.Token);
+            // The driver retires the session with the row frames still unread, so the peer cannot expect a clean EOF.
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT id AS alias FROM public.items", connection);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            command.ExecuteReaderAsync(CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess, guard.Token));
+        Assert.Equal(ConnectionState.Broken, connection.State);
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
     [Theory]
     [InlineData("missing")]
     [InlineData("changed-type")]
