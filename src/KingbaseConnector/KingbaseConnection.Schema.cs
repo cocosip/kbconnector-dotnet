@@ -35,12 +35,6 @@ public sealed partial class KingbaseConnection
         {
             var session = OpenSession();
             if (_command is not null || _reader is not null) throw ActiveOperation();
-            // The standard collections are built from the session catalog and always work. An object collection reads
-            // information_schema, whose shape differs in the MySQL and SQL Server modes those servers emulate; each
-            // unsupported pair names the collection and the mode instead of returning wrong rows.
-            if (definition is not null && !ObjectCollectionSupported(session.Identity.EffectiveMode, name))
-                throw new NotSupportedException("The " + name + " schema collection is not implemented for the "
-                    + session.Identity.EffectiveMode + " compatibility mode.");
             if (name != "ReservedWords" && definition is null) return KingbaseSchema.Create(name, session.Identity.Version, session.Catalog);
             command = definition is null ? new KingbaseCommand(KingbaseSchema.KeywordsSql, this) { Transaction = _transaction } :
                 KingbaseObjectSchema.Command(definition, restrictionValues, this, _transaction);
@@ -61,9 +55,4 @@ public sealed partial class KingbaseConnection
         }
         catch { table?.Dispose(); throw; }
     }
-
-    // Every object collection now derives its facts from the catalog, so only the SQL Server mode's TypeAttributes
-    // stays gated: that mode has no information_schema.attributes view and the collection has no catalog source yet.
-    static bool ObjectCollectionSupported(KingbaseCompatibilityMode mode, string name) =>
-        mode != KingbaseCompatibilityMode.SqlServer || name != "TypeAttributes";
 }

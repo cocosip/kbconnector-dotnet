@@ -8,6 +8,9 @@ internal static class KingbaseUdtSchema
     const string TypeFrom = " FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace ";
     const string Visible = "t.typisdefined AND NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace) AND " +
         "(pg_catalog.pg_has_role(t.typowner,'USAGE') OR pg_catalog.has_type_privilege(t.oid,'USAGE'))";
+    // The attribute's own type, resolving a domain to its base type, as the information_schema helpers expect.
+    const string AttributeType = "CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE a.atttypid END";
+    const string AttributeMod = "CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typtypmod ELSE a.atttypmod END";
     static readonly string[] Restrictions = ["Catalog", "Schema", "Type"];
     static readonly string[] Filters = ["udt_catalog", "udt_schema", "udt_name"];
 
@@ -31,12 +34,39 @@ internal static class KingbaseUdtSchema
         new("TypeAttributes", 4, [.. Restrictions, "Attribute"], [.. Filters, "attribute_name"],
             [.. IdentityFields(), Number("ORDINAL_POSITION", true), Text("ATTRIBUTE_NAME", true), Text("ATTRIBUTE_DEFAULT"), Flag("IS_NULLABLE"),
                 Text("DATA_TYPE", true), .. TypeLimits(), Text("ATTRIBUTE_UDT_CATALOG", true), Text("ATTRIBUTE_UDT_SCHEMA", true), Text("ATTRIBUTE_UDT_NAME", true), .. CollationFields()],
-            "(SELECT " + Identity + "i.ordinal_position, i.attribute_name, i.attribute_default, i.is_nullable, i.data_type, " + Limits("i") +
-            ", i.attribute_udt_catalog, i.attribute_udt_schema, i.attribute_udt_name, i.collation_catalog, i.collation_schema, i.collation_name" + TypeFrom +
-            "JOIN information_schema.attributes i ON " + Exact("i.udt_schema", "n.nspname") + " AND " + Exact("i.udt_name", "t.typname") +
-            " JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) t.typrelid AND " +
-            "a.attnum OPERATOR(pg_catalog.=) i.ordinal_position::pg_catalog.int4 WHERE " + Visible +
-            " AND t.typtype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped) AS udt_attributes",
+            // The SQL Server mode has no information_schema.attributes view, so the attribute rows and their type
+            // facts are derived from the catalog exactly as that view derives them.
+            "(SELECT pg_catalog.current_database() AS udt_catalog, n.nspname AS udt_schema, c.relname AS udt_name, " +
+            "a.attname AS attribute_name, a.attnum AS ordinal_position, " +
+            "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS attribute_default, " +
+            "CASE WHEN a.attnotnull OR (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typnotnull) " +
+            "THEN 'NO' ELSE 'YES' END AS is_nullable, " +
+            "CASE WHEN t.typelem OPERATOR(pg_catalog.<>) 0::pg_catalog.oid AND t.typlen OPERATOR(pg_catalog.=) (-1)::pg_catalog.int2 " +
+            "THEN 'ARRAY' WHEN nt.nspname OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.name " +
+            "THEN pg_catalog.format_type(a.atttypid, NULL::pg_catalog.int4) ELSE 'USER-DEFINED' END AS data_type, " +
+            "information_schema._pg_char_max_length(" + AttributeType + ", " + AttributeMod + ") AS character_maximum_length, " +
+            "information_schema._pg_char_octet_length(" + AttributeType + ", " + AttributeMod + ") AS character_octet_length, " +
+            "information_schema._pg_numeric_precision(" + AttributeType + ", " + AttributeMod + ") AS numeric_precision, " +
+            "information_schema._pg_numeric_precision_radix(" + AttributeType + ", " + AttributeMod + ") AS numeric_precision_radix, " +
+            "information_schema._pg_numeric_scale(" + AttributeType + ", " + AttributeMod + ") AS numeric_scale, " +
+            "information_schema._pg_datetime_precision(" + AttributeType + ", " + AttributeMod + ") AS datetime_precision, " +
+            "information_schema._pg_interval_type(" + AttributeType + ", " + AttributeMod + ") AS interval_type, " +
+            "NULL::pg_catalog.int4 AS interval_precision, " +
+            "CASE WHEN nco.nspname IS NOT NULL THEN pg_catalog.current_database() END AS collation_catalog, " +
+            "nco.nspname AS collation_schema, co.collname AS collation_name, " +
+            "pg_catalog.current_database() AS attribute_udt_catalog, nt.nspname AS attribute_udt_schema, t.typname AS attribute_udt_name " +
+            "FROM pg_catalog.pg_attribute a " +
+            "LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid OPERATOR(pg_catalog.=) ad.adrelid AND a.attnum OPERATOR(pg_catalog.=) ad.adnum " +
+            "JOIN pg_catalog.pg_class c ON a.attrelid OPERATOR(pg_catalog.=) c.oid " +
+            "JOIN pg_catalog.pg_namespace n ON c.relnamespace OPERATOR(pg_catalog.=) n.oid " +
+            "JOIN pg_catalog.pg_type t ON a.atttypid OPERATOR(pg_catalog.=) t.oid " +
+            "JOIN pg_catalog.pg_namespace nt ON t.typnamespace OPERATOR(pg_catalog.=) nt.oid " +
+            "LEFT JOIN (pg_catalog.pg_collation co JOIN pg_catalog.pg_namespace nco ON co.collnamespace OPERATOR(pg_catalog.=) nco.oid) " +
+            "ON a.attcollation OPERATOR(pg_catalog.=) co.oid AND (nco.nspname OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.name " +
+            "OR co.collname OPERATOR(pg_catalog.<>) 'default'::pg_catalog.name) " +
+            "WHERE c.relkind OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped " +
+            "AND NOT pg_catalog.pg_is_other_temp_schema(n.oid) " +
+            "AND (pg_catalog.pg_has_role(c.relowner,'USAGE') OR pg_catalog.has_type_privilege(c.reltype,'USAGE'))) AS udt_attributes",
             [.. Filters, "ordinal_position"]),
         new("EnumLabels", 4, [.. Restrictions, "Label"], [.. Filters, "enum_label"],
             [.. IdentityFields(), Number("ORDINAL_POSITION", true), Text("ENUM_LABEL", true)],
@@ -63,3 +93,4 @@ internal static class KingbaseUdtSchema
     static string Exact(string left, string right) => left + "::pg_catalog.text COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) " + right + "::pg_catalog.text";
     static string Yes(string expression) => "CASE WHEN " + expression + " THEN 'YES' ELSE 'NO' END";
 }
+
