@@ -293,6 +293,8 @@ Execution stops at the first error. `FailedCommandIndex` identifies that zero-ba
 
 A buffered batch accepts at most 256 statements and buffers at most 256 results, 1024 rows, 1024 columns and 1 MiB of text/metadata across all statements. A post-acknowledgment capacity failure stops before the next statement. The Reader retains connection ownership until closed. ExecuteScalar validates the first scalar when reached, executes remaining statements if conversion succeeds, and returns that scalar; conversion failure identifies the acknowledged command and stops before later SQL. Reader getter conversion remains lazy. SingleResult/SingleRow restrict Reader visibility without skipping later execution. These bounds apply to buffered batches. SequentialAccess uses E62 lazy network streaming with forward-only results; E52 adds four-mode PG-wire planning/execution. Pipelined execution and native MySQL batching remain pending.
 
+A server rejection surfaces as `KingbaseException` whose message carries only the SQLSTATE; the raw server text stays in `MessageText`/`Detail`/`Hint`. `SqlState` is the five-character state and `IsTransient` is true only for the retryable classes (`08`, `53000`-`53300`, `57P01`-`57P04`, `40001`, `40P01`, `58030`), so a retry strategy can stay on permanent failures.
+
 PG commands support `Prepare()` / `PrepareAsync(token)` and `Unprepare()` / `UnprepareAsync(token)`:
 
 ```csharp
