@@ -111,7 +111,7 @@ public sealed class CompatibilityExecutionLiveTests
         Assert.Equal(44, await command.ExecuteScalarAsync(token));
         if (mode != KingbaseCompatibilityMode.PostgreSql)
         {
-            Assert.Throws<NotSupportedException>(() => connection.GetSchema());
+            using (var directory = connection.GetSchema()) Assert.Equal(29, directory.Rows.Count);
             await Assert.ThrowsAsync<NotSupportedException>(() => command.ExecuteReaderAsync(CommandBehavior.KeyInfo, token));
             Assert.Equal(44, await command.ExecuteScalarAsync(token));
         }

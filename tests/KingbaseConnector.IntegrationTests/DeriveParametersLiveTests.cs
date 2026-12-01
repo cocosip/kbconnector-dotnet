@@ -5,9 +5,11 @@ namespace KingbaseConnector.IntegrationTests;
 /// <summary>E98 LIVE acceptance: derived parameters drive a real routine call.</summary>
 public sealed class DeriveParametersLiveTests
 {
-    [LiveFact(writes: true)]
-    public Task DerivedParametersDescribeAndCallTheRoutine() =>
-        LiveProfile.Run(KingbaseCompatibilityMode.PostgreSql, async (settings, token) =>
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    public Task DerivedParametersDescribeAndCallTheRoutine(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
         {
             await using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
@@ -42,14 +44,13 @@ public sealed class DeriveParametersLiveTests
         });
 
     [LiveTheory]
-    [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task RoutineCatalogMetadataIsPostgreSqlOnly(KingbaseCompatibilityMode mode) =>
+    public Task RoutineCatalogMetadataGatedModesRejectDerivation(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
-            // The routine catalog is a PG metadata contract, so the other modes reject the derivation itself
-            // rather than returning a wrong parameter list.
+            // These modes emulate a different information_schema shape, so their routine collections are gated
+            // until mode-neutral sources land; derivation rejects instead of returning a wrong parameter list.
             await using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             using var command = new KingbaseCommand("kbc_absent_routine", connection);
