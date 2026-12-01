@@ -106,7 +106,7 @@ public sealed class RoutineSchemaTests
             Assert.DoesNotContain(" IN (", sql); Assert.DoesNotContain(" = ", sql); Assert.DoesNotContain("routine_definition", sql);
             if (name == "ProcedureParameters")
             {
-                Assert.Contains("information_schema.parameters", sql); Assert.Contains("pg_catalog.array_lower(p.proargmodes,1)", sql);
+                Assert.Contains("information_schema.parameters", sql); Assert.Contains("pg_catalog.unnest(p.proargmodes) WITH ORDINALITY pm(mode, position)", sql);
                 Assert.Contains("ORDER BY routine_catalog::pg_catalog.text COLLATE pg_catalog.\"C\", routine_schema", sql);
                 Assert.Contains("specific_name::pg_catalog.text COLLATE pg_catalog.\"C\", ordinal_position\0", sql);
             }

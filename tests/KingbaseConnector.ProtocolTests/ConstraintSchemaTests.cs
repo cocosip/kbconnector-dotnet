@@ -114,7 +114,7 @@ public sealed class ConstraintSchemaTests
             Assert.Contains("COLLATE pg_catalog.\"C\"", sql); Assert.DoesNotContain(" = ", sql);
             if (name == "ConstraintColumns")
             {
-                Assert.Contains("pg_catalog.array_lower(c.conkey,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1", sql);
+                Assert.Contains("pg_catalog.unnest(c.conkey) WITH ORDINALITY k(attnum, position)", sql);
                 Assert.Contains("a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped", sql);
                 Assert.Contains("constraint_name::pg_catalog.text COLLATE pg_catalog.\"C\", ordinal_position", sql);
             }

@@ -8,6 +8,7 @@ public sealed class DeriveParametersLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task DerivedParametersDescribeAndCallTheRoutine(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
@@ -45,12 +46,11 @@ public sealed class DeriveParametersLiveTests
 
     [LiveTheory]
     [InlineData(KingbaseCompatibilityMode.MySql)]
-    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task RoutineCatalogMetadataGatedModesRejectDerivation(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
-            // These modes emulate a different information_schema shape, so their routine collections are gated
-            // until mode-neutral sources land; derivation rejects instead of returning a wrong parameter list.
+            // This mode emulates a different information_schema shape, so its object collections are gated until
+            // mode-neutral sources land; derivation rejects instead of returning a wrong parameter list.
             await using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             using var command = new KingbaseCommand("kbc_absent_routine", connection);

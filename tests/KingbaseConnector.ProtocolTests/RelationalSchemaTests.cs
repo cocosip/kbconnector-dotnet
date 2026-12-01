@@ -58,9 +58,9 @@ public sealed class RelationalSchemaTests
         Assert.Contains("NOT pg_catalog.pg_is_other_temp_schema(r.relnamespace)", command.CommandText);
         Assert.Equal(Enumerable.Range(0, 4).Select(i => "r" + i), command.Parameters.Cast<KingbaseParameter>().Select(item => item.ParameterName));
         Assert.All(command.Parameters.Cast<KingbaseParameter>(), parameter => Assert.Equal(KingbaseDbType.Text, parameter.KingbaseDbType));
-        if (name is "PrimaryKeys" or "UniqueKeys" or "ForeignKeyColumns") Assert.Contains("pg_catalog.array_lower(c.conkey,1)", command.CommandText);
-        if (name == "ForeignKeyColumns") Assert.Contains("pg_catalog.array_lower(c.confkey,1)", command.CommandText);
-        if (name == "IndexColumns") Assert.Contains("pg_catalog.array_lower(i.indkey,1)", command.CommandText);
+        if (name is "PrimaryKeys" or "UniqueKeys" or "ForeignKeyColumns") Assert.Contains("pg_catalog.unnest(c.conkey)", command.CommandText);
+        if (name == "ForeignKeyColumns") Assert.Contains("pg_catalog.unnest(c.confkey)", command.CommandText);
+        if (name == "IndexColumns") Assert.Contains("pg_catalog.unnest(i.indkey)", command.CommandText);
     }
 
     [Theory]

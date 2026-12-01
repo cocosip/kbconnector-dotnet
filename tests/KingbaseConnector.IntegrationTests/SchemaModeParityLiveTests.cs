@@ -10,7 +10,7 @@ public sealed class SchemaModeParityLiveTests
         ["Schemata"] = "Schemas", ["PrimaryKey"] = "PrimaryKeys"
     };
 
-    // Bounded filters: the exchange limit is 1,024 rows, and an unrestricted Columns/EventLabels read exceeds it.
+    // Bounded filters: the exchange limit is 1,024 rows, and an unrestricted Columns read exceeds it.
     static string?[]? Filters(string name) => name switch
     {
         "Schemas" or "Tables" or "Views" or "Sequences" => [null, "pg_catalog"],
@@ -22,13 +22,16 @@ public sealed class SchemaModeParityLiveTests
     };
 
     [LiveTheory]
-    [InlineData(KingbaseCompatibilityMode.PostgreSql, true)]
-    [InlineData(KingbaseCompatibilityMode.Oracle, true)]
-    [InlineData(KingbaseCompatibilityMode.MySql, false)]
-    [InlineData(KingbaseCompatibilityMode.SqlServer, false)]
-    public Task SchemaCollectionsFollowTheirModeSupport(KingbaseCompatibilityMode mode, bool objectCollections) =>
+    [InlineData(KingbaseCompatibilityMode.PostgreSql, null)]
+    [InlineData(KingbaseCompatibilityMode.Oracle, null)]
+    [InlineData(KingbaseCompatibilityMode.MySql, "*")]
+    [InlineData(KingbaseCompatibilityMode.SqlServer, "TypeAttributes")]
+    public Task SchemaCollectionsFollowTheirModeSupport(KingbaseCompatibilityMode mode, string? gated) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
+            // "*" gates every object collection; otherwise a comma-separated list names the gated collections.
+            var gatedNames = gated == "*" ? null : gated?.Split(',') ?? [];
+            bool Supported(string name) => gatedNames is not null && !gatedNames.Contains(name, StringComparer.OrdinalIgnoreCase);
             using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             using var directory = await connection.GetSchemaAsync(token);
@@ -43,13 +46,13 @@ public sealed class SchemaModeParityLiveTests
             foreach (var alias in Aliases)
             {
                 Assert.Contains(alias.Key, names);
-                if (!objectCollections) { Assert.Throws<NotSupportedException>(() => connection.GetSchema(alias.Key)); continue; }
+                if (!Supported(alias.Value)) { Assert.Throws<NotSupportedException>(() => connection.GetSchema(alias.Key)); continue; }
                 using var table = await connection.GetSchemaAsync(alias.Key, token);
                 Assert.Equal(alias.Value, table.TableName);
             }
             foreach (var name in names.Where(name => !Standard.Contains(name, StringComparer.OrdinalIgnoreCase) && !Aliases.ContainsKey(name)))
             {
-                if (!objectCollections) { Assert.Throws<NotSupportedException>(() => connection.GetSchema(name, Filters(name))); continue; }
+                if (!Supported(name)) { Assert.Throws<NotSupportedException>(() => connection.GetSchema(name, Filters(name))); continue; }
                 using var table = await connection.GetSchemaAsync(name, Filters(name), token);
                 Assert.Equal(name, table.TableName);
             }
