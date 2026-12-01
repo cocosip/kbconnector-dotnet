@@ -713,3 +713,15 @@ E103 serves the five standard collections (`MetaDataCollections`, `Restrictions`
 - An unrestricted `Columns` read exceeds the 1,024-row exchange bound and retires the physical session by design; the parity cases therefore restrict `Columns`, `EnumLabels`, `Functions` and the routine collections to bounded filters.
 
 Offline regressions stay at 2,791 protocol and 534 unit cases per runtime; the LIVE suite is 608 cases on net10.0 with no skips. Two PostgreSQL-only assertions were rewritten rather than deleted: the compatibility-execution case now proves `GetSchema()` returns 29 collections in every mode, and the routine-derivation case runs on PostgreSQL and Oracle while the two gated modes keep the explicit rejection. Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
+
+## Unnested catalog arrays for the relational collections (E104)
+
+E104 serves every SQL Server object collection except `TypeAttributes`, and pins the rewritten projections on PostgreSQL, Oracle and SQL Server. Six source-built cases create a composite primary key, a composite foreign key and an index with a DESC column plus an expression, then read the collections back:
+
+- `PrimaryKeys`, `UniqueKeys`, `ForeignKeyColumns`, `IndexColumns` and `ConstraintColumns` now read `pg_constraint.conkey`/`confkey`, `pg_index.indkey`/`indoption`/`indcollation`/`indclass` and `pg_proc.proargmodes` through `unnest(...) WITH ORDINALITY` position instead of `array[...]` subscripting. SQL Server mode quotes identifiers with brackets, so a subscript was silently ignored there and the projections reported a syntax error; the ordinality form is accepted in all four modes.
+- The composite key rows keep their declared order (`a`, `b` with ordinals 1, 2), the foreign-key pairs map `x`→`a` and `y`→`b` by position, the DESC index column reports `IS_DESCENDING` and the expression column reports a NULL `COLUMN_NAME` with its `COLUMN_EXPRESSION`, identically on the three modes.
+- A routine with two OUT arguments reports `IN`/`OUT`/`OUT` parameter modes by unnested `proargmodes` position; `DeriveParameters` now also describes and calls that routine on the SQL Server profile.
+- `TypeAttributes` stays gated on SQL Server mode because the mode has no `information_schema.attributes`; its `pg_catalog` equivalent is the next slice.
+- The 1,024-row exchange bound still applies, so the parity cases keep their bounded filters; an unrestricted `Columns` read exceeds it by design and retires the session.
+
+Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after three SQL-shape assertions moved from the subscript text to the unnest text. The full LIVE suite is 614 cases on net10.0 with no skips. Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
