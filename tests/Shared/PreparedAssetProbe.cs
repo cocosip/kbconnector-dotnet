@@ -11,7 +11,7 @@ namespace KingbaseConnector.Tests;
 // The consumer compiles this against each exact archive asset, including both Standard DLLs.
 internal static class PreparedAssetProbe
 {
-    internal static async Task RunAsync(bool automatic = false, bool date = false, bool time = false, bool timestamp = false, bool interval = false, bool batch = false, bool xml = false, bool schema = false, bool readerSchema = false, bool schemaOnly = false, bool keyInfo = false, bool adapter = false, bool commandBuilder = false, bool adapterBatch = false, KingbaseCompatibilityMode mode = KingbaseCompatibilityMode.PostgreSql)
+    internal static async Task RunAsync(bool automatic = false, bool date = false, bool time = false, bool timestamp = false, bool interval = false, bool batch = false, bool xml = false, bool schema = false, bool readerSchema = false, bool schemaOnly = false, bool keyInfo = false, bool adapter = false, bool commandBuilder = false, bool adapterBatch = false, KingbaseCompatibilityMode mode = KingbaseCompatibilityMode.PostgreSql, bool onlyProjection = false)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
@@ -73,6 +73,12 @@ internal static class PreparedAssetProbe
                     var generatedSql = Encoding.UTF8.GetString(request[0]);
                     Require(generatedSql.Contains("U&\"public\".U&\"it\\0022ems\"", StringComparison.Ordinal));
                     Require(!generatedSql.Split(" WHERE ")[0].Contains("\"calc\" =", StringComparison.Ordinal));
+                    if (onlyProjection) Require(phase switch
+                    {
+                        0 => generatedSql.Contains("UPDATE ONLY U&\"app\"", StringComparison.Ordinal),
+                        1 => generatedSql.Contains("DELETE FROM ONLY U&\"app\"", StringComparison.Ordinal),
+                        _ => generatedSql.Contains("INSERT INTO U&\"app\"", StringComparison.Ordinal) && !generatedSql.Contains("ONLY", StringComparison.Ordinal),
+                    });
                     await stream.WriteAsync(Join(Frame('1'), Frame('2'), Frame('n'), Frame('C', Encoding.UTF8.GetBytes((phase == 0 ? "UPDATE 1" : phase == 1 ? "DELETE 1" : "INSERT 0 1") + '\0')), Ready()), token);
                 }
                 Require(await stream.ReadAsync(new byte[1], token) == 0); return;
@@ -399,15 +405,18 @@ internal static class PreparedAssetProbe
         }
         if (commandBuilder)
         {
-            command.CommandText = "SELECT id AS \"key alias\" FROM public.\"it\"\"ems\"";
+            var target = onlyProjection ? " FROM ONLY public.\"it\"\"ems\"" : " FROM public.\"it\"\"ems\"";
+            command.CommandText = "SELECT id AS \"key alias\"" + target;
             using var dataAdapter = new KingbaseDataAdapter(command);
             Require(KingbaseFactory.Instance.CanCreateCommandBuilder);
             using var sqlBuilder = (KingbaseCommandBuilder)KingbaseFactory.Instance.CreateCommandBuilder(); sqlBuilder.DataAdapter = dataAdapter;
             sqlBuilder.GetInsertCommand(true);
-            command.CommandText = "SELECT id AS \"key alias\",value AS \"value alias\",calc AS calculated FROM public.\"it\"\"ems\"";
+            command.CommandText = "SELECT id AS \"key alias\",value AS \"value alias\",calc AS calculated" + target;
             ((DbCommandBuilder)sqlBuilder).RefreshSchema();
             var update = sqlBuilder.GetUpdateCommand(automatic); var insert = sqlBuilder.GetInsertCommand(automatic); var delete = sqlBuilder.GetDeleteCommand(automatic);
             Require(insert.CommandText.Contains("\"id\"", StringComparison.Ordinal) && !insert.CommandText.Contains("\"calc\"", StringComparison.Ordinal));
+            if (onlyProjection) Require(update.CommandText.StartsWith("UPDATE ONLY ", StringComparison.Ordinal) &&
+                delete.CommandText.StartsWith("DELETE FROM ONLY ", StringComparison.Ordinal) && !insert.CommandText.Contains("ONLY", StringComparison.Ordinal));
             Require(update.Parameters.Cast<KingbaseParameter>().Any(p => p.SourceColumnNullMapping && p.DbType == System.Data.DbType.Int32));
             using var table = new System.Data.DataTable(); table.Columns.Add("key alias", typeof(int)); table.Columns.Add("value alias", typeof(string)); table.Columns.Add("calculated", typeof(int));
             table.Rows.Add(1, "old", 2); table.Rows.Add(2, "delete", 3); table.AcceptChanges();

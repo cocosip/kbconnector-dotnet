@@ -194,6 +194,27 @@ public sealed class CommandBuilderLiveTests
         Assert.Equal(first, second); Assert.All(second, name => Assert.Matches("^p[0-9]+$", name));
     });
 
+    [LiveFact(writes: true)]
+    public Task PgBuilderOnlyProjectionLeavesInheritanceChildrenUntouched() => LiveProfile.RunPg(async (settings, token) =>
+    {
+        using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);
+        await Scalar(connection, "CREATE TEMP TABLE kb_only_parent(id int PRIMARY KEY,note text)", token);
+        await Scalar(connection, "CREATE TEMP TABLE kb_only_child(extra text) INHERITS (kb_only_parent)", token);
+        await Scalar(connection, "INSERT INTO kb_only_parent VALUES(1,'parent')", token);
+        await Scalar(connection, "INSERT INTO kb_only_child VALUES(1,'child','x')", token);
+        using var select = new KingbaseCommand("SELECT id,note FROM ONLY kb_only_parent", connection);
+        using var adapter = new KingbaseDataAdapter(select); using var builder = new KingbaseCommandBuilder(adapter);
+        using var table = new DataTable(); Assert.Equal(1, adapter.Fill(table));
+        Assert.StartsWith("UPDATE ONLY ", builder.GetUpdateCommand().CommandText);
+        Assert.StartsWith("DELETE FROM ONLY ", builder.GetDeleteCommand().CommandText);
+        table.Rows[0]["note"] = "changed"; Assert.Equal(1, adapter.Update(table));
+        Assert.Equal("changed", await Scalar(connection, "SELECT note FROM kb_only_parent WHERE id=1", token));
+        Assert.Equal("child", await Scalar(connection, "SELECT note FROM kb_only_child WHERE id=1", token));
+        table.Rows[0].Delete(); Assert.Equal(1, adapter.Update(table));
+        Assert.Equal(0, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM kb_only_parent", token)));
+        Assert.Equal(1, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM kb_only_child", token)));
+    });
+
     static async Task<object?> Scalar(KingbaseConnection connection, string sql, CancellationToken token)
     { using var command = new KingbaseCommand(sql, connection); return await command.ExecuteScalarAsync(token); }
 }
