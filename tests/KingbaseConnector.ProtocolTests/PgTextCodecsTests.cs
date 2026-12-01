@@ -56,6 +56,18 @@ public sealed class PgTextCodecsTests
         Assert.Empty(Assert.IsType<byte[]>(codecs.Decode(Oid("bytea"), "")));
     }
 
+    // Functions such as pg_sleep report the void pseudo-type, whose text form is the empty string.
+    [Fact]
+    public async Task VoidPseudoTypeResolvesToEmptyText()
+    {
+        var voidType = new PgTypeDescription(PgTextCodecs.VoidOid, 90, "void", 4, 'p', 'P', 0, 0, 0, -1);
+        var codecs = new PgTextCodecs(await PgTypeCatalog.LoadAsync(
+            Session(new QueryStream(PgTestPeer.Catalog(Descriptions(7000).Append(voidType)))), Identity()));
+        Assert.Equal(typeof(string), codecs.GetFieldType(PgTextCodecs.VoidOid));
+        Assert.Equal("", codecs.Decode(PgTextCodecs.VoidOid, ""));
+        Assert.Equal("", codecs.Encode(PgTextCodecs.VoidOid, ""));
+    }
+
     [Theory]
     [InlineData("bool", "true")]
     [InlineData("bool", "1")]

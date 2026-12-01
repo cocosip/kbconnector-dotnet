@@ -120,16 +120,18 @@ public sealed class CommandBuilderLiveTests
     });
 
     [LiveFact(writes: true)]
-    public Task PgBuilderRejectsOnlyAndRepeatedBaseColumnsBeforeAnyWrite() => LiveProfile.RunPg(async (settings, token) =>
+    public Task PgBuilderGeneratesOnlyForRestrictedProjectionsAndRejectsRepeatedBaseColumns() => LiveProfile.RunPg(async (settings, token) =>
     {
         using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);
         await Scalar(connection, "CREATE TEMP TABLE kb_builder_parent(id int PRIMARY KEY,value text)", token); await Scalar(connection, "CREATE TEMP TABLE kb_builder_child() INHERITS(kb_builder_parent)", token);
         await Scalar(connection, "INSERT INTO kb_builder_parent VALUES(1,'same')", token); await Scalar(connection, "INSERT INTO kb_builder_child VALUES(1,'same')", token);
-        foreach (var sql in new[] { "SELECT id,value FROM ONLY kb_builder_parent", "SELECT id,value AS first,value AS second FROM ONLY kb_builder_parent" })
-        {
-            using var select = new KingbaseCommand(sql, connection); using var adapter = new KingbaseDataAdapter(select); using var builder = new KingbaseCommandBuilder(adapter);
-            Assert.Throws<NotSupportedException>(() => builder.GetUpdateCommand());
-        }
+        // An ONLY projection now generates restricted writes; a repeated base column still rejects generation.
+        using (var select = new KingbaseCommand("SELECT id,value FROM ONLY kb_builder_parent", connection))
+        using (var adapter = new KingbaseDataAdapter(select)) using (var builder = new KingbaseCommandBuilder(adapter))
+            Assert.StartsWith("UPDATE ONLY ", builder.GetUpdateCommand().CommandText);
+        using (var repeated = new KingbaseCommand("SELECT id,value AS first,value AS second FROM ONLY kb_builder_parent", connection))
+        using (var repeatedAdapter = new KingbaseDataAdapter(repeated)) using (var repeatedBuilder = new KingbaseCommandBuilder(repeatedAdapter))
+            Assert.Throws<NotSupportedException>(() => repeatedBuilder.GetUpdateCommand());
         await Scalar(connection, "CREATE TEMP TABLE kb_builder_duplicate(id int PRIMARY KEY,value text)", token);
         using var duplicate = new KingbaseCommand("SELECT id,value AS first,value AS second FROM kb_builder_duplicate", connection); using var duplicateAdapter = new KingbaseDataAdapter(duplicate); using var duplicateBuilder = new KingbaseCommandBuilder(duplicateAdapter);
         Assert.Throws<NotSupportedException>(() => duplicateBuilder.GetInsertCommand());
@@ -211,8 +213,9 @@ public sealed class CommandBuilderLiveTests
         Assert.Equal("changed", await Scalar(connection, "SELECT note FROM kb_only_parent WHERE id=1", token));
         Assert.Equal("child", await Scalar(connection, "SELECT note FROM kb_only_child WHERE id=1", token));
         table.Rows[0].Delete(); Assert.Equal(1, adapter.Update(table));
-        Assert.Equal(0, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM kb_only_parent", token)));
-        Assert.Equal(1, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM kb_only_child", token)));
+        // Without ONLY the parent count includes inherited child rows.
+        Assert.Equal(0, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM ONLY kb_only_parent", token)));
+        Assert.Equal(1, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM ONLY kb_only_child", token)));
     });
 
     static async Task<object?> Scalar(KingbaseConnection connection, string sql, CancellationToken token)

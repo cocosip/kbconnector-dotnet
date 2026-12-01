@@ -102,15 +102,25 @@ public sealed class GracefulCancelLiveTests
             await using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             var pid = await BackendPidAsync(connection, token);
-            using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
+            // A result set that arrives gradually keeps rows on the wire, so the read is the cancelled operation.
+            // A tiny slow statement reaches the wire in one burst after its executor completes, so it cannot block a read.
+            // The set is large enough to still be on the wire when the cancel lands, and small enough that the
+            // residual rows drain inside the shared cleanup budget even when the whole suite runs in parallel.
+            using var command = new KingbaseCommand("SELECT g FROM generate_series(1,300000) g", connection) { CommandTimeout = 0 };
             using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
-            caller.CancelAfter(TimeSpan.FromMilliseconds(400));
             using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
-            var watch = Stopwatch.StartNew();
-            // The reader is blocked on the first row of a slow statement: the drain keeps the same backend session.
-            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(caller.Token));
+            var rows = 0;
+            // The in-flight streaming read sends one backend-key cancel and drains: the session survives.
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                while (await reader.ReadAsync(caller.Token))
+                {
+                    if (++rows != 1000) continue;
+                    caller.Cancel();
+                }
+            });
             Assert.Equal(caller.Token, canceled.CancellationToken);
-            Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(5));
+            Assert.InRange(rows, 1, 1000);
             reader.Close();
             Assert.Equal(ConnectionState.Open, connection.State);
             Assert.Equal(pid, await BackendPidAsync(connection, token));
