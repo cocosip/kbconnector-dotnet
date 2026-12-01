@@ -57,6 +57,7 @@ internal sealed class PgSessionPool : IDisposable
         var cadence = (int)Math.Min((long)(_keepAlive > 0 && _keepAlive < _pruningInterval ? _keepAlive : _pruningInterval) * 1000, int.MaxValue);
         _timer = new Timer(static state => { if (((WeakReference<PgSessionPool>)state!).TryGetTarget(out var pool)) pool.Prune(); },
             new WeakReference<PgSessionPool>(this), cadence, cadence);
+        KingbaseConnectorEventSource.Log.PoolCreated(_id, _maximum);
     }
     internal bool IsDisposed { get { lock (_sync) return _disposed; } }
 
@@ -318,6 +319,7 @@ internal sealed class PgSessionPool : IDisposable
             _waiters.Clear();
         }
         _timer.Dispose(); DrainRetired();
+        KingbaseConnectorEventSource.Log.PoolDisposed(_id);
     }
     internal bool TryDisposeEmpty()
     {
@@ -326,7 +328,7 @@ internal sealed class PgSessionPool : IDisposable
             if (_entries.Count != 0 || _waiters.Count != 0 || _rents != 0) return false;
             _disposed = true; _configuration = "";
         }
-        _timer.Dispose(); return true;
+        _timer.Dispose(); KingbaseConnectorEventSource.Log.PoolDisposed(_id); return true;
     }
     void Reclaim() => _onEmpty?.Invoke(this);
     void ThrowIfDisposed() { if (_disposed) throw new ObjectDisposedException(nameof(KingbaseDataSource)); }

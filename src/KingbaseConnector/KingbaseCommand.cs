@@ -10,6 +10,8 @@ namespace KingbaseConnector;
 public sealed partial class KingbaseCommand : DbCommand
 {
     readonly object _sync = new();
+    static int _nextId;
+    readonly int _id = System.Threading.Interlocked.Increment(ref _nextId);
     readonly KingbaseParameterCollection _parameters = new();
     readonly KingbaseBatch? _batch;
     internal object SyncRoot => _sync;
@@ -102,11 +104,11 @@ public sealed partial class KingbaseCommand : DbCommand
         using var reader = await ExecuteCoreAsync(CommandBehavior.Default, cancellationToken).ConfigureAwait(false);
         return reader.RecordsAffected;
     }
-    public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
+    public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken) => TracedAsync<object?>("scalar", async () =>
     {
         using var reader = (await OperationCoreAsync(Operation.Execute, CommandBehavior.Default, cancellationToken, scalar: true).ConfigureAwait(false))!;
         return Scalar(reader);
-    }
+    });
     static object? Scalar(KingbaseDataReader reader)
     {
         do { if (reader.FieldCount > 0) return reader.Read() ? reader.GetValue(0) : null; } while (reader.NextResult());
@@ -124,10 +126,30 @@ public sealed partial class KingbaseCommand : DbCommand
     public new Task<KingbaseDataReader> ExecuteReaderAsync(CommandBehavior behavior) => ExecuteCoreAsync(behavior, CancellationToken.None);
     public new Task<KingbaseDataReader> ExecuteReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => ExecuteCoreAsync(behavior, cancellationToken);
 
-    async Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller) =>
+    Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller) =>
         (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess
-            ? await ExecuteStreamingCoreAsync(behavior, caller).ConfigureAwait(false)
-            : (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!;
+            ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
+            : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
+
+    // One start/finish pair per attempted execution; local rejections and cancellations report their state too.
+    async Task<T> TracedAsync<T>(string kind, Func<Task<T>> execute)
+    {
+        var elapsed = Stopwatch.StartNew();
+        KingbaseConnectorEventSource.Log.CommandStarted(_id, kind);
+        try
+        {
+            var result = await execute().ConfigureAwait(false);
+            KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds,
+                result is KingbaseDataReader reader ? reader.RecordsAffected : -1, "");
+            return result;
+        }
+        catch (Exception error)
+        {
+            KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds, -1,
+                error is KingbaseException failure ? failure.SqlState ?? "" : error is OperationCanceledException ? "57014" : "");
+            throw;
+        }
+    }
 
     async Task<KingbaseDataReader?> OperationCoreAsync(Operation operation, CommandBehavior behavior, CancellationToken caller, bool scalar = false)
     {

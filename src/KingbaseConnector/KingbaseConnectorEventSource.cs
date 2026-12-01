@@ -46,4 +46,28 @@ public sealed class KingbaseConnectorEventSource : EventSource
     {
         if (IsEnabled()) WriteEvent(5, pool, sessions, idle);
     }
+
+    [Event(6, Level = EventLevel.Informational, Message = "Pool {0} was created with capacity {1}.")]
+    public void PoolCreated(int pool, int maximum)
+    {
+        if (IsEnabled()) WriteEvent(6, pool, maximum);
+    }
+
+    [Event(7, Level = EventLevel.Informational, Message = "Pool {0} was disposed.")]
+    public void PoolDisposed(int pool)
+    {
+        if (IsEnabled()) WriteEvent(7, pool);
+    }
+
+    [Event(8, Level = EventLevel.Informational, Message = "Command {0} started ({1}).")]
+    public void CommandStarted(int id, string kind)
+    {
+        if (IsEnabled()) WriteEvent(8, id, kind);
+    }
+
+    [Event(9, Level = EventLevel.Informational, Message = "Command {0} finished ({1}, {2} ms, affected {3}, sqlstate {4}).")]
+    public void CommandFinished(int id, string kind, long elapsedMilliseconds, int affected, string sqlState)
+    {
+        if (IsEnabled()) WriteEvent(9, id, kind, elapsedMilliseconds, affected, sqlState);
+    }
 }
