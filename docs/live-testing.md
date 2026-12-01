@@ -774,3 +774,12 @@ Keep raw LIVE records external; real-server TLS remains deferred and offline TLS
 - The full LIVE suite is 632 cases on net10.0 with no skips: four new cases read a temporary table's base names, primary key, single-column unique key and nullability in every mode, and the earlier PostgreSQL-only cases (identity, generated columns, joins, views, inheritance, permission and snapshot-isolation cases) still pass on the rewritten query.
 - The single-column unique rule also accepts the mode's `sys` builtin schema: SQL Server mode keeps its `varchar` opclass there, so without it the same key would be reported as unique in three modes and unknown in one. A user schema literally named `sys` with a hand-made default opclass is the documented edge of that rule.
 - Offline regressions stay at 2,791 protocol and 534 unit cases per runtime; the fake-peer KeyInfo cases validate the same 19-column metadata response.
+
+## Declared composite values in every mode (E110)
+
+The type catalog now also loads declared composite types (`typtype='c'`, category `C`, length -1), so a named composite result decodes to its field texts exactly like an anonymous record and stays read-only for binding.
+
+- The full LIVE suite is 636 cases on net10.0 with no skips: four new cases create a scratch schema and a `(a integer, b varchar(20))` composite, then read `ROW(1,'x y')` and `ROW(2,NULL)` back as `string[]` in every mode.
+- Offline regressions move to 2,793 protocol cases (+2: the catalog kind row and the field-text decode/encode rejection) and stay at 534 unit cases per runtime.
+- The catalog still cannot see temporary-schema types: the driver loads types at open, and a temporary type created in the session (enum or composite) stays unknown until rebuilt on a fresh connection. The composite case therefore uses a scratch permanent schema, like the UDT metadata fixtures.
+- A composite value exposes only field texts; it carries no member names or per-member CLR types, and binding one is still rejected.
