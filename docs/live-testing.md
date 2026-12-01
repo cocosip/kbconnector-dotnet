@@ -746,3 +746,14 @@ Keep raw LIVE records external; real-server TLS remains deferred and offline TLS
 - Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the `Columns` SQL-shape assertion moved to the catalog join.
 
 Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
+
+## Catalog-derived routine collections in every mode (E107)
+
+`Functions`, `Procedures` and `ProcedureParameters` are now built from `pg_proc`, `pg_type`, `pg_language` and the unnested argument arrays instead of the mode-specific information_schema views, so the MySQL profile serves all three. `DATA_TYPE`, `UDT_*`, `EXTERNAL_LANGUAGE`, the counts and the flags follow the information_schema derivation exactly, and `PARAMETER_DEFAULT` keeps the view's owner-only rule (`pg_has_role(proowner,'USAGE')`).
+
+- The full LIVE suite is 624 cases on net10.0 with no skips; the parity case serves all 22 object collections on MySQL, and one new case derives and calls a PL/pgSQL routine there.
+- MySQL mode rejects OUT arguments on an SQL function with `42P13` and evaluates `||` as logical OR, so the MySQL routine fixture is PL/pgSQL and assigns fields directly; both facts are recorded here because they shape future MySQL-mode fixtures.
+- The PostgreSQL role-visibility case still passes: under `pg_monitor` a routine's default text stays NULL because the role does not own it.
+- Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the routine SQL-shape assertions moved to the catalog form.
+
+Keep raw LIVE records external; real-server TLS remains deferred and offline TLS required.
