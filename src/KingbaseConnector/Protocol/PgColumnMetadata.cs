@@ -19,11 +19,47 @@ internal sealed class PgColumnMetadata(string? catalog = null, string? schema = 
     internal bool? Expression { get; } = expression;
     internal string? Version { get; } = version;
     internal static readonly string[] Fields = ["table_oid", "attribute_number", "type_oid", "type_modifier", "catalog_name", "schema_name", "table_name", "column_name", "not_null", "identity_kind", "generated_kind", "relation_kind", "has_subclasses", "auto_increment", "key_columns", "single_unique", "attribute_version", "table_version", "isolation_level"];
-    const string KeyPosition = "i.indkey[pg_catalog.array_lower(i.indkey,1) OPERATOR(pg_catalog.+) g.position OPERATOR(pg_catalog.-) 1]";
-    const string ValidIndex = "i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts OPERATOR(pg_catalog.=) (SELECT pg_catalog.count(DISTINCT " + KeyPosition + ") FROM pg_catalog.generate_series(1,i.indnkeyatts::pg_catalog.int4) g(position)) AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(1,i.indnkeyatts::pg_catalog.int4) g(position) JOIN pg_catalog.pg_attribute ca ON ca.attrelid OPERATOR(pg_catalog.=) c.oid AND ca.attnum OPERATOR(pg_catalog.=) " + KeyPosition +
-        " LEFT JOIN pg_catalog.pg_opclass oc ON oc.oid OPERATOR(pg_catalog.=) i.indclass[pg_catalog.array_lower(i.indclass,1) OPERATOR(pg_catalog.+) g.position OPERATOR(pg_catalog.-) 1] LEFT JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod WHERE ca.attcollation OPERATOR(pg_catalog.<>) i.indcollation[pg_catalog.array_lower(i.indcollation,1) OPERATOR(pg_catalog.+) g.position OPERATOR(pg_catalog.-) 1] OR oc.oid IS NULL OR NOT oc.opcdefault OR oc.opcnamespace OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.regnamespace OR am.amname OPERATOR(pg_catalog.<>) 'btree')";
-    const string NonNullKeys = "NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(1,i.indnkeyatts::pg_catalog.int4) g(position) LEFT JOIN pg_catalog.pg_attribute ka ON ka.attrelid OPERATOR(pg_catalog.=) c.oid AND ka.attnum OPERATOR(pg_catalog.=) " + KeyPosition + " WHERE ka.attnum IS NULL OR NOT ka.attnotnull OR ka.attisdropped)";
-    static readonly string Sql = """
+
+    // SQL Server mode reads [ as bracket quoting, so every index array element is read through unnest(...) WITH
+    // ORDINALITY instead of a subscript, and pattern membership uses explicit comparisons instead of ARRAY[...] = ANY.
+    static string FirstKeyColumn(string index) =>
+        "(SELECT k.attnum FROM pg_catalog.unnest(" + index + ".indkey) WITH ORDINALITY k(attnum, position) ORDER BY k.position LIMIT 1)";
+
+    static string AtPosition(string index, string array, string alias) =>
+        "(SELECT " + alias + ".value FROM pg_catalog.unnest(" + index + "." + array + ") WITH ORDINALITY " + alias +
+        "(value, position) WHERE " + alias + ".position OPERATOR(pg_catalog.=) k.position)";
+
+    static string ValidIndex(string index) =>
+        index + ".indisunique AND " + index + ".indisvalid AND " + index + ".indisready AND " + index + ".indislive AND " +
+        index + ".indimmediate AND " + index + ".indpred IS NULL AND " + index + ".indexprs IS NULL AND " +
+        index + ".indnkeyatts OPERATOR(pg_catalog.=) (SELECT pg_catalog.count(DISTINCT k.attnum) FROM pg_catalog.unnest(" +
+        index + ".indkey) WITH ORDINALITY k(attnum, position) WHERE k.position OPERATOR(pg_catalog.<=) " +
+        index + ".indnkeyatts::pg_catalog.int4) AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(" + index + ".indkey) " +
+        "WITH ORDINALITY k(attnum, position) LEFT JOIN pg_catalog.pg_attribute ca ON ca.attrelid OPERATOR(pg_catalog.=) c.oid " +
+        "AND ca.attnum OPERATOR(pg_catalog.=) k.attnum LEFT JOIN pg_catalog.pg_opclass oc ON oc.oid OPERATOR(pg_catalog.=) " +
+        AtPosition(index, "indclass", "ic") + " LEFT JOIN pg_catalog.pg_namespace ocn ON ocn.oid OPERATOR(pg_catalog.=) oc.opcnamespace LEFT JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) oc.opcmethod " +
+        "WHERE k.position OPERATOR(pg_catalog.<=) " + index + ".indnkeyatts::pg_catalog.int4 AND (ca.attcollation " +
+        "OPERATOR(pg_catalog.<>) " + AtPosition(index, "indcollation", "co") + " OR oc.oid IS NULL OR NOT oc.opcdefault " +
+        "OR (ocn.nspname OPERATOR(pg_catalog.<>) 'pg_catalog'::pg_catalog.name AND ocn.nspname OPERATOR(pg_catalog.<>) 'sys'::pg_catalog.name) OR am.amname OPERATOR(pg_catalog.<>) 'btree'))";
+
+    static string NonNullKeys(string index) =>
+        "NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(" + index + ".indkey) WITH ORDINALITY k(attnum, position) " +
+        "LEFT JOIN pg_catalog.pg_attribute ka ON ka.attrelid OPERATOR(pg_catalog.=) c.oid AND ka.attnum OPERATOR(pg_catalog.=) k.attnum " +
+        "WHERE k.position OPERATOR(pg_catalog.<=) " + index + ".indnkeyatts::pg_catalog.int4 AND (ka.attnum IS NULL OR " +
+        "NOT ka.attnotnull OR ka.attisdropped))";
+
+    static string KeyColumns(string index) =>
+        "(SELECT pg_catalog.string_agg(k.attnum::pg_catalog.text, ',' ORDER BY k.position) FROM pg_catalog.unnest(" +
+        index + ".indkey) WITH ORDINALITY k(attnum, position) WHERE k.position OPERATOR(pg_catalog.<=) " +
+        index + ".indnkeyatts::pg_catalog.int4)";
+
+    static string SequenceDefault(string pattern) =>
+        "pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) OPERATOR(pg_catalog.=) pg_catalog.format('" + pattern +
+        "',seq.oid::pg_catalog.regclass::pg_catalog.text)";
+
+    static string Build()
+    {
+        var sql = """
         WITH requested AS (SELECT * FROM pg_catalog.json_to_recordset($1::pg_catalog.json) AS q(table_oid pg_catalog.oid, attribute_number pg_catalog.int2))
         SELECT c.oid::pg_catalog.text AS table_oid, a.attnum::pg_catalog.text AS attribute_number,
         a.atttypid::pg_catalog.text AS type_oid, a.atttypmod::pg_catalog.text AS type_modifier,
@@ -35,46 +71,46 @@ internal sealed class PgColumnMetadata(string? catalog = null, string? schema = 
         (CASE WHEN a.attidentity OPERATOR(pg_catalog.<>) '' THEN true
           WHEN automatic.canonical IS TRUE THEN true WHEN automatic.canonical IS FALSE THEN NULL ELSE false END)::pg_catalog.text AS auto_increment,
         keys.key_columns::pg_catalog.text AS key_columns,
-        """ + "(EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid OPERATOR(pg_catalog.=) c.oid AND " + ValidIndex + " AND " + NonNullKeys +
-        " AND i.indnkeyatts OPERATOR(pg_catalog.=) 1 AND i.indkey[pg_catalog.array_lower(i.indkey,1)] OPERATOR(pg_catalog.=) a.attnum))::pg_catalog.text AS single_unique, " +
-        "pg_catalog.concat_ws(':',a.xmin::pg_catalog.text,a.cmin::pg_catalog.text,def.oid::pg_catalog.text,def.xmin::pg_catalog.text,def.cmin::pg_catalog.text,automatic.versions) AS attribute_version, " +
-        "CASE WHEN pg_catalog.row_number() OVER(PARTITION BY c.oid ORDER BY a.attnum) OPERATOR(pg_catalog.=) 1 THEN " +
-        "pg_catalog.concat_ws(':',c.xmin::pg_catalog.text,c.cmin::pg_catalog.text,n.xmin::pg_catalog.text,n.cmin::pg_catalog.text," +
-        "(SELECT pg_catalog.string_agg(pg_catalog.concat_ws('/',ix.indexrelid::pg_catalog.text,ix.xmin::pg_catalog.text,ix.cmin::pg_catalog.text),',' ORDER BY ix.indexrelid) " +
-        "FROM pg_catalog.pg_index ix WHERE ix.indrelid OPERATOR(pg_catalog.=) c.oid)) END AS table_version, " +
-        "pg_catalog.current_setting('transaction_isolation')::pg_catalog.text AS isolation_level " +
-        "FROM requested q JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) q.table_oid " +
-        "JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace " +
-        "JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.=) q.attribute_number " +
-        "LEFT JOIN pg_catalog.pg_attrdef def ON def.adrelid OPERATOR(pg_catalog.=) c.oid AND def.adnum OPERATOR(pg_catalog.=) a.attnum " +
-        """
-        LEFT JOIN LATERAL (SELECT pg_catalog.bool_or((pg_catalog.pg_get_expr(ad.adbin,ad.adrelid) OPERATOR(pg_catalog.=) ANY
-          (ARRAY[pg_catalog.format('nextval(%L::regclass)',seq.oid::pg_catalog.regclass::pg_catalog.text),
-           pg_catalog.format('pg_catalog.nextval(%L::regclass)',seq.oid::pg_catalog.regclass::pg_catalog.text),
-           pg_catalog.format('nextval(%L::pg_catalog.regclass)',seq.oid::pg_catalog.regclass::pg_catalog.text),
-           pg_catalog.format('pg_catalog.nextval(%L::pg_catalog.regclass)',seq.oid::pg_catalog.regclass::pg_catalog.text)]))
-          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend fn WHERE fn.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass
-            AND fn.objid OPERATOR(pg_catalog.=) ad.oid AND fn.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass
-            AND fn.refobjid OPERATOR(pg_catalog.<>) 'pg_catalog.nextval(pg_catalog.regclass)'::pg_catalog.regprocedure)) AS canonical,
-          pg_catalog.string_agg(pg_catalog.concat_ws('/',own.objid::pg_catalog.text,own.xmin::pg_catalog.text,own.cmin::pg_catalog.text),',' ORDER BY own.objid) AS versions
-          FROM pg_catalog.pg_depend own JOIN pg_catalog.pg_class seq ON seq.oid OPERATOR(pg_catalog.=) own.objid
-          JOIN pg_catalog.pg_attrdef ad ON ad.adrelid OPERATOR(pg_catalog.=) c.oid AND ad.adnum OPERATOR(pg_catalog.=) a.attnum
-          JOIN pg_catalog.pg_depend uses ON uses.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass
-            AND uses.objid OPERATOR(pg_catalog.=) ad.oid AND uses.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
-            AND uses.refobjid OPERATOR(pg_catalog.=) seq.oid
-          WHERE own.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
-            AND own.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass
-            AND own.refobjid OPERATOR(pg_catalog.=) c.oid AND own.refobjsubid OPERATOR(pg_catalog.=) a.attnum
-            AND (own.deptype OPERATOR(pg_catalog.=) 'a' OR own.deptype OPERATOR(pg_catalog.=) 'i') AND seq.relkind OPERATOR(pg_catalog.=) 'S') automatic ON true
-        """ +
-        " LEFT JOIN LATERAL (SELECT (SELECT pg_catalog.string_agg((" + KeyPosition + ")::pg_catalog.text, ',' ORDER BY g.position) " +
-        "FROM pg_catalog.generate_series(1,i.indnkeyatts::pg_catalog.int4) g(position)) AS key_columns FROM pg_catalog.pg_index i " +
-        "WHERE i.indrelid OPERATOR(pg_catalog.=) c.oid AND " + ValidIndex + " AND " + NonNullKeys +
-        " AND NOT EXISTS (SELECT 1 FROM pg_catalog.generate_series(1,i.indnkeyatts::pg_catalog.int4) g(position) WHERE NOT EXISTS " +
-        "(SELECT 1 FROM requested p WHERE p.table_oid OPERATOR(pg_catalog.=) c.oid AND p.attribute_number OPERATOR(pg_catalog.=) " + KeyPosition + ")) " +
-        "ORDER BY i.indisprimary DESC,i.indnkeyatts,i.indexrelid LIMIT 1) keys ON true " +
-        "WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND NOT pg_catalog.pg_is_other_temp_schema(c.relnamespace) " +
-        "AND (pg_catalog.pg_has_role(c.relowner,'USAGE') OR pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT')) ORDER BY c.oid,a.attnum";
+        """;
+        sql += "(EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid OPERATOR(pg_catalog.=) c.oid AND " + ValidIndex("i") +
+            " AND " + NonNullKeys("i") + " AND i.indnkeyatts OPERATOR(pg_catalog.=) 1 AND " + FirstKeyColumn("i") +
+            " OPERATOR(pg_catalog.=) a.attnum))::pg_catalog.text AS single_unique, ";
+        sql += "pg_catalog.concat_ws(':',a.xmin::pg_catalog.text,a.cmin::pg_catalog.text,def.oid::pg_catalog.text,def.xmin::pg_catalog.text,def.cmin::pg_catalog.text,automatic.versions) AS attribute_version, ";
+        sql += "CASE WHEN pg_catalog.row_number() OVER(PARTITION BY c.oid ORDER BY a.attnum) OPERATOR(pg_catalog.=) 1 THEN " +
+            "pg_catalog.concat_ws(':',c.xmin::pg_catalog.text,c.cmin::pg_catalog.text,n.xmin::pg_catalog.text,n.cmin::pg_catalog.text," +
+            "(SELECT pg_catalog.string_agg(pg_catalog.concat_ws('/',ix.indexrelid::pg_catalog.text,ix.xmin::pg_catalog.text,ix.cmin::pg_catalog.text),',' ORDER BY ix.indexrelid) " +
+            "FROM pg_catalog.pg_index ix WHERE ix.indrelid OPERATOR(pg_catalog.=) c.oid)) END AS table_version, ";
+        sql += "pg_catalog.current_setting('transaction_isolation')::pg_catalog.text AS isolation_level " +
+            "FROM requested q JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) q.table_oid " +
+            "JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace " +
+            "JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.=) q.attribute_number " +
+            "LEFT JOIN pg_catalog.pg_attrdef def ON def.adrelid OPERATOR(pg_catalog.=) c.oid AND def.adnum OPERATOR(pg_catalog.=) a.attnum ";
+        sql += "LEFT JOIN LATERAL (SELECT pg_catalog.bool_or((" + SequenceDefault("nextval(%L::regclass)") + " OR " +
+            SequenceDefault("pg_catalog.nextval(%L::regclass)") + " OR " + SequenceDefault("nextval(%L::pg_catalog.regclass)") + " OR " +
+            SequenceDefault("pg_catalog.nextval(%L::pg_catalog.regclass)") + ") AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend fn " +
+            "WHERE fn.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND fn.objid OPERATOR(pg_catalog.=) ad.oid " +
+            "AND fn.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_proc'::pg_catalog.regclass AND fn.refobjid " +
+            "OPERATOR(pg_catalog.<>) 'pg_catalog.nextval(pg_catalog.regclass)'::pg_catalog.regprocedure)) AS canonical, " +
+            "pg_catalog.string_agg(pg_catalog.concat_ws('/',own.objid::pg_catalog.text,own.xmin::pg_catalog.text,own.cmin::pg_catalog.text),',' ORDER BY own.objid) AS versions " +
+            "FROM pg_catalog.pg_depend own JOIN pg_catalog.pg_class seq ON seq.oid OPERATOR(pg_catalog.=) own.objid " +
+            "JOIN pg_catalog.pg_attrdef ad ON ad.adrelid OPERATOR(pg_catalog.=) c.oid AND ad.adnum OPERATOR(pg_catalog.=) a.attnum " +
+            "JOIN pg_catalog.pg_depend uses ON uses.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_attrdef'::pg_catalog.regclass " +
+            "AND uses.objid OPERATOR(pg_catalog.=) ad.oid AND uses.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass " +
+            "AND uses.refobjid OPERATOR(pg_catalog.=) seq.oid WHERE own.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass " +
+            "AND own.refclassid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass AND own.refobjid OPERATOR(pg_catalog.=) c.oid " +
+            "AND own.refobjsubid OPERATOR(pg_catalog.=) a.attnum AND (own.deptype OPERATOR(pg_catalog.=) 'a' OR own.deptype " +
+            "OPERATOR(pg_catalog.=) 'i') AND seq.relkind OPERATOR(pg_catalog.=) 'S') automatic ON true ";
+        sql += "LEFT JOIN LATERAL (SELECT " + KeyColumns("i") + " AS key_columns FROM pg_catalog.pg_index i " +
+            "WHERE i.indrelid OPERATOR(pg_catalog.=) c.oid AND " + ValidIndex("i") + " AND " + NonNullKeys("i") +
+            " AND NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY k(attnum, position) WHERE k.position " +
+            "OPERATOR(pg_catalog.<=) i.indnkeyatts::pg_catalog.int4 AND NOT EXISTS (SELECT 1 FROM requested p WHERE p.table_oid " +
+            "OPERATOR(pg_catalog.=) c.oid AND p.attribute_number OPERATOR(pg_catalog.=) k.attnum)) " +
+            "ORDER BY i.indisprimary DESC,i.indnkeyatts,i.indexrelid LIMIT 1) keys ON true " +
+            "WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND NOT pg_catalog.pg_is_other_temp_schema(c.relnamespace) " +
+            "AND (pg_catalog.pg_has_role(c.relowner,'USAGE') OR pg_catalog.has_column_privilege(c.oid,a.attnum,'SELECT')) ORDER BY c.oid,a.attnum";
+        return sql;
+    }
+    static readonly string Sql = Build();
 
     sealed class Fact(IReadOnlyList<string?> row, short[] keys)
     {

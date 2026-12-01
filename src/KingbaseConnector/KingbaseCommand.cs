@@ -308,8 +308,6 @@ public sealed partial class KingbaseCommand : DbCommand
             CheckMode();
             if (RequiresPgMetadata && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
                 throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
-            if ((behavior & CommandBehavior.KeyInfo) != 0 && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
-                throw new NotSupportedException("KeyInfo for this compatibility mode is not implemented.");
             if (batchCommands is not null)
             {
                 reader = await ExecuteBatchOwnedAsync(batchCommands, operation, behavior, connection, session, generation,
