@@ -218,8 +218,9 @@ internal sealed class PgTextCodecs
         }
         // Functions such as pg_sleep expose a void result whose text form is the empty string.
         if (type.Kind == 'p' && (type.Name == "void" || oid == VoidOid)) return ("text", typeof(string));
-        // An anonymous record exposes field texts; a declared composite carries no catalogued attributes here.
+        // An anonymous record and a declared composite both expose their field texts.
         if (type.Kind == 'p' && (type.Name == "record" || oid == RecordOid)) return ("record", typeof(string[]));
+        if (type.Kind == 'c') return ("record", typeof(string[]));
         if (!Supported(type)) throw Unsupported();
         // Enum and SET values are their server text form; the server owns the label vocabulary, including empty labels.
         if (type.Kind is 'e' or 's') return ("text", typeof(string));

@@ -37,6 +37,7 @@ internal sealed class PgTypeCatalog
         string.Join(" OR ", Names.Select(name => "pg_catalog.nameeq(t.typname,'" + name + "'::pg_catalog.name)")) +
         ")) OR ((t.typtype OPERATOR(pg_catalog.=) 'e' OR t.typtype OPERATOR(pg_catalog.=) 's' OR " +
         "t.typtype OPERATOR(pg_catalog.=) 'b' OR t.typtype OPERATOR(pg_catalog.=) 'd' OR " +
+        "t.typtype OPERATOR(pg_catalog.=) 'c' OR " +
         "t.typtype OPERATOR(pg_catalog.=) 'm') AND " +
         "NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace)))";
 
@@ -83,7 +84,7 @@ internal sealed class PgTypeCatalog
                 if (row.Count != 12) throw InvalidCatalog();
                 // A same-named type outside pg_catalog is a user type, not the built-in one it resembles.
                 var fixedName = Names.Contains(row[3], StringComparer.Ordinal) && row[2] == "pg_catalog";
-                if (!fixedName && row[5] is not ("e" or "s" or "b" or "d" or "m")) throw InvalidCatalog();
+                if (!fixedName && row[5] is not ("e" or "s" or "b" or "d" or "c" or "m")) throw InvalidCatalog();
                 // Dynamic rows keep the explicit text codec (no scalar name) until native discovery refines them.
                 var type = ReadType(row, fixedName ? "pg_catalog" : row[2]!, fixedName ? null : "string");
                 if (fixedName)
@@ -147,6 +148,7 @@ internal sealed class PgTypeCatalog
         's' => type.Category == 'M' && type.Size > 0 && type.BaseTypeOid == 0 && type.ElementTypeOid == 0,
         'b' or 'm' => type.BaseTypeOid == 0,
         'd' => type.BaseTypeOid != 0,
+        'c' => type.Category == 'C' && type.Size == -1 && type.BaseTypeOid == 0 && type.ElementTypeOid == 0,
         _ => false
     };
     static uint ParseOid(string value, bool allowZero)
@@ -169,3 +171,4 @@ internal sealed class PgTypeCatalog
     }
     internal static IOException InvalidCatalog() => new("Invalid or inadequate PG built-in type catalog.");
 }
+
