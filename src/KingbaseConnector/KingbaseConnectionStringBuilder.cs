@@ -20,6 +20,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["Username"] = "",
         ["Password"] = "",
         ["Passfile"] = "",
+        ["Tcp Keepalive"] = false,
         ["WireProtocol"] = KingbaseWireProtocol.PostgreSql,
         ["CompatibilityMode"] = KingbaseCompatibilityMode.Auto,
         ["SSL Mode"] = KingbaseSslMode.VerifyFull,
@@ -91,6 +92,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     public int ConnectionPruningInterval { get => (int)this["Connection Pruning Interval"]; set => this["Connection Pruning Interval"] = value; }
     public int ConnectionLifetime { get => (int)this["Connection Lifetime"]; set => this["Connection Lifetime"] = value; }
     public int KeepAlive { get => (int)this["Keep Alive"]; set => this["Keep Alive"] = value; }
+    /// <summary>Enables TCP keepalive on physical sockets using the platform defaults.</summary>
+    public bool TcpKeepalive { get => (bool)this["Tcp Keepalive"]; set => this["Tcp Keepalive"] = value; }
     public string ApplicationName { get => (string)this["Application Name"]; set => this["Application Name"] = value; }
     public string SearchPath { get => (string)this["Search Path"]; set => this["Search Path"] = value; }
     public string ClientEncoding { get => (string)this["Client Encoding"]; set => this["Client Encoding"] = value; }

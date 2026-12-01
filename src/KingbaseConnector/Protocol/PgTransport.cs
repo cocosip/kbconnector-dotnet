@@ -14,12 +14,15 @@ internal sealed class PgTransport(TcpClient client, Stream stream, PgCertificate
 
     internal Stream Stream => Volatile.Read(ref _disposed) == 0 ? stream : throw new ObjectDisposedException(nameof(PgTransport));
 
+    /// <summary>True when SO_KEEPALIVE is enabled on the socket this transport owns.</summary>
+    internal bool IsKeepAliveEnabled => client.Client.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive) is int enabled && enabled != 0;
+
     internal static PgTransport Connect(string host, int port, KingbaseSslMode sslMode,
-        CancellationToken cancellationToken = default, string rootCertificate = "") =>
-        ConnectAsync(host, port, sslMode, cancellationToken, rootCertificate).GetAwaiter().GetResult();
+        CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false) =>
+        ConnectAsync(host, port, sslMode, cancellationToken, rootCertificate, keepalive).GetAwaiter().GetResult();
 
     internal static async Task<PgTransport> ConnectAsync(string host, int port, KingbaseSslMode sslMode,
-        CancellationToken cancellationToken = default, string rootCertificate = "")
+        CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(host) || host.IndexOf('\0') >= 0)
@@ -44,6 +47,7 @@ internal sealed class PgTransport(TcpClient client, Stream stream, PgCertificate
 #else
                 await client.ConnectAsync(host, port).ConfigureAwait(false);
 #endif
+                if (keepalive) client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 connectedStream = client.GetStream();
                 if (sslMode != KingbaseSslMode.Disable)
                 {

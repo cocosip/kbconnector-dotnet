@@ -114,7 +114,7 @@ internal sealed class PgPhysicalSession : IDisposable
             if (passwordProvider is not null)
                 password = await PgPasswordProvider.GetAsync(passwordProvider, settings, linked.Token).ConfigureAwait(false);
             CheckDeadline();
-            transport = await PgTransport.ConnectAsync(settings.Host, settings.Port, settings.SslMode, linked.Token, settings.RootCertificate).ConfigureAwait(false);
+            transport = await PgTransport.ConnectAsync(settings.Host, settings.Port, settings.SslMode, linked.Token, settings.RootCertificate, settings.TcpKeepalive).ConfigureAwait(false);
             using var abort = linked.Token.Register(() => { try { transport.Dispose(); } catch { } });
             CheckDeadline();
             wire = new PgWire(transport.Stream);
