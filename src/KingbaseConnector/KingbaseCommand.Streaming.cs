@@ -24,8 +24,8 @@ public sealed partial class KingbaseCommand
             const CommandBehavior known = CommandBehavior.SingleResult | CommandBehavior.KeyInfo | CommandBehavior.SingleRow |
                 CommandBehavior.SequentialAccess | CommandBehavior.CloseConnection;
             if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
-            if ((behavior & CommandBehavior.KeyInfo) != 0)
-                throw new NotSupportedException("Streaming KeyInfo requires an additional execution contract.");
+            if ((behavior & CommandBehavior.KeyInfo) != 0 && batchCommands is not null)
+                throw new NotSupportedException("Streaming batch KeyInfo requires an additional execution contract.");
             if (batchCommands is null)
             {
                 if (_type != CommandType.Text) throw new NotSupportedException("Only Text commands are implemented.");

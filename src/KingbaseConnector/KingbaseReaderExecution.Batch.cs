@@ -19,7 +19,7 @@ internal sealed partial class KingbaseReaderExecution
         _batch = batch; _batchCommands = commands; _transaction = transaction;
         _caller.ThrowIfCancellationRequested();
         using var startAbort = _caller.CanBeCanceled ? _caller.Register(Abort) : default;
-        await StartNextBatchItemAsync(_token).ConfigureAwait(false); _header = _rows!.Header;
+        await StartNextBatchItemAsync(_token).ConfigureAwait(false); _header = DecorateHeader(_rows!.Header);
         if (_connection.HasCallbackFailure(_session!, _generation))
         { await DrainAsync().ConfigureAwait(false); ThrowCallbacks(); }
         CheckCancellation(CancellationToken.None);

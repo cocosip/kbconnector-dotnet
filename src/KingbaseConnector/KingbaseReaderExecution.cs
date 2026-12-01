@@ -40,6 +40,7 @@ internal sealed partial class KingbaseReaderExecution
     int _recordsAffected = -1;
     PgParameterBindings? _bindings;
     PgTextResult? _header;
+    IReadOnlyList<PgTextResult>? _metadata;
     bool _acknowledged;
     bool _failed;
     bool _cleaning;
@@ -71,9 +72,19 @@ internal sealed partial class KingbaseReaderExecution
         using var start = CancellationTokenSource.CreateLinkedTokenSource(_caller, _token);
         using var startAbort = _caller.CanBeCanceled ? _caller.Register(Abort) : default;
         _bindings = bindings;
+        // SequentialAccess KeyInfo is resolved from a describe-only round trip before the statement runs, then
+        // pinned to the execution header. The session is exclusive once rows flow, so it cannot be enriched later.
+        if ((_behavior & CommandBehavior.KeyInfo) != 0)
+        {
+            var discovery = await _queries!.DescribeAsync(bindings.Sql, _session!.Catalog,
+                bindings.Parameters.Select(p => p.TypeOid).ToArray(), start.Token, _caller).ConfigureAwait(false);
+            _metadata = await KingbaseCommand.EnrichMetadataCoreAsync(_session, discovery, bindings.Sql, start.Token).ConfigureAwait(false);
+            ValidateSession();
+        }
         _rows = await _session!.Queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, start.Token, ValidateSession, prepared, attach,
             callerToken: _caller).ConfigureAwait(false);
-        _header = _rows.Header;
+        _header = DecorateHeader(_rows.Header);
+        if (_metadata is not null) PgColumnMetadata.VerifyStable(_metadata, [_header]);
         await ValidateHeaderAsync().ConfigureAwait(false);
         if (_connection.HasCallbackFailure(_session, _generation))
         { await DrainAsync().ConfigureAwait(false); ThrowCallbacks(); }
@@ -157,7 +168,7 @@ internal sealed partial class KingbaseReaderExecution
         if (_hidden) return false;
         if (_returnedRow && (_behavior & CommandBehavior.SingleRow) != 0) { await DrainAllCoreAsync(call).ConfigureAwait(false); return false; }
         var read = _peeked || await _rows!.ReadRowAsync(call).ConfigureAwait(false); _peeked = false;
-        _header = _rows!.Header;
+        _header = DecorateHeader(_rows!.Header);
         _onRow = read; _returnedRow |= read; _hasRows |= read; return read;
     }, token);
     internal Task<bool> NextResultAsync(CancellationToken token) => RunAsync(async call =>
@@ -167,10 +178,17 @@ internal sealed partial class KingbaseReaderExecution
         { await DrainAllCoreAsync(call).ConfigureAwait(false); _hidden = true; return false; }
         await _rows!.DrainAsync(call).ConfigureAwait(false); AcknowledgeCurrent();
         if (HasMoreBatchItems)
-        { await StartNextBatchItemAsync(call).ConfigureAwait(false); _header = _rows!.Header; _hasRows = false; _returnedRow = false; return true; }
+        { await StartNextBatchItemAsync(call).ConfigureAwait(false); _header = DecorateHeader(_rows!.Header); _hasRows = false; _returnedRow = false; return true; }
         _hidden = true; return false;
     }, token);
     void ResetColumn() { _ordinal = -1; _materialized = false; _value = null; _field = null; _childVersion++; }
+
+    // The described (and already bounded) metadata travels with every header refresh, so schema calls on a
+    // streaming reader report the same origins, keys and nullability as the buffered path.
+    PgTextResult DecorateHeader(PgTextResult header) => _metadata is { Count: > 0 } metadata && metadata[0].Metadata is { } values
+        ? new PgTextResult(header.Columns, header.Rows, header.CommandTag, header.DateStyle, header.IntervalStyle,
+            values, metadata[0].MetadataVersions)
+        : header;
 
     async Task<int> SelectAsync(int ordinal, CancellationToken token)
     {
