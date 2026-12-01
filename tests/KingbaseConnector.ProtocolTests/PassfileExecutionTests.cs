@@ -66,6 +66,8 @@ public sealed class PassfileExecutionTests
     {
         var path = Path.Combine(Path.GetTempPath(), "kbconnector-passfile-" + Guid.NewGuid().ToString("N") + ".conf");
         File.WriteAllText(path, content + "\n");
+        // A passfile is private by contract, and the default umask on Unix would make it group readable.
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         return path;
     }
 }
