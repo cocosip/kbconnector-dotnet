@@ -62,14 +62,8 @@ public sealed partial class KingbaseConnection
         catch { table?.Dispose(); throw; }
     }
 
-    // MySQL mode emulates a MySQL information_schema: its routines/parameters views omit the UDT, interval, radix and
-    // default columns those projections read. SQL Server mode quotes identifiers with brackets and has no
-    // information_schema.attributes, so only TypeAttributes stays gated there.
-    static bool ObjectCollectionSupported(KingbaseCompatibilityMode mode, string name) => mode switch
-    {
-        KingbaseCompatibilityMode.PostgreSql or KingbaseCompatibilityMode.Oracle => true,
-        KingbaseCompatibilityMode.SqlServer => name != "TypeAttributes",
-        KingbaseCompatibilityMode.MySql => name is not ("Functions" or "Procedures" or "ProcedureParameters"),
-        _ => false
-    };
+    // Every object collection now derives its facts from the catalog, so only the SQL Server mode's TypeAttributes
+    // stays gated: that mode has no information_schema.attributes view and the collection has no catalog source yet.
+    static bool ObjectCollectionSupported(KingbaseCompatibilityMode mode, string name) =>
+        mode != KingbaseCompatibilityMode.SqlServer || name != "TypeAttributes";
 }
