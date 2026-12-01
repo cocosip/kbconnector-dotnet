@@ -110,4 +110,53 @@ public sealed class DiagnosticsExecutionTests
         Assert.Equal(Frame('P', Join([0], Encoding.UTF8.GetBytes(sql + "\0"), [0, 0])), frames[0]);
         await stream.WriteAsync(Join(Frame('1'), Frame('2'), Frame('n'), Frame('C', Encoding.UTF8.GetBytes(tag + "\0")), Frame('Z', [(byte)status])), token);
     }
+
+    [Fact]
+    public async Task CopyLifecycleReportsFormatDirectionAndRowsWithoutSql()
+    {
+        using var capture = new Capture();
+        await CopyExecutionTests.Run(async (connection, token) =>
+        {
+            using var copy = await connection.BeginRawBinaryCopyAsync("COPY items TO STDOUT (FORMAT BINARY)", token);
+            using var received = new MemoryStream(); await copy.CopyToAsync(received, 4096, token);
+        }, async (stream, token) =>
+        {
+            await ReadQueryAsync(stream, token);
+            await stream.WriteAsync(Join(CopyExecutionTests.Response(false, true), Frame('d'), Frame('d', new byte[] { 1 }), Frame('c'), CopyExecutionTests.Tail(2)), token);
+        });
+        lock (capture.Events)
+        {
+            Assert.Contains(capture.Events, item => item.EventName == "CopyStarted" &&
+                (string)item.Payload![1]! == "binary" && (string)item.Payload![2]! == "export");
+            Assert.Contains(capture.Events, item => item.EventName == "CopyFinished" &&
+                (string)item.Payload![1]! == "binary" && (string)item.Payload![2]! == "export" &&
+                (long)item.Payload![4]! == 2L && (string)item.Payload![5]! == "");
+        }
+    }
+
+    [Fact]
+    public async Task CanceledCopyReportsImportWithoutRows()
+    {
+        using var capture = new Capture();
+        await CopyExecutionTests.Run(async (connection, token) =>
+        {
+            var copy = await connection.BeginRawBinaryCopyAsync("COPY items FROM STDIN (FORMAT BINARY)", token);
+            await copy.WriteAsync(new byte[9], 0, 9, token);
+            await copy.CancelAsync(token);
+        }, async (stream, token) =>
+        {
+            await ReadQueryAsync(stream, token);
+            await stream.WriteAsync(CopyExecutionTests.Response(true, true), token);
+            Assert.Equal('d', (await CopyExecutionTests.Frontend(stream, token)).Code);
+            Assert.Equal('f', (await CopyExecutionTests.Frontend(stream, token)).Code);
+            await stream.WriteAsync(CopyExecutionTests.Error("57014"), token);
+        });
+        lock (capture.Events)
+        {
+            Assert.Contains(capture.Events, item => item.EventName == "CopyStarted" &&
+                (string)item.Payload![1]! == "binary" && (string)item.Payload![2]! == "import");
+            Assert.Contains(capture.Events, item => item.EventName == "CopyFinished" &&
+                (string)item.Payload![2]! == "import" && (long)item.Payload![4]! == -1L);
+        }
+    }
 }

@@ -33,6 +33,8 @@ public sealed class DiagnosticsTests
         KingbaseConnectorEventSource.Log.PoolDisposed(3);
         KingbaseConnectorEventSource.Log.TransactionStarted(11, "READ COMMITTED", readOnly: true);
         KingbaseConnectorEventSource.Log.TransactionEnded(11, "commit");
+        KingbaseConnectorEventSource.Log.CopyStarted(12, "binary", "export");
+        KingbaseConnectorEventSource.Log.CopyFinished(12, "binary", "export", 30L, 2L, "");
 
         var expected = new (string Name, object?[] Payload)[]
         {
@@ -47,6 +49,8 @@ public sealed class DiagnosticsTests
             ("PoolDisposed", [3]),
             ("TransactionStarted", [11, "READ COMMITTED", true]),
             ("TransactionEnded", [11, "commit"]),
+            ("CopyStarted", [12, "binary", "export"]),
+            ("CopyFinished", [12, "binary", "export", 30L, 2L, ""]),
         };
         // Other test collections emit into the same process-wide source, so the assertion is an ordered subsequence.
         lock (capture.Events)
