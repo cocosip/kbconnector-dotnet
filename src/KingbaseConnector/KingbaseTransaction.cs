@@ -10,10 +10,24 @@ internal enum KingbaseTransactionOperation { None, Begin, Commit, Rollback, Save
 public sealed class KingbaseTransaction : DbTransaction
 {
     readonly KingbaseConnection _owner;
+    static int _nextId;
     int _disposed;
     int _outcomeUnknown;
+    int _started;
+    int _ended;
     internal int SavepointNameByteLimit { get; set; }
+    internal int Id { get; } = System.Threading.Interlocked.Increment(ref _nextId);
     internal KingbaseTransaction(KingbaseConnection owner, IsolationLevel isolationLevel) { _owner = owner; IsolationLevel = isolationLevel; }
+    internal void Start(string isolation, bool readOnly)
+    {
+        Volatile.Write(ref _started, 1);
+        KingbaseConnectorEventSource.Log.TransactionStarted(Id, isolation, readOnly);
+    }
+    internal void End(string outcome)
+    {
+        if (Volatile.Read(ref _started) == 0 || Interlocked.Exchange(ref _ended, 1) != 0) return;
+        KingbaseConnectorEventSource.Log.TransactionEnded(Id, outcome);
+    }
     /// <summary>The isolation requested at Begin, with Unspecified normalized to ReadCommitted.</summary>
     public override IsolationLevel IsolationLevel { get; }
     protected override DbConnection? DbConnection => _owner.OwnsTransaction(this) ? _owner : null;
@@ -84,6 +98,7 @@ public sealed class KingbaseTransaction : DbTransaction
         if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(KingbaseTransaction));
         using var command = new KingbaseCommand(operation == KingbaseTransactionOperation.Commit ? "COMMIT" : "ROLLBACK", _owner, this, operation);
         await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        End(operation == KingbaseTransactionOperation.Commit ? "commit" : "rollback");
     }
     internal async Task CleanupAsync()
     {
@@ -94,6 +109,7 @@ public sealed class KingbaseTransaction : DbTransaction
             // Cleanup remains bounded even when the application's Command Timeout is unlimited.
             using var command = new KingbaseCommand("ROLLBACK", _owner, this, KingbaseTransactionOperation.Rollback) { CommandTimeout = 5 };
             await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+            End("dispose");
         }
         catch { _owner.CloseTransaction(this); }
     }

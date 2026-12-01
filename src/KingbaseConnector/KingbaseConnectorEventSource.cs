@@ -70,4 +70,16 @@ public sealed class KingbaseConnectorEventSource : EventSource
     {
         if (IsEnabled()) WriteEvent(9, id, kind, elapsedMilliseconds, affected, sqlState);
     }
+
+    [Event(10, Level = EventLevel.Informational, Message = "Transaction {0} started ({1}, read-only: {2}).")]
+    public void TransactionStarted(int id, string isolation, bool readOnly)
+    {
+        if (IsEnabled()) WriteEvent(10, id, isolation, readOnly);
+    }
+
+    [Event(11, Level = EventLevel.Informational, Message = "Transaction {0} ended ({1}).")]
+    public void TransactionEnded(int id, string outcome)
+    {
+        if (IsEnabled()) WriteEvent(11, id, outcome);
+    }
 }

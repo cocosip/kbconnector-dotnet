@@ -313,6 +313,7 @@ public sealed partial class KingbaseConnection : DbConnection
             try { await transaction.CleanupAsync().ConfigureAwait(false); } catch { }
             throw;
         }
+        transaction.Start(isolation, readOnly == true);
         return transaction;
     }
     internal bool OwnsTransaction(KingbaseTransaction transaction) { lock (_sync) return ReferenceEquals(_transaction, transaction); }
