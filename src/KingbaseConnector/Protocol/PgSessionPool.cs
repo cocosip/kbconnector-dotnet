@@ -38,6 +38,8 @@ internal sealed class PgSessionPool : IDisposable
     readonly Timer _timer;
     readonly Action<PgSessionPool>? _onEmpty;
     readonly KingbasePasswordProvider? _passwordProvider;
+    static int _nextId;
+    readonly int _id = Interlocked.Increment(ref _nextId);
     string _configuration;
     long _generation;
     long _lastPruned = Stopwatch.GetTimestamp();
@@ -98,11 +100,17 @@ internal sealed class PgSessionPool : IDisposable
                     }
                     linked.Token.ThrowIfCancellationRequested();
                     if (budget != 0 && elapsed.ElapsedMilliseconds >= budget) throw new TimeoutException("The Kingbase pooled opening timed out.");
+                    Lease? granted = null; var sessions = 0; var idle = 0;
                     lock (_sync)
                     {
                         ThrowIfDisposed();
-                        if (entry.Generation == _generation) { entry.State = EntryState.Leased; entry.CheckedAt = Stopwatch.GetTimestamp(); return new Lease(this, entry); }
+                        if (entry.Generation == _generation)
+                        {
+                            entry.State = EntryState.Leased; entry.CheckedAt = Stopwatch.GetTimestamp();
+                            granted = new Lease(this, entry); sessions = _entries.Count; idle = _idle.Count;
+                        }
                     }
+                    if (granted is not null) { KingbaseConnectorEventSource.Log.PoolRented(_id, sessions, idle); return granted; }
                     Retire(entry); entry = null; // A clear raced initialization; reacquire under the original deadline.
                 }
                 catch { if (entry is not null) Retire(entry); throw; }
@@ -165,6 +173,9 @@ internal sealed class PgSessionPool : IDisposable
             }
         }
         DrainRetired(); Reclaim();
+        int sessions, idle;
+        lock (_sync) { sessions = _entries.Count; idle = _idle.Count; }
+        KingbaseConnectorEventSource.Log.PoolReturned(_id, sessions, idle);
     }
 
     void Cancel(Waiter waiter)

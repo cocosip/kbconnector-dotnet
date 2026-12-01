@@ -9,6 +9,8 @@ namespace KingbaseConnector;
 public sealed partial class KingbaseConnection : DbConnection
 {
     readonly object _sync = new();
+    static int _nextId;
+    readonly int _id = System.Threading.Interlocked.Increment(ref _nextId);
     readonly KingbaseDataSource? _owner;
     KingbaseConnectionStringBuilder _settings = new();
     PgPhysicalSession? _session;
@@ -107,6 +109,7 @@ public sealed partial class KingbaseConnection : DbConnection
                 throw new NotSupportedException("The Kingbase session no longer reports UTF8 encoding.");
             if (_owner is null) Publish(); else _owner.PublishOpen(Publish);
             Notify(ConnectionState.Connecting, ConnectionState.Open);
+            KingbaseConnectorEventSource.Log.ConnectionOpened(_id, _session!.Identity.EffectiveMode.ToString(), _lease is not null);
 
             void Publish()
             {
@@ -210,6 +213,7 @@ public sealed partial class KingbaseConnection : DbConnection
             catch (Exception error) { failure ??= error; }
             lock (_sync) { if (ReferenceEquals(_closing, completion)) _closing = null; }
             try { Notify(previous, ConnectionState.Closed); } catch (Exception error) { failure ??= error; }
+            KingbaseConnectorEventSource.Log.ConnectionClosed(_id);
             if (failure is null) completion.TrySetResult(null); else completion.TrySetException(failure);
         }
     }
@@ -470,7 +474,7 @@ public sealed partial class KingbaseConnection : DbConnection
             _operationCancel = null;
         }
         try { if (lease is not null) lease.ReturnAsync(canReset: false).GetAwaiter().GetResult(); else session.Dispose(); }
-        finally { Notify(previous, ConnectionState.Broken); }
+        finally { Notify(previous, ConnectionState.Broken); KingbaseConnectorEventSource.Log.ConnectionBroken(_id); }
     }
     PgPhysicalSession OpenSession()
     {
