@@ -7,6 +7,8 @@ namespace KingbaseConnector.Protocol;
 
 internal sealed class PgTextCodecs
 {
+    /// <summary>The PostgreSQL catalog OID of the void pseudo-type.</summary>
+    internal const uint VoidOid = 2278;
     const int MaxTextBytes = 1024 * 1024;
     readonly PgTypeCatalog _catalog;
 
@@ -201,7 +203,10 @@ internal sealed class PgTextCodecs
     {
         // Array types are identified by their catalog category: KingbaseES reports pg_catalog.name with element type "char",
         // so a nonzero typelem alone does not mean the type is an array.
-        if (!_catalog.ByOid.TryGetValue(oid, out var type) || type.Category == 'A' || !Supported(type)) throw Unsupported();
+        if (!_catalog.ByOid.TryGetValue(oid, out var type) || type.Category == 'A') throw Unsupported();
+        // Functions such as pg_sleep expose a void result whose text form is the empty string.
+        if (type.Kind == 'p' && (type.Name == "void" || oid == VoidOid)) return ("text", typeof(string));
+        if (!Supported(type)) throw Unsupported();
         // Enum and SET values are their server text form; the server owns the label vocabulary, including empty labels.
         if (type.Kind is 'e' or 's') return ("text", typeof(string));
         // A dynamic domain borrows its catalogued base codec; a native alias keeps text until its spec proves a codec.
