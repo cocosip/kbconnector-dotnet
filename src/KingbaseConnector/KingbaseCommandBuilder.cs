@@ -19,6 +19,70 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     bool _only;
     public KingbaseCommandBuilder() { }
     public KingbaseCommandBuilder(KingbaseDataAdapter? adapter) => DataAdapter = adapter;
+
+    /// <summary>Fills the command's parameters from the declared arguments of a routine, in ordinal order.</summary>
+    public static void DeriveParameters(KingbaseCommand command)
+    {
+        if (command is null) throw new ArgumentNullException(nameof(command));
+        var connection = command.Connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
+        if (command.Parameters.Count != 0)
+            throw new InvalidOperationException("Deriving parameters requires a command without parameters.");
+        var name = (command.CommandText ?? "").Trim();
+        if (name.Length == 0) throw new InvalidOperationException("Kingbase CommandText is empty.");
+        var parts = name.Split('.');
+        if (parts.Length > 2) throw new InvalidOperationException("A routine name accepts at most a schema and a name.");
+        var schema = parts.Length == 2 ? Strip(parts[0]) : null;
+        // pg_temp is an alias for the session's temporary schema (pg_temp_<n>), so the catalog filter needs the
+        // unrestricted search; the visible-session rule already excludes other sessions' temporary schemas.
+        if (schema is not null && schema.Equals("pg_temp", StringComparison.OrdinalIgnoreCase)) schema = null;
+        var routine = Strip(parts[parts.Length - 1]);
+        DataTable? found = null;
+        foreach (var collection in new[] { "Functions", "Procedures" })
+        {
+            found = connection.GetSchema(collection, [null, schema, routine, null]);
+            if (found.Rows.Count > 0) break;
+        }
+        if (found is null || found.Rows.Count == 0)
+            throw new InvalidOperationException($"The routine '{routine}' was not found.");
+        var schemas = found.Rows.Cast<DataRow>().Select(row => (string)row["ROUTINE_SCHEMA"]).Distinct().ToArray();
+        if (schemas.Length > 1)
+            throw new InvalidOperationException($"The routine '{routine}' exists in several schemas; qualify it with a schema name.");
+        // Overloads cannot be resolved before the argument values exist, so the caller declares those parameters.
+        if (found.Rows.Count > 1)
+            throw new NotSupportedException("Deriving parameters for an overloaded routine is unsupported; declare them explicitly.");
+        var specific = (string)found.Rows[0]["SPECIFIC_NAME"];
+        command.CommandType = CommandType.StoredProcedure;
+        Populate(command, connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specific, null]));
+    }
+
+    internal static void Populate(KingbaseCommand command, DataTable table)
+    {
+        foreach (var row in table.Rows.Cast<DataRow>().OrderBy(row => Convert.ToInt32(row["ORDINAL_POSITION"], CultureInfo.InvariantCulture)))
+        {
+            ParameterDirection direction;
+            switch (row["PARAMETER_MODE"] as string)
+            {
+                case "OUT": direction = ParameterDirection.Output; break;
+                case "INOUT": direction = ParameterDirection.InputOutput; break;
+                // A TABLE column is a result column of a table function, not a call argument.
+                case "TABLE": continue;
+                default: direction = ParameterDirection.Input; break;
+            }
+            var parameter = new KingbaseParameter
+            {
+                ParameterName = row["PARAMETER_NAME"] as string ?? "p" + row["ORDINAL_POSITION"],
+                Direction = direction
+            };
+            if (row["UDT_NAME"] as string is { Length: > 0 } udt) parameter.DataTypeName = udt;
+            command.Parameters.Add(parameter);
+        }
+    }
+
+    static string Strip(string identifier) =>
+        identifier.Length >= 2 && identifier[0] == '"' && identifier[identifier.Length - 1] == '"'
+            ? identifier.Substring(1, identifier.Length - 2).Replace("\"\"", "\"")
+            : identifier;
+
     public new KingbaseDataAdapter? DataAdapter { get => (KingbaseDataAdapter?)base.DataAdapter; set => base.DataAdapter = value; }
 #if !NETSTANDARD2_0
     [AllowNull]
