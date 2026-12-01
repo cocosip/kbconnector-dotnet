@@ -32,6 +32,9 @@ public sealed class KingbaseCopyStream : Stream
     readonly int _id = System.Threading.Interlocked.Increment(ref _nextId);
     int _started;
     string _sqlState = "";
+#if NET8_0_OR_GREATER
+    Activity? _activity;
+#endif
 
     internal KingbaseCopyStream(KingbaseConnection connection, PgPhysicalSession session, long generation,
         KingbaseCommand marker, CancellationTokenSource lifetime, CancellationToken caller, int timeout, int cleanupTimeout)
@@ -75,7 +78,12 @@ public sealed class KingbaseCopyStream : Stream
                 throw new NotSupportedException("The server COPY direction or format does not match the requested API.");
             }
             if (Interlocked.Exchange(ref _started, 1) == 0)
+            {
                 KingbaseConnectorEventSource.Log.CopyStarted(_id, binary ? "binary" : "text", _exchange.IsImport ? "import" : "export");
+#if NET8_0_OR_GREATER
+                _activity = KingbaseActivities.StartCopy(binary ? "binary" : "text", _exchange.IsImport ? "import" : "export");
+#endif
+            }
         }
         catch (Exception error) { throw Failure(error, _caller); }
     }
@@ -254,6 +262,11 @@ public sealed class KingbaseCopyStream : Stream
             KingbaseConnectorEventSource.Log.CopyFinished(_id, IsBinary ? "binary" : "text", IsImport ? "import" : "export",
                 _elapsed.ElapsedMilliseconds, copied is null ? -1L : (long)copied.Value, _sqlState);
             KingbaseConnectorEventSource.Log.RecordCopyDuration(_elapsed.ElapsedMilliseconds);
+#if NET8_0_OR_GREATER
+            if (_sqlState.Length == 0) KingbaseActivities.Succeeded(_activity);
+            else KingbaseActivities.Failed(_activity, _sqlState);
+            _activity?.Dispose();
+#endif
         }
         CompletionValidator = null;
         _exchange?.Release(); _abort.Dispose(); _stopTimer.Cancel();

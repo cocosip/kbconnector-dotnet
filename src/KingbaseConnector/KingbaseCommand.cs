@@ -135,6 +135,9 @@ public sealed partial class KingbaseCommand : DbCommand
     async Task<T> TracedAsync<T>(string kind, Func<Task<T>> execute)
     {
         var elapsed = Stopwatch.StartNew();
+#if NET8_0_OR_GREATER
+        var activity = KingbaseActivities.StartCommand(kind);
+#endif
         KingbaseConnectorEventSource.Log.CommandStarted(_id, kind);
         try
         {
@@ -142,15 +145,24 @@ public sealed partial class KingbaseCommand : DbCommand
             KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds,
                 result is KingbaseDataReader reader ? reader.RecordsAffected : -1, "");
             KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
+#if NET8_0_OR_GREATER
+            KingbaseActivities.Succeeded(activity);
+#endif
             return result;
         }
         catch (Exception error)
         {
-            KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds, -1,
-                error is KingbaseException failure ? failure.SqlState ?? "" : error is OperationCanceledException ? "57014" : "");
+            var state = error is KingbaseException failure ? failure.SqlState ?? "" : error is OperationCanceledException ? "57014" : "";
+            KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds, -1, state);
             KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
+#if NET8_0_OR_GREATER
+            KingbaseActivities.Failed(activity, state);
+#endif
             throw;
         }
+#if NET8_0_OR_GREATER
+        finally { activity?.Dispose(); }
+#endif
     }
 
     async Task<KingbaseDataReader?> OperationCoreAsync(Operation operation, CommandBehavior behavior, CancellationToken caller, bool scalar = false)
