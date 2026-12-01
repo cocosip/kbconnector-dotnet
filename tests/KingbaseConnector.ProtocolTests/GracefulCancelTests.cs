@@ -230,6 +230,175 @@ public sealed class GracefulCancelTests
     }
 
     [Fact]
+    public async Task StreamingRowCancelSendsACancelRequestKeepsTheSessionAndRethrowsTheCallerToken()
+    {
+        using var listener = PublicExecutionTests.Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var caller = new CancellationTokenSource();
+        using var connection = new KingbaseConnection(PublicExecutionTests.Settings(listener).ConnectionString);
+        var executed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelPacket = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var main = await listener.AcceptTcpClientAsync(guard.Token);
+            using var mainStream = main.GetStream();
+            await PublicExecutionTests.Initialize(mainStream, guard.Token);
+            await PublicExecutionTests.ReadExtended(mainStream, guard.Token);
+            await mainStream.WriteAsync(StreamingReaderExecutionTests.Header(1), guard.Token);
+            executed.SetResult();
+            using var cancel = await listener.AcceptTcpClientAsync(guard.Token);
+            using var cancelStream = cancel.GetStream();
+            var packet = new byte[16];
+            await cancelStream.ReadExactlyAsync(packet, guard.Token);
+            cancelPacket.SetResult(packet);
+            // The server answers the canceled streaming statement with its own error and a confirmed ready point.
+            await mainStream.WriteAsync(Join(ServerError("57014", "ERROR"), Ready('I')), guard.Token);
+            // The drained session must accept the next ordinary command.
+            await PublicExecutionTests.ReadExtended(mainStream, guard.Token);
+            await mainStream.WriteAsync(PublicExecutionTests.Value("7"), guard.Token);
+            Assert.Equal(0, await mainStream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await executed.Task.WaitAsync(guard.Token);
+        var running = reader.ReadAsync(caller.Token);
+        caller.Cancel();
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        Assert.Equal(caller.Token, canceled.CancellationToken);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        var packet = await cancelPacket.Task.WaitAsync(guard.Token);
+        Assert.Equal(16, packet.Length);
+        Assert.Equal(80877102, ReadInt32(packet, 4));
+        Assert.Equal(1, ReadInt32(packet, 8));
+        Assert.Equal(2, ReadInt32(packet, 12));
+        reader.Close();
+        using var after = new KingbaseCommand("SELECT 7", connection);
+        Assert.Equal(7, await after.ExecuteScalarAsync(guard.Token));
+        Assert.False(listener.Pending());
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task StreamingRowCommandCancelStillRetiresPromptlyAndSendsNoCancelRequest()
+    {
+        using var listener = PublicExecutionTests.Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var connection = new KingbaseConnection(PublicExecutionTests.Settings(listener).ConnectionString);
+        var executed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var main = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = main.GetStream();
+            await PublicExecutionTests.Initialize(stream, guard.Token);
+            await PublicExecutionTests.ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(StreamingReaderExecutionTests.Header(1), guard.Token);
+            executed.SetResult();
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await executed.Task.WaitAsync(guard.Token);
+        var running = reader.ReadAsync(CancellationToken.None);
+        command.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        Assert.Equal(ConnectionState.Broken, connection.State);
+        Assert.False(listener.Pending());
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task StreamingRowDrainGraceExpiryRetiresWhenTheServerNeverCompletesTheCanceledStatement()
+    {
+        using var listener = PublicExecutionTests.Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var caller = new CancellationTokenSource();
+        var settings = PublicExecutionTests.Settings(listener);
+        settings.CleanupTimeout = 1;
+        using var connection = new KingbaseConnection(settings.ConnectionString);
+        var executed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var main = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = main.GetStream();
+            await PublicExecutionTests.Initialize(stream, guard.Token);
+            await PublicExecutionTests.ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(StreamingReaderExecutionTests.Header(1), guard.Token);
+            executed.SetResult();
+            using var cancel = await listener.AcceptTcpClientAsync(guard.Token);
+            using var cancelStream = cancel.GetStream();
+            await cancelStream.ReadExactlyAsync(new byte[16], guard.Token);
+            // Never complete the canceled exchange: the drain grace must retire the session.
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await executed.Task.WaitAsync(guard.Token);
+        var running = reader.ReadAsync(caller.Token);
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        caller.Cancel();
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        Assert.Equal(caller.Token, canceled.CancellationToken);
+        Assert.InRange(elapsed.Elapsed, TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(5));
+        Assert.Equal(ConnectionState.Broken, connection.State);
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task StreamingRowCancelInsideATransactionReportsFailedStatusAndRollbackRecovers()
+    {
+        using var listener = PublicExecutionTests.Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var caller = new CancellationTokenSource();
+        using var connection = new KingbaseConnection(PublicExecutionTests.Settings(listener).ConnectionString);
+        var executed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var main = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = main.GetStream();
+            await PublicExecutionTests.Initialize(stream, guard.Token);
+            await SavepointExecutionTests.Limit(stream, guard.Token);
+            await PublicExecutionTests.ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(Result("BEGIN", 'T'), guard.Token);
+            await PublicExecutionTests.ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(StreamingReaderExecutionTests.Header(1), guard.Token);
+            executed.SetResult();
+            using var cancel = await listener.AcceptTcpClientAsync(guard.Token);
+            using var cancelStream = cancel.GetStream();
+            var packet = new byte[16];
+            await cancelStream.ReadExactlyAsync(packet, guard.Token);
+            Assert.Equal(80877102, ReadInt32(packet, 4));
+            // A canceled streaming statement inside an explicit transaction leaves the transaction failed.
+            await stream.WriteAsync(Join(ServerError("57014", "ERROR"), Ready('E')), guard.Token);
+            await PublicExecutionTests.ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(Result("ROLLBACK", 'I'), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var transaction = await connection.BeginTransactionAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
+        command.Transaction = (KingbaseTransaction)transaction;
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await executed.Task.WaitAsync(guard.Token);
+        var running = reader.ReadAsync(caller.Token);
+        caller.Cancel();
+        var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running);
+        Assert.Equal(caller.Token, canceled.CancellationToken);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        reader.Close();
+        await transaction.RollbackAsync(guard.Token);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
     public async Task ARealServerErrorArrivingBeforeTheCancelKeepsItsIdentity()
     {
         using var listener = PublicExecutionTests.Listen();

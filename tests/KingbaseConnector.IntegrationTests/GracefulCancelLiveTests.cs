@@ -91,6 +91,32 @@ public sealed class GracefulCancelLiveTests
             Assert.NotEqual(0L, await BackendPidAsync(canceled, token));
         });
 
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task StreamingReaderCancellationDrainsAndKeepsTheBackendSession(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            await using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            var pid = await BackendPidAsync(connection, token);
+            using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
+            using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+            caller.CancelAfter(TimeSpan.FromMilliseconds(400));
+            using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+            var watch = Stopwatch.StartNew();
+            // The reader is blocked on the first row of a slow statement: the drain keeps the same backend session.
+            var canceled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(caller.Token));
+            Assert.Equal(caller.Token, canceled.CancellationToken);
+            Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(5));
+            reader.Close();
+            Assert.Equal(ConnectionState.Open, connection.State);
+            Assert.Equal(pid, await BackendPidAsync(connection, token));
+            Assert.Equal(42, await ScalarAsync(connection, "SELECT 42", token));
+        });
+
     static async Task CancelSleepAsync(KingbaseConnection connection, CancellationToken token)
     {
         using var command = new KingbaseCommand("SELECT pg_sleep(8)", connection) { CommandTimeout = 0 };
