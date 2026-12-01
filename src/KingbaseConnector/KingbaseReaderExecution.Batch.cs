@@ -61,9 +61,18 @@ internal sealed partial class KingbaseReaderExecution
             command.PreparedGeneration == _generation && statement.Sql == bindings.Sql && statement.LexicalStatus == status &&
             statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
         if (!usePrepared) command.Prepared = null;
+        // Each batch item carries its own described shape, so KeyInfo is resolved per statement rather than once.
+        _metadata = null;
+        if ((_behavior & CommandBehavior.KeyInfo) != 0)
+        {
+            var discovery = await _queries.DescribeAsync(bindings.Sql, _session.Catalog,
+                bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, _caller).ConfigureAwait(false);
+            _metadata = await KingbaseCommand.EnrichMetadataCoreAsync(_session, discovery, bindings.Sql, token).ConfigureAwait(false);
+        }
         _rows = await _queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, token, ValidateSession, usePrepared ? statement : null,
             prepared => { lock (_command.SyncRoot) if (Volatile.Read(ref _finished) == 0) { command.Prepared = prepared; command.PreparedGeneration = _generation; } },
             CheckStatementDeadline, _caller).ConfigureAwait(false);
+        if (_metadata is not null) PgColumnMetadata.VerifyStable(_metadata, [DecorateHeader(_rows.Header)]);
         if (_rows.IsSynchronized) AcknowledgeCurrent();
         await ValidateHeaderAsync().ConfigureAwait(false);
     }
