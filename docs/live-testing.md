@@ -766,3 +766,11 @@ Keep raw LIVE records external; real-server TLS remains deferred and offline TLS
 - The source keeps the view's rules: `attribute_default` from `pg_get_expr`, `is_nullable` from `attnotnull` plus the domain's `typnotnull`, limits from the `_pg_*` helpers over the domain-resolved type, and collation from `attcollation` excluding the default collation. It adds the driver's temporary-session exclusion on the type's namespace, which the view does not have, so another session's committed temporary type stays hidden like its other UDT rows.
 - SQL Server mode maps `varchar` to a base type that carries no length, so an attribute of it reports `USER-DEFINED` and no character length there; the other modes report the server's spelling and limits. This follows the same base-type rule recorded for the E106 columns.
 - Offline regressions stay at 2,791 protocol and 534 unit cases per runtime after the UDT SQL-shape assertions moved to the catalog predicates.
+
+## KeyInfo in every mode (E109)
+
+`PgColumnMetadata` now reads the index arrays through `unnest(...) WITH ORDINALITY` and compares the serial-default patterns one at a time instead of using `ARRAY[...] = ANY`, so the catalog query runs in the MySQL, Oracle and SQL Server modes and the mode guard is gone from the execution path.
+
+- The full LIVE suite is 632 cases on net10.0 with no skips: four new cases read a temporary table's base names, primary key, single-column unique key and nullability in every mode, and the earlier PostgreSQL-only cases (identity, generated columns, joins, views, inheritance, permission and snapshot-isolation cases) still pass on the rewritten query.
+- The single-column unique rule also accepts the mode's `sys` builtin schema: SQL Server mode keeps its `varchar` opclass there, so without it the same key would be reported as unique in three modes and unknown in one. A user schema literally named `sys` with a hand-made default opclass is the documented edge of that rule.
+- Offline regressions stay at 2,791 protocol and 534 unit cases per runtime; the fake-peer KeyInfo cases validate the same 19-column metadata response.
