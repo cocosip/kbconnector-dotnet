@@ -53,6 +53,13 @@ public sealed class DiagnosticsExecutionTests
             Assert.Contains("PoolRented", names);
             Assert.Contains("PoolReturned", names);
             Assert.Contains("ConnectionClosed", names);
+            Assert.Contains("PoolCreated", names);
+            Assert.Contains("PoolDisposed", names);
+            Assert.Contains("CommandStarted", names);
+            Assert.Contains("CommandFinished", names);
+            var finished = capture.Events.Single(item => item.EventName == "CommandFinished");
+            Assert.Equal("scalar", finished.Payload![1]);
+            Assert.Equal("", finished.Payload![4]);
             Assert.All(capture.Events, item => Assert.DoesNotContain(item.Payload!,
                 value => value is string text && text.Contains("SELECT", StringComparison.Ordinal)));
         }
