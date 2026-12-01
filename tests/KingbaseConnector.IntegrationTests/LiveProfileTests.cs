@@ -667,19 +667,20 @@ public sealed class LiveProfileTests
     });
 
     [LiveFact(writes: true)]
-    public Task PgBatchUnsupportedReturningRetainsAcknowledgedCount() => LiveProfile.RunPg(async (settings, token) =>
+    public Task PgBatchArrayReturningRetainsAcknowledgedCounts() => LiveProfile.RunPg(async (settings, token) =>
     {
         using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);
         await Scalar(connection, "CREATE TEMP TABLE kb_live_batch_count (id int)", token);
         await Scalar(connection, "INSERT INTO kb_live_batch_count VALUES (0)", token);
         using var batch = connection.CreateBatch();
-        batch.BatchCommands.Add(new("UPDATE kb_live_batch_count SET id=id+1 RETURNING ROW(id)"));
+        // E100 made array columns readable, so an array RETURNING now executes instead of failing late.
+        batch.BatchCommands.Add(new("UPDATE kb_live_batch_count SET id=id+1 RETURNING ARRAY[id]"));
         batch.BatchCommands.Add(new("UPDATE kb_live_batch_count SET id=id+100"));
-        await Assert.ThrowsAsync<NotSupportedException>(() => batch.ExecuteNonQueryAsync(token));
-        Assert.Equal(0, batch.FailedCommandIndex); Assert.Equal(1, batch.BatchCommands[0].RecordsAffected);
+        Assert.Equal(2, await batch.ExecuteNonQueryAsync(token));
+        Assert.Equal(1, batch.BatchCommands[0].RecordsAffected);
         Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[0].ExecutionStatus);
-        Assert.Equal(KingbaseBatchCommandStatus.NotExecuted, batch.BatchCommands[1].ExecutionStatus);
-        Assert.Equal(1, await Scalar(connection, "SELECT id FROM kb_live_batch_count", token));
+        Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[1].ExecutionStatus);
+        Assert.Equal(101, await Scalar(connection, "SELECT id FROM kb_live_batch_count", token));
     });
 
     [LiveFact(writes: true)]
