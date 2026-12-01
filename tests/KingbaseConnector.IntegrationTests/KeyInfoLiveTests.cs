@@ -230,4 +230,26 @@ public sealed class KeyInfoLiveTests
         }
         finally { await Scalar(other, "DROP SCHEMA " + schema + " CASCADE", token); }
     });
-}
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task KeyInfoReportsTheBaseTableFactsInEveryMode(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);
+        await Scalar(connection, "CREATE TEMP TABLE kb_mode_keyinfo(id integer PRIMARY KEY, code varchar(20) NOT NULL UNIQUE, amount numeric(10,2))", token);
+        await Scalar(connection, "INSERT INTO kb_mode_keyinfo VALUES(1,'a',1.5)", token);
+        using var command = new KingbaseCommand("SELECT id AS key_id, code, amount FROM kb_mode_keyinfo", connection);
+        using (var reader = await command.ExecuteReaderAsync(CommandBehavior.KeyInfo, token))
+        {
+            var columns = reader.GetColumnSchema();
+            Assert.Equal(new[] { "id", "code", "amount" }, columns.Select(column => column.BaseColumnName));
+            Assert.All(columns, column => Assert.Equal("kb_mode_keyinfo", column.BaseTableName));
+            Assert.True(columns[0].IsKey); Assert.True(columns[0].IsUnique); Assert.False(columns[0].AllowDBNull);
+            Assert.False(columns[1].IsKey); Assert.True(columns[1].IsUnique); Assert.False(columns[1].AllowDBNull);
+            Assert.False(columns[2].IsKey); Assert.False(columns[2].IsUnique); Assert.True(columns[2].AllowDBNull);
+            Assert.True(await reader.ReadAsync(token)); Assert.Equal(1, reader.GetInt32(0));
+        }
+    });}
