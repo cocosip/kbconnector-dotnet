@@ -82,4 +82,16 @@ public sealed class KingbaseConnectorEventSource : EventSource
     {
         if (IsEnabled()) WriteEvent(11, id, outcome);
     }
+
+    [Event(12, Level = EventLevel.Informational, Message = "Copy {0} started ({1} {2}).")]
+    public void CopyStarted(int id, string format, string direction)
+    {
+        if (IsEnabled()) WriteEvent(12, id, format, direction);
+    }
+
+    [Event(13, Level = EventLevel.Informational, Message = "Copy {0} finished ({1} {2}, {3} ms, {4} rows, sqlstate {5}).")]
+    public void CopyFinished(int id, string format, string direction, long elapsedMilliseconds, long rows, string sqlState)
+    {
+        if (IsEnabled()) WriteEvent(13, id, format, direction, elapsedMilliseconds, rows, sqlState);
+    }
 }

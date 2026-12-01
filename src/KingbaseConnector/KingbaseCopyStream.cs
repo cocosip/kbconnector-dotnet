@@ -28,6 +28,10 @@ public sealed class KingbaseCopyStream : Stream
     int _timedOut;
     bool _disposed;
     bool _completed;
+    static int _nextId;
+    readonly int _id = System.Threading.Interlocked.Increment(ref _nextId);
+    int _started;
+    string _sqlState = "";
 
     internal KingbaseCopyStream(KingbaseConnection connection, PgPhysicalSession session, long generation,
         KingbaseCommand marker, CancellationTokenSource lifetime, CancellationToken caller, int timeout, int cleanupTimeout)
@@ -70,6 +74,8 @@ public sealed class KingbaseCopyStream : Stream
                 await CancelCoreAsync(CancellationToken.None, deliverCallbacks: false).ConfigureAwait(false);
                 throw new NotSupportedException("The server COPY direction or format does not match the requested API.");
             }
+            if (Interlocked.Exchange(ref _started, 1) == 0)
+                KingbaseConnectorEventSource.Log.CopyStarted(_id, binary ? "binary" : "text", _exchange.IsImport ? "import" : "export");
         }
         catch (Exception error) { throw Failure(error, _caller); }
     }
@@ -218,6 +224,8 @@ public sealed class KingbaseCopyStream : Stream
 
     Exception Failure(Exception error, CancellationToken token)
     {
+        if (error is PgQueryException rejection) _sqlState = rejection.ServerError.SqlState ?? "";
+        else if (token.IsCancellationRequested || _caller.IsCancellationRequested || _lifetimeToken.IsCancellationRequested) _sqlState = "57014";
         if (Volatile.Read(ref _finished) == 0)
         {
             if (_exchange?.IsSynchronized != true) Abort();
@@ -240,6 +248,12 @@ public sealed class KingbaseCopyStream : Stream
     void Finish()
     {
         if (Interlocked.Exchange(ref _finished, 1) != 0) return;
+        if (Volatile.Read(ref _started) != 0)
+        {
+            var copied = RowsCopied;
+            KingbaseConnectorEventSource.Log.CopyFinished(_id, IsBinary ? "binary" : "text", IsImport ? "import" : "export",
+                _elapsed.ElapsedMilliseconds, copied is null ? -1L : (long)copied.Value, _sqlState);
+        }
         CompletionValidator = null;
         _exchange?.Release(); _abort.Dispose(); _stopTimer.Cancel();
         _connection.EndExecution(_marker, _session, _generation); _connection.RetireIfBroken(_session);
