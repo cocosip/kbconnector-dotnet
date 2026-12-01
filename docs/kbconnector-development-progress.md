@@ -1553,3 +1553,11 @@ When a unit is finished, update its row, package, phase, and section 1 counts in
 - Comparison: the anonymous-record path is unchanged; a declared composite now takes the same codec instead of failing as an unknown OID. The catalog still cannot see session-temporary types until a fresh connection loads them, which is why the fixture uses a permanent scratch schema.
 - Failure/limits: member names and per-member CLR types are not exposed, binding a composite is rejected, and T24 stays In progress for those contracts.
 - Follow-up: continue with the B02/T29 type-format coverage, then the remaining execution slices.
+
+### E111 - Exact-package acceptance re-verified (2026-12-01)
+
+- Scope/state: repository acceptance. `eng/verify.ps1` restores, builds, tests, packs and runs the five exact-asset consumer checks; after E107-E110 it failed because the consumer probe's fake peer still required `information_schema.attributes` for `TypeAttributes`.
+- Source/artifact: `tests/Shared/PreparedAssetProbe.cs` now expects the catalog form (`NOT pg_catalog.pg_is_other_temp_schema(n.oid)`) for `TypeAttributes` and keeps the type-namespace form for the other three UDT collections.
+- Commands and results: `pwsh -NoProfile -File eng/verify.ps1` reports 0 errors, all offline suites green, and five PASS consumer lines ending with the exact `net10.0` asset; the probe previously died with `EndOfStreamException` because its `Require` aborted the peer.
+- Failure/limits: this is Windows-only exact-asset evidence; Linux, Framework and ARM64 asset runs remain open.
+- Follow-up: continue with the B02/T29 type-format coverage.
