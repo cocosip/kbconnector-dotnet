@@ -19,6 +19,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["Database"] = "",
         ["Username"] = "",
         ["Password"] = "",
+        ["Passfile"] = "",
         ["WireProtocol"] = KingbaseWireProtocol.PostgreSql,
         ["CompatibilityMode"] = KingbaseCompatibilityMode.Auto,
         ["SSL Mode"] = KingbaseSslMode.VerifyFull,
@@ -72,6 +73,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     public string Database { get => (string)this["Database"]; set => this["Database"] = value; }
     public string Username { get => (string)this["Username"]; set => this["Username"] = value; }
     public string Password { get => (string)this["Password"]; set => this["Password"] = value; }
+    /// <summary>A passfile read when no password is supplied; <c>PGPASSFILE</c> is the fallback.</summary>
+    public string Passfile { get => (string)this["Passfile"]; set => this["Passfile"] = value; }
     public KingbaseWireProtocol WireProtocol { get => (KingbaseWireProtocol)this["WireProtocol"]; set => this["WireProtocol"] = value; }
     public KingbaseCompatibilityMode CompatibilityMode { get => (KingbaseCompatibilityMode)this["CompatibilityMode"]; set => this["CompatibilityMode"] = value; }
     public KingbaseSslMode SslMode { get => (KingbaseSslMode)this["SSL Mode"]; set => this["SSL Mode"] = value; }

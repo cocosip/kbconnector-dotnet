@@ -107,7 +107,7 @@ internal sealed class PgPhysicalSession : IDisposable
         PgTransport? transport = null;
         PgWire? wire = null;
         PgQuerySession? queries = null;
-        var password = settings.Password;
+        var password = KingbaseCredentials.Resolve(settings);
         try
         {
             CheckDeadline();
