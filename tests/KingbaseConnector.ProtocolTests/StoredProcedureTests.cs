@@ -21,6 +21,8 @@ public sealed class StoredProcedureTests
         using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
         var peer = Task.Run(async () =>
         {
+            try
+            {
             using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
             await Initialize(stream, guard.Token);
             var frames = await ReadExtended(stream, guard.Token);
@@ -28,6 +30,8 @@ public sealed class StoredProcedureTests
             Assert.Contains("SELECT * FROM \"pg_temp\".\"Add\"($1, $2)", parse, StringComparison.Ordinal);
             await stream.WriteAsync(Value("0"), guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            catch (Exception debug) { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "proc-debug.txt"), debug.ToString() + Environment.NewLine); throw; }
         }, guard.Token);
         await connection.OpenAsync(guard.Token);
         using var command = new KingbaseCommand("pg_temp.Add", connection) { CommandType = CommandType.StoredProcedure };
@@ -45,6 +49,8 @@ public sealed class StoredProcedureTests
         using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
         var peer = Task.Run(async () =>
         {
+            try
+            {
             using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
             await Initialize(stream, guard.Token);
             // The parameter's catalog type travels in the Parse frame; describing the output with it keeps the
@@ -54,6 +60,8 @@ public sealed class StoredProcedureTests
             var typeOid = (uint)((parse[^4] << 24) | (parse[^3] << 16) | (parse[^2] << 8) | parse[^1]);
             await stream.WriteAsync(Join(Frame('1'), Frame('2'), NamedDescription("total", typeOid, 4), Row(["12"]), Complete(), Ready()), guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            catch (Exception debug) { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "proc-debug.txt"), debug.ToString() + Environment.NewLine); throw; }
         }, guard.Token);
         await connection.OpenAsync(guard.Token);
         using var command = new KingbaseCommand("pg_temp.sum", connection) { CommandType = CommandType.StoredProcedure };
@@ -71,11 +79,15 @@ public sealed class StoredProcedureTests
         using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
         var peer = Task.Run(async () =>
         {
+            try
+            {
             using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
             await Initialize(stream, guard.Token);
             await ReadExtended(stream, guard.Token);
             await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, Int4, 4), Row(["12"]), Complete(), Ready()), guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            catch (Exception debug) { System.IO.File.AppendAllText(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "proc-debug.txt"), debug.ToString() + Environment.NewLine); throw; }
         }, guard.Token);
         await connection.OpenAsync(guard.Token);
         using var missing = new KingbaseCommand("pg_temp.sum", connection) { CommandType = CommandType.StoredProcedure };
@@ -93,5 +105,56 @@ public sealed class StoredProcedureTests
         using var connection = new KingbaseConnection("Host=localhost;Database=test;Username=test");
         using var command = new KingbaseCommand("any_table", connection) { CommandType = CommandType.TableDirect };
         await Assert.ThrowsAsync<NotSupportedException>(() => command.ExecuteNonQueryAsync());
+    }
+
+    [Fact]
+    public async Task ProcedureRejectionRetriesOnceAsCall()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            var first = await ReadExtended(stream, guard.Token);
+            Assert.Contains("SELECT * FROM \"pg_temp\".\"kbc_proc\"($1)", Encoding.UTF8.GetString(first[0]), StringComparison.Ordinal);
+            await stream.WriteAsync(Join(Frame('E', Encoding.ASCII.GetBytes("SERROR\0C42809\0Mprivate-error\0\0")), Ready()), guard.Token);
+            var second = await ReadExtended(stream, guard.Token);
+            var parse = second[0];
+            Assert.Contains("CALL \"pg_temp\".\"kbc_proc\"($1)", Encoding.UTF8.GetString(parse), StringComparison.Ordinal);
+            var typeOid = (uint)((parse[^4] << 24) | (parse[^3] << 16) | (parse[^2] << 8) | parse[^1]);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), NamedDescription("x", typeOid, 4), Row(["42"]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("pg_temp.kbc_proc", connection) { CommandType = CommandType.StoredProcedure };
+        var value = new KingbaseParameter { ParameterName = "x", Direction = ParameterDirection.InputOutput, Value = 21 };
+        command.Parameters.Add(value);
+        await command.ExecuteNonQueryAsync(guard.Token);
+        Assert.Equal(42, value.Value);
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task CallRejectionSurfacesWithoutASecondRetry()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            await ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(Join(Frame('E', Encoding.ASCII.GetBytes("SERROR\0C42809\0Mprivate-error\0\0")), Ready()), guard.Token);
+            var second = await ReadExtended(stream, guard.Token);
+            Assert.Contains("CALL ", Encoding.UTF8.GetString(second[0]), StringComparison.Ordinal);
+            await stream.WriteAsync(Join(Frame('E', Encoding.ASCII.GetBytes("SERROR\0C42809\0Mprivate-error\0\0")), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("pg_temp.kbc_proc", connection) { CommandType = CommandType.StoredProcedure };
+        var error = await Assert.ThrowsAsync<KingbaseException>(() => command.ExecuteNonQueryAsync(guard.Token));
+        Assert.Equal("42809", error.SqlState);
+        connection.Close(); await peer.WaitAsync(guard.Token);
     }
 }
