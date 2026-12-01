@@ -168,7 +168,7 @@ public sealed class PublicExecutionTests
         using var canceled = new CancellationTokenSource(); canceled.Cancel();
         var e = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.ExecuteScalarAsync(canceled.Token));
         Assert.Equal(canceled.Token, e.CancellationToken);
-        command.CommandType = CommandType.StoredProcedure;
+        command.CommandType = CommandType.TableDirect;
         await Assert.ThrowsAsync<NotSupportedException>(() => command.ExecuteScalarAsync(guard.Token));
         command.CommandType = CommandType.Text;
         Assert.Equal(ConnectionState.Open, connection.State);
