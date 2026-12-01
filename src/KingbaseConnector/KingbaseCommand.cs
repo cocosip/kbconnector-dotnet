@@ -141,12 +141,14 @@ public sealed partial class KingbaseCommand : DbCommand
             var result = await execute().ConfigureAwait(false);
             KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds,
                 result is KingbaseDataReader reader ? reader.RecordsAffected : -1, "");
+            KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
             return result;
         }
         catch (Exception error)
         {
             KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds, -1,
                 error is KingbaseException failure ? failure.SqlState ?? "" : error is OperationCanceledException ? "57014" : "");
+            KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
             throw;
         }
     }

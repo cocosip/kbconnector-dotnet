@@ -253,6 +253,7 @@ public sealed class KingbaseCopyStream : Stream
             var copied = RowsCopied;
             KingbaseConnectorEventSource.Log.CopyFinished(_id, IsBinary ? "binary" : "text", IsImport ? "import" : "export",
                 _elapsed.ElapsedMilliseconds, copied is null ? -1L : (long)copied.Value, _sqlState);
+            KingbaseConnectorEventSource.Log.RecordCopyDuration(_elapsed.ElapsedMilliseconds);
         }
         CompletionValidator = null;
         _exchange?.Release(); _abort.Dispose(); _stopTimer.Cancel();
