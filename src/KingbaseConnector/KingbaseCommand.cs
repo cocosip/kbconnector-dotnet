@@ -147,6 +147,7 @@ public sealed partial class KingbaseCommand : DbCommand
             KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
 #if NET8_0_OR_GREATER
             KingbaseActivities.Succeeded(activity);
+            KingbaseMetrics.CommandFinished(kind, elapsed.Elapsed.TotalSeconds, "");
 #endif
             return result;
         }
@@ -157,6 +158,7 @@ public sealed partial class KingbaseCommand : DbCommand
             KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
 #if NET8_0_OR_GREATER
             KingbaseActivities.Failed(activity, state);
+            KingbaseMetrics.CommandFinished(kind, elapsed.Elapsed.TotalSeconds, state);
 #endif
             throw;
         }

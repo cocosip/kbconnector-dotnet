@@ -266,6 +266,8 @@ public sealed class KingbaseCopyStream : Stream
             if (_sqlState.Length == 0) KingbaseActivities.Succeeded(_activity);
             else KingbaseActivities.Failed(_activity, _sqlState);
             _activity?.Dispose();
+            KingbaseMetrics.CopyFinished(IsBinary ? "binary" : "text", IsImport ? "import" : "export",
+                _elapsed.Elapsed.TotalSeconds, copied is null ? -1L : (long)copied.Value, _sqlState);
 #endif
         }
         CompletionValidator = null;
