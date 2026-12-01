@@ -52,7 +52,7 @@ public sealed class RoutineSchemaTests
         {
             var request = await ReadExtended(stream, token); var sql = Encoding.UTF8.GetString(request[0]);
             Assert.Equal(new[] { "db", "MiXeD汉%_'", "routine" }, ObjectSchemaTests.Parameters(request[1]));
-            Assert.DoesNotContain("MiXeD", sql); Assert.Contains("information_schema.routines", sql);
+            Assert.DoesNotContain("MiXeD", sql); Assert.Contains("FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_proc p", sql);
             Assert.Contains("NOT pg_catalog.pg_is_other_temp_schema(p.pronamespace)", sql);
             Assert.DoesNotContain("routine_definition", sql); Assert.DoesNotContain("prosrc", sql);
             var first = Values(name); var second = Values(name);
@@ -106,14 +106,14 @@ public sealed class RoutineSchemaTests
             Assert.DoesNotContain(" IN (", sql); Assert.DoesNotContain(" = ", sql); Assert.DoesNotContain("routine_definition", sql);
             if (name == "ProcedureParameters")
             {
-                Assert.Contains("information_schema.parameters", sql); Assert.Contains("pg_catalog.unnest(p.proargmodes) WITH ORDINALITY pm(mode, position)", sql);
+                Assert.Contains("pg_catalog.unnest(COALESCE(p.proallargtypes,CAST(p.proargtypes AS pg_catalog.oid ARRAY)))", sql); Assert.Contains("pg_catalog.unnest(p.proargmodes) WITH ORDINALITY pm(mode, position)", sql);
                 Assert.Contains("ORDER BY routine_catalog::pg_catalog.text COLLATE pg_catalog.\"C\", routine_schema", sql);
                 Assert.Contains("specific_name::pg_catalog.text COLLATE pg_catalog.\"C\", ordinal_position\0", sql);
             }
             else
             {
                 Assert.Contains("p.prokind OPERATOR(pg_catalog.=) '" + (name == "Functions" ? "f" : "p") + "'", sql);
-                Assert.Contains("r.type_udt_name AS udt_name", sql);
+                Assert.Contains("nt.nspname AS udt_schema, t.typname AS udt_name", sql);
             }
             await stream.WriteAsync(Result(name, []), token); Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
         });
@@ -259,3 +259,4 @@ public sealed class RoutineSchemaTests
             Join(Int32(Encoding.UTF8.GetByteCount(value)), Encoding.UTF8.GetBytes(value))).ToArray())))).ToArray()), Complete(), Ready());
     static byte[] Count(int value) => [(byte)(value >> 8), (byte)value];
 }
+

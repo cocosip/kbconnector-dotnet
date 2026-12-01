@@ -44,17 +44,34 @@ public sealed class DeriveParametersLiveTests
             Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.DeriveParameters(missing));
         });
 
-    [LiveTheory]
-    [InlineData(KingbaseCompatibilityMode.MySql)]
-    public Task RoutineCatalogMetadataGatedModesRejectDerivation(KingbaseCompatibilityMode mode) =>
-        LiveProfile.Run(mode, async (settings, token) =>
+    [LiveFact(writes: true)]
+    public Task MySqlRoutineCatalogDescribesAndCallsTheRoutine() => LiveProfile.Run(KingbaseCompatibilityMode.MySql, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        // The MySQL mode rejects OUT arguments on an SQL function, so the fixture is a PL/pgSQL routine; its body
+        // avoids the || operator, which that mode evaluates as logical OR.
+        using (var create = new KingbaseCommand(
+            "CREATE FUNCTION pg_temp.kbc_mysql(value text, OUT echoed text, OUT size int) LANGUAGE plpgsql " +
+            "AS $$ BEGIN echoed := value; size := length(value); END $$", connection))
+            await create.ExecuteNonQueryAsync(token);
+
+        using (var parameters = await connection.GetSchemaAsync("ProcedureParameters", [null, null, "kbc_mysql", null], token))
         {
-            // This mode emulates a different information_schema shape, so its object collections are gated until
-            // mode-neutral sources land; derivation rejects instead of returning a wrong parameter list.
-            await using var connection = new KingbaseConnection(settings.ConnectionString);
-            await connection.OpenAsync(token);
-            using var command = new KingbaseCommand("kbc_absent_routine", connection);
-            Assert.Throws<NotSupportedException>(() => KingbaseCommandBuilder.DeriveParameters(command));
-            await Task.CompletedTask;
-        });
+            var rows = parameters.Rows.Cast<DataRow>().ToArray();
+            Assert.Equal(new[] { "value", "echoed", "size" }, rows.Select(row => row["PARAMETER_NAME"] as string));
+            Assert.Equal(new[] { "IN", "OUT", "OUT" }, rows.Select(row => (string)row["PARAMETER_MODE"]));
+            Assert.Equal(new[] { "text", "text", "int4" }, rows.Select(row => (string)row["UDT_NAME"]));
+        }
+
+        using var command = new KingbaseCommand("pg_temp.kbc_mysql", connection);
+        KingbaseCommandBuilder.DeriveParameters(command);
+        Assert.Equal(3, command.Parameters.Count);
+        Assert.Equal(ParameterDirection.Input, command.Parameters[0].Direction);
+        Assert.Equal(ParameterDirection.Output, command.Parameters[1].Direction);
+        command.Parameters[0].Value = "hi";
+        await command.ExecuteNonQueryAsync(token);
+        Assert.Equal("hi", command.Parameters[1].Value);
+        Assert.Equal(2, command.Parameters[2].Value);
+    });
 }

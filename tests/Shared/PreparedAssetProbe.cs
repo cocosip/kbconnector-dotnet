@@ -236,7 +236,7 @@ internal static class PreparedAssetProbe
                 foreach (var name in new[] { "Functions", "Procedures", "ProcedureParameters" })
                 {
                     var query = await ReadFrames(stream, "PBDES", token); var sql = Encoding.UTF8.GetString(query[0]);
-                    Require(sql.Contains("information_schema.routines", StringComparison.Ordinal));
+                    Require(sql.Contains("FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_proc p", StringComparison.Ordinal));
                     Require(sql.Contains("NOT pg_catalog.pg_is_other_temp_schema", StringComparison.Ordinal));
                     Require(!sql.Contains("MiXeD汉%_'", StringComparison.Ordinal));
                     Require(Encoding.UTF8.GetString(query[1]).Contains("MiXeD汉%_'", StringComparison.Ordinal));
@@ -908,3 +908,4 @@ internal static class PreparedAssetProbe
     internal static byte[] Description(int count, int oid = 25, int size = -1) => Frame('T', Join(Count(count), Join(Enumerable.Range(0, count)
         .Select(i => Join(Encoding.UTF8.GetBytes("c" + i + "\0"), new byte[6], Int32(oid), Count(size), Int32(-1), Count(0))).ToArray())));
 }
+
