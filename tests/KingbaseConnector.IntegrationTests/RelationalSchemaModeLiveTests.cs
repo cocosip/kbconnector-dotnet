@@ -150,4 +150,28 @@ public sealed class RelationalSchemaModeLiveTests
             Assert.Equal(new[] { "IN", "OUT", "OUT" }, rows.Select(row => (string)row["PARAMETER_MODE"]));
             Assert.All(rows, row => Assert.False((bool)row["IS_TABLE_COLUMN"]));
         });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task TypeAttributesReadTheCatalogAttributes(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            using (var create = new KingbaseCommand("CREATE TYPE pg_temp.kb_mode_attr AS (a integer, b bigint, c numeric(10,2))", connection))
+                await create.ExecuteNonQueryAsync(token);
+
+            using var attributes = await connection.GetSchemaAsync("TypeAttributes", [null, null, "kb_mode_attr"], token);
+            var rows = attributes.Rows.Cast<DataRow>().ToArray();
+            Assert.Equal(new[] { "a", "b", "c" }, rows.Select(row => (string)row["ATTRIBUTE_NAME"]));
+            Assert.Equal(new[] { 1, 2, 3 }, rows.Select(row => (int)row["ORDINAL_POSITION"]));
+            Assert.Equal(new[] { "int4", "int8", "numeric" }, rows.Select(row => (string)row["ATTRIBUTE_UDT_NAME"]));
+            Assert.All(rows, row => Assert.Equal("pg_catalog", row["ATTRIBUTE_UDT_SCHEMA"]));
+            Assert.All(rows, row => Assert.True((bool)row["IS_NULLABLE"]));
+            Assert.Equal(10, rows[2]["NUMERIC_PRECISION"]);
+            Assert.Equal(2, rows[2]["NUMERIC_SCALE"]);
+        });
 }

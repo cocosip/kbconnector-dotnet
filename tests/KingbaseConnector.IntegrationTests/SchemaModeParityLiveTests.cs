@@ -22,16 +22,13 @@ public sealed class SchemaModeParityLiveTests
     };
 
     [LiveTheory]
-    [InlineData(KingbaseCompatibilityMode.PostgreSql, null)]
-    [InlineData(KingbaseCompatibilityMode.Oracle, null)]
-    [InlineData(KingbaseCompatibilityMode.MySql, null)]
-    [InlineData(KingbaseCompatibilityMode.SqlServer, "TypeAttributes")]
-    public Task SchemaCollectionsFollowTheirModeSupport(KingbaseCompatibilityMode mode, string? gated) =>
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task SchemaCollectionsServeEveryMode(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
-            // A comma-separated list names the collections this mode still gates; an empty value gates none.
-            var gatedNames = gated?.Split(',') ?? [];
-            bool Supported(string name) => !gatedNames.Contains(name, StringComparer.OrdinalIgnoreCase);
             using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             using var directory = await connection.GetSchemaAsync(token);
@@ -46,13 +43,11 @@ public sealed class SchemaModeParityLiveTests
             foreach (var alias in Aliases)
             {
                 Assert.Contains(alias.Key, names);
-                if (!Supported(alias.Value)) { Assert.Throws<NotSupportedException>(() => connection.GetSchema(alias.Key)); continue; }
                 using var table = await connection.GetSchemaAsync(alias.Key, token);
                 Assert.Equal(alias.Value, table.TableName);
             }
             foreach (var name in names.Where(name => !Standard.Contains(name, StringComparer.OrdinalIgnoreCase) && !Aliases.ContainsKey(name)))
             {
-                if (!Supported(name)) { Assert.Throws<NotSupportedException>(() => connection.GetSchema(name, Filters(name))); continue; }
                 using var table = await connection.GetSchemaAsync(name, Filters(name), token);
                 Assert.Equal(name, table.TableName);
             }

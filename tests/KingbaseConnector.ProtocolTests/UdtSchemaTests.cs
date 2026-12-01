@@ -40,7 +40,8 @@ public sealed class UdtSchemaTests
             var request = await ReadExtended(stream, token); var sql = Encoding.UTF8.GetString(request[0]);
             Assert.Equal(new[] { "db", "MiXeD汉%_'", "type" }, ObjectSchemaTests.Parameters(request[1]));
             Assert.DoesNotContain("MiXeD", sql); Assert.Contains("pg_catalog.pg_type", sql);
-            Assert.Contains("NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace)", sql);
+            if (name == "TypeAttributes") Assert.Contains("pg_catalog.has_type_privilege(c.reltype,'USAGE')", sql);
+            else Assert.Contains("NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace)", sql);
             await stream.WriteAsync(Result(name), token); Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
         });
     }
@@ -54,7 +55,7 @@ public sealed class UdtSchemaTests
             using var command = KingbaseObjectSchema.Command(KingbaseObjectSchema.Find(name)!, null, connection, null);
             var sql = command.CommandText;
             Assert.DoesNotContain("CASE t.typtype", sql); Assert.DoesNotContain(" IN (", sql); Assert.DoesNotContain(" = ", sql);
-            Assert.Contains("pg_catalog.has_type_privilege(t.oid,'USAGE')", sql);
+            Assert.Contains(name == "TypeAttributes" ? "pg_catalog.has_type_privilege(c.reltype,'USAGE')" : "pg_catalog.has_type_privilege(t.oid,'USAGE')", sql);
             if (name == "EnumLabels") Assert.Contains("ORDER BY e.enumsortorder", sql);
             if (name == "TypeAttributes") Assert.Contains("NOT a.attisdropped", sql);
             if (name == "UserDefinedTypes") Assert.Contains("c.relkind OPERATOR(pg_catalog.=) 'c'", sql);
@@ -232,3 +233,4 @@ public sealed class UdtSchemaTests
             Join(Int32(Encoding.UTF8.GetByteCount(value)), Encoding.UTF8.GetBytes(value))).ToArray())))).ToArray()), Complete(), Ready());
     static byte[] Count(int value) => [(byte)(value >> 8), (byte)value];
 }
+
