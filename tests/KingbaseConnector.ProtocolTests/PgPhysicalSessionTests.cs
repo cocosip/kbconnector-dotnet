@@ -172,9 +172,8 @@ public sealed class PgPhysicalSessionTests
         using var listener = Listen();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var settings = Settings(listener);
-        var field = new string('x', PgWire.MaxMessageLength / 2);
-        settings.ApplicationName = field;
-        settings.SearchPath = field;
+        // application_name is clipped to the server name limit, so only unclipped settings can exceed the message bound.
+        settings.SearchPath = new string('x', PgWire.MaxMessageLength);
         await Assert.ThrowsAsync<ArgumentException>(() => PgPhysicalSession.OpenAsync(settings.ConnectionString, guard.Token));
         Assert.False(listener.Pending());
     }

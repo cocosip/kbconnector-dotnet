@@ -107,11 +107,9 @@ public sealed class DataSourceTests
     public void BuildPreservesAggregateStartupAndPasswordMessageBounds()
     {
         var builder = new KingbaseDataSourceBuilder(Settings);
-        var part = new string('a', PgWire.MaxMessageLength / 2);
-        builder.ConnectionStringBuilder.ApplicationName = part;
-        builder.ConnectionStringBuilder.SearchPath = part;
+        // application_name is clipped to the server name limit, so the aggregate bound is exercised through search_path.
+        builder.ConnectionStringBuilder.SearchPath = new string('a', PgWire.MaxMessageLength);
         Assert.Throws<ArgumentException>(() => builder.Build());
-        builder.ConnectionStringBuilder.ApplicationName = "";
         builder.ConnectionStringBuilder.SearchPath = "";
         builder.ConnectionStringBuilder.Password = new string('p', PgWire.MaxMessageLength - 4);
         Assert.Throws<ArgumentException>(() => builder.Build());
