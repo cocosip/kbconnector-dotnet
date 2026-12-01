@@ -44,7 +44,7 @@ record; the progress tracker contains only opaque profile IDs and sanitized
 subcase results. This privacy rule takes precedence over publishing full profile
 identity in the progress table.
 
-Current cases cover four-mode bootstrap/catalog/scalar discovery and PG public
+Credential-source cases log in without an explicit password through `PGPASSFILE`, the `passfile` keyword and `PGPASSWORD`, using a temporary passfile written under the operating-system temp directory and deleted afterwards; they also require one login without any configured source to fail, which proves the file was consulted. They run in a non-parallel collection because they set process environment variables. Current cases cover four-mode bootstrap/catalog/scalar discovery and PG public
 scalar parameters, typed NULL, server-error synchronization, internal named
 statement execution/Close, public Prepare/Unprepare with value changes, shared
 closure and logical reopen, same-physical-session pool setting restoration,
