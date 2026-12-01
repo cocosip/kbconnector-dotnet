@@ -20,7 +20,8 @@ internal static class KingbaseRelationalSchema
     const string ReferenceFrom = "JOIN pg_catalog.pg_class rr ON rr.oid OPERATOR(pg_catalog.=) c.confrelid " +
         "JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) rr.relnamespace ";
     const string ReferenceIdentity = Database + " AS referenced_table_catalog, rn.nspname AS referenced_table_schema, rr.relname AS referenced_table_name, ";
-    const string KeyPosition = "i.indkey[pg_catalog.array_lower(i.indkey,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1]";
+    // SQL Server mode quotes identifiers with brackets, so an array subscript is not available there. Every
+    // aligned catalog array is unnested with its ordinal position instead.
     const string Key = "k.position OPERATOR(pg_catalog.<=) i.indnkeyatts";
     const string BtreeKey = "am.amname OPERATOR(pg_catalog.=) 'btree' AND " + Key;
     static readonly string ConstraintType = Code("c.contype", [("c", "CHECK"), ("f", "FOREIGN KEY"), ("p", "PRIMARY KEY"),
@@ -45,11 +46,12 @@ internal static class KingbaseRelationalSchema
                 Number("ORDINAL_POSITION", true), Text("REFERENCED_TABLE_CATALOG", true), Text("REFERENCED_TABLE_SCHEMA", true), Text("REFERENCED_TABLE_NAME", true), Text("REFERENCED_COLUMN_NAME", true)],
             Source("SELECT " + TableIdentity + "c.conname AS constraint_name, a.attname AS column_name, k.position AS ordinal_position, " +
                 ReferenceIdentity + "ra.attname AS referenced_column_name" + ConstraintFrom + ReferenceFrom +
-                "CROSS JOIN pg_catalog.generate_series(1,pg_catalog.array_length(c.conkey,1)) AS k(position) " +
+                "CROSS JOIN LATERAL pg_catalog.unnest(c.conkey) WITH ORDINALITY k(attnum, position) " +
+                "JOIN LATERAL pg_catalog.unnest(c.confkey) WITH ORDINALITY rk(attnum, position) ON rk.position OPERATOR(pg_catalog.=) k.position " +
                 "JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.conrelid AND " +
-                "a.attnum OPERATOR(pg_catalog.=) c.conkey[pg_catalog.array_lower(c.conkey,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] " +
+                "a.attnum OPERATOR(pg_catalog.=) k.attnum " +
                 "JOIN pg_catalog.pg_attribute ra ON ra.attrelid OPERATOR(pg_catalog.=) c.confrelid AND " +
-                "ra.attnum OPERATOR(pg_catalog.=) c.confkey[pg_catalog.array_lower(c.confkey,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] " +
+                "ra.attnum OPERATOR(pg_catalog.=) rk.attnum " +
                 "WHERE c.contype OPERATOR(pg_catalog.=) 'f' AND " + Visible), ["table_catalog", "table_schema", "table_name", "constraint_name", "ordinal_position"]),
         new("Indexes", 3, ["Catalog", "Schema", "Table", "Index"], ["table_catalog", "table_schema", "table_name", "index_name"],
             [Text("INDEX_CATALOG", true), Text("INDEX_SCHEMA", true), Text("INDEX_NAME", true), Text("TABLE_CATALOG", true), Text("TABLE_SCHEMA", true), Text("TABLE_NAME", true),
@@ -67,17 +69,20 @@ internal static class KingbaseRelationalSchema
                 Flag("IS_DESCENDING", false), Flag("NULLS_FIRST", false), Text("COLLATION_CATALOG"), Text("COLLATION_SCHEMA"), Text("COLLATION_NAME"),
                 Text("OPERATOR_CLASS_CATALOG"), Text("OPERATOR_CLASS_SCHEMA"), Text("OPERATOR_CLASS_NAME")],
             Source("SELECT " + IndexIdentity + "k.position AS ordinal_position, " + TableIdentity + "a.attname AS column_name, " +
-                "CASE WHEN " + KeyPosition + " OPERATOR(pg_catalog.=) 0 THEN pg_catalog.pg_get_indexdef(i.indexrelid,k.position,true) END AS column_expression, " +
+                "CASE WHEN k.attnum OPERATOR(pg_catalog.=) 0 THEN pg_catalog.pg_get_indexdef(i.indexrelid,k.position::pg_catalog.int4,true) END AS column_expression, " +
                 Yes("k.position OPERATOR(pg_catalog.>) i.indnkeyatts") + " AS is_included, " +
-                "CASE WHEN " + BtreeKey + " THEN " + Yes("(i.indoption[pg_catalog.array_lower(i.indoption,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] OPERATOR(pg_catalog.&) 1) OPERATOR(pg_catalog.<>) 0") + " END AS is_descending, " +
-                "CASE WHEN " + BtreeKey + " THEN " + Yes("(i.indoption[pg_catalog.array_lower(i.indoption,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] OPERATOR(pg_catalog.&) 2) OPERATOR(pg_catalog.<>) 0") + " END AS nulls_first, " +
+                "CASE WHEN " + BtreeKey + " THEN " + Yes("(o.flags OPERATOR(pg_catalog.&) 1) OPERATOR(pg_catalog.<>) 0") + " END AS is_descending, " +
+                "CASE WHEN " + BtreeKey + " THEN " + Yes("(o.flags OPERATOR(pg_catalog.&) 2) OPERATOR(pg_catalog.<>) 0") + " END AS nulls_first, " +
                 "CASE WHEN co.oid IS NOT NULL THEN " + Database + " END AS collation_catalog, cn.nspname AS collation_schema, co.collname AS collation_name, " +
                 "CASE WHEN op.oid IS NOT NULL THEN " + Database + " END AS operator_class_catalog, onsp.nspname AS operator_class_schema, op.opcname AS operator_class_name" +
-                IndexFrom + "CROSS JOIN pg_catalog.generate_series(1,i.indnatts::pg_catalog.int4) AS k(position) " +
-                "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) i.indrelid AND a.attnum OPERATOR(pg_catalog.=) " + KeyPosition + " " +
-                "LEFT JOIN pg_catalog.pg_collation co ON co.oid OPERATOR(pg_catalog.=) i.indcollation[pg_catalog.array_lower(i.indcollation,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] " +
+                IndexFrom + "CROSS JOIN LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY k(attnum, position) " +
+                "LEFT JOIN LATERAL pg_catalog.unnest(i.indoption) WITH ORDINALITY o(flags, position) ON o.position OPERATOR(pg_catalog.=) k.position " +
+                "LEFT JOIN LATERAL pg_catalog.unnest(i.indcollation) WITH ORDINALITY ic(collation_oid, position) ON ic.position OPERATOR(pg_catalog.=) k.position " +
+                "LEFT JOIN LATERAL pg_catalog.unnest(i.indclass) WITH ORDINALITY oc(opclass_oid, position) ON oc.position OPERATOR(pg_catalog.=) k.position " +
+                "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) i.indrelid AND a.attnum OPERATOR(pg_catalog.=) k.attnum " +
+                "LEFT JOIN pg_catalog.pg_collation co ON co.oid OPERATOR(pg_catalog.=) ic.collation_oid " +
                 "LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) co.collnamespace " +
-                "LEFT JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) i.indclass[pg_catalog.array_lower(i.indclass,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] " +
+                "LEFT JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) oc.opclass_oid " +
                 "LEFT JOIN pg_catalog.pg_namespace onsp ON onsp.oid OPERATOR(pg_catalog.=) op.opcnamespace " +
                 "WHERE " + Visible), ["index_catalog", "index_schema", "index_name", "ordinal_position"]),
         new("Constraints", 4, ["Catalog", "Schema", "Table", "Constraint"], ["table_catalog", "table_schema", "table_name", "constraint_name"],
@@ -93,9 +98,9 @@ internal static class KingbaseRelationalSchema
                 Number("ORDINAL_POSITION", true), Text("COLUMN_NAME", true), Text("CONSTRAINT_TYPE_CODE", true), Text("CONSTRAINT_TYPE")],
             Source("SELECT " + TableIdentity + "c.conname AS constraint_name, k.position AS ordinal_position, a.attname AS column_name, " +
                 "c.contype AS constraint_type_code, " + ConstraintType + " AS constraint_type" + ConstraintFrom +
-                "CROSS JOIN pg_catalog.generate_series(1,pg_catalog.array_length(c.conkey,1)) AS k(position) " +
+                "CROSS JOIN LATERAL pg_catalog.unnest(c.conkey) WITH ORDINALITY k(attnum, position) " +
                 "JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.conrelid AND " +
-                "a.attnum OPERATOR(pg_catalog.=) c.conkey[pg_catalog.array_lower(c.conkey,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] " +
+                "a.attnum OPERATOR(pg_catalog.=) k.attnum " +
                 "WHERE a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped AND " + Visible),
             ["table_catalog", "table_schema", "table_name", "constraint_name", "ordinal_position"])
     ];
@@ -106,9 +111,9 @@ internal static class KingbaseRelationalSchema
             Number("ORDINAL_POSITION", true), Flag("IS_DEFERRABLE"), Flag("INITIALLY_DEFERRED")],
         Source("SELECT " + TableIdentity + "c.conname AS constraint_name, a.attname AS column_name, k.position AS ordinal_position, " +
             Yes("c.condeferrable") + " AS is_deferrable, " + Yes("c.condeferred") + " AS initially_deferred" + ConstraintFrom +
-            "CROSS JOIN pg_catalog.generate_series(1,pg_catalog.array_length(c.conkey,1)) AS k(position) " +
+            "CROSS JOIN LATERAL pg_catalog.unnest(c.conkey) WITH ORDINALITY k(attnum, position) " +
             "JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.conrelid AND " +
-            "a.attnum OPERATOR(pg_catalog.=) c.conkey[pg_catalog.array_lower(c.conkey,1) OPERATOR(pg_catalog.+) k.position OPERATOR(pg_catalog.-) 1] " +
+            "a.attnum OPERATOR(pg_catalog.=) k.attnum " +
             "WHERE c.contype OPERATOR(pg_catalog.=) '" + kind + "' AND " + Visible),
         ["table_catalog", "table_schema", "table_name", "constraint_name", "ordinal_position"]);
 

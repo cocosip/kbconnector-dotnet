@@ -26,6 +26,7 @@ internal static class KingbaseRoutineSchema
         "p.pronargdefaults AS default_parameter_count, r.external_language, r.is_deterministic, r.security_type, r.is_null_call " +
         CatalogJoin + "WHERE p.prokind OPERATOR(pg_catalog.=) '" + kind + "'::pg_catalog.\"char\" AND " + VisibleSession + ") AS routine_metadata");
 
+    // SQL Server mode quotes identifiers with brackets, so the argument mode is unnested by position rather than subscripted.
     static Definition Parameters() => new("ProcedureParameters", 5, [.. Restrictions, "Parameter"], [.. Filters, "parameter_name"],
         [.. IdentityFields(), Number("ORDINAL_POSITION", true), Text("PARAMETER_NAME"), Text("PARAMETER_MODE"),
             Flag("IS_VARIADIC"), Flag("IS_TABLE_COLUMN"), Text("DATA_TYPE", true), .. TypeLimits(),
@@ -35,6 +36,7 @@ internal static class KingbaseRoutineSchema
         "a.udt_catalog, a.udt_schema, a.udt_name, a.parameter_default " + CatalogJoin +
         "JOIN information_schema.parameters a ON a.specific_schema::pg_catalog.text COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) r.specific_schema::pg_catalog.text " +
         "AND a.specific_name::pg_catalog.text COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) r.specific_name::pg_catalog.text " +
+        "LEFT JOIN LATERAL pg_catalog.unnest(p.proargmodes) WITH ORDINALITY pm(mode, position) ON pm.position OPERATOR(pg_catalog.=) a.ordinal_position::pg_catalog.int4 " +
         "WHERE (p.prokind OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\" OR p.prokind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\") AND " + VisibleSession + ") AS routine_parameters",
         [.. Filters, "ordinal_position"]);
 
@@ -44,6 +46,5 @@ internal static class KingbaseRoutineSchema
         [LongNumber("CHARACTER_MAXIMUM_LENGTH"), LongNumber("CHARACTER_OCTET_LENGTH"), Number("NUMERIC_PRECISION"), Number("NUMERIC_PRECISION_RADIX"),
             Number("NUMERIC_SCALE"), Number("DATETIME_PRECISION"), Text("INTERVAL_TYPE"), Number("INTERVAL_PRECISION")];
     static string Limits(string alias) => string.Join(", ", TypeLimits().Select(field => alias + "." + field.Item1.ToLowerInvariant())) + ", ";
-    static string ModeFlag(string mode) => "CASE WHEN p.proargmodes[(pg_catalog.array_lower(p.proargmodes,1) OPERATOR(pg_catalog.+) " +
-        "a.ordinal_position::pg_catalog.int4) OPERATOR(pg_catalog.-) 1] OPERATOR(pg_catalog.=) '" + mode + "'::pg_catalog.\"char\" THEN 'YES' ELSE 'NO' END";
+    static string ModeFlag(string mode) => "CASE WHEN pm.mode OPERATOR(pg_catalog.=) '" + mode + "'::pg_catalog.\"char\" THEN 'YES' ELSE 'NO' END";
 }

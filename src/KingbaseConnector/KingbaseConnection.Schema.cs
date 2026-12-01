@@ -35,10 +35,10 @@ public sealed partial class KingbaseConnection
         {
             var session = OpenSession();
             if (_command is not null || _reader is not null) throw ActiveOperation();
-            // The standard collections are built from the session catalog and always work. The object collections
-            // read information_schema, whose shape differs in the MySQL and SQL Server modes those servers emulate;
-            // they are enabled in PostgreSQL and Oracle modes until their mode-neutral sources land.
-            if (definition is not null && session.Identity.EffectiveMode is KingbaseCompatibilityMode.MySql or KingbaseCompatibilityMode.SqlServer)
+            // The standard collections are built from the session catalog and always work. An object collection reads
+            // information_schema, whose shape differs in the MySQL and SQL Server modes those servers emulate; each
+            // unsupported pair names the collection and the mode instead of returning wrong rows.
+            if (definition is not null && !ObjectCollectionSupported(session.Identity.EffectiveMode, name))
                 throw new NotSupportedException("The " + name + " schema collection is not implemented for the "
                     + session.Identity.EffectiveMode + " compatibility mode.");
             if (name != "ReservedWords" && definition is null) return KingbaseSchema.Create(name, session.Identity.Version, session.Catalog);
@@ -61,4 +61,13 @@ public sealed partial class KingbaseConnection
         }
         catch { table?.Dispose(); throw; }
     }
+
+    // MySQL mode emulates a MySQL information_schema. SQL Server mode quotes identifiers with brackets and has no
+    // information_schema.attributes, so only that collection stays gated there while its source becomes neutral.
+    static bool ObjectCollectionSupported(KingbaseCompatibilityMode mode, string name) => mode switch
+    {
+        KingbaseCompatibilityMode.PostgreSql or KingbaseCompatibilityMode.Oracle => true,
+        KingbaseCompatibilityMode.SqlServer => name != "TypeAttributes",
+        _ => false
+    };
 }
