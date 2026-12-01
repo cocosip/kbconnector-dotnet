@@ -5,6 +5,23 @@ namespace KingbaseConnector.IntegrationTests;
 /// <summary>E104 LIVE acceptance: the relational collections read unnested catalog arrays in the enabled modes.</summary>
 public sealed class RelationalSchemaModeLiveTests
 {
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task SchemaOwnerComesFromTheCatalogRow(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            using var schemas = await connection.GetSchemaAsync("Schemas", [null, "pg_catalog"], token);
+            var row = Assert.Single(schemas.Rows.Cast<DataRow>());
+            Assert.Equal("pg_catalog", row["SCHEMA_NAME"]);
+            // The MySQL mode's schemata view has no owner column, so this value can only come from the catalog.
+            Assert.False(string.IsNullOrEmpty((string)row["SCHEMA_OWNER"]));
+        });
+
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]

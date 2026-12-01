@@ -24,14 +24,14 @@ public sealed class SchemaModeParityLiveTests
     [LiveTheory]
     [InlineData(KingbaseCompatibilityMode.PostgreSql, null)]
     [InlineData(KingbaseCompatibilityMode.Oracle, null)]
-    [InlineData(KingbaseCompatibilityMode.MySql, "*")]
+    [InlineData(KingbaseCompatibilityMode.MySql, "Columns,Functions,Procedures,ProcedureParameters")]
     [InlineData(KingbaseCompatibilityMode.SqlServer, "TypeAttributes")]
     public Task SchemaCollectionsFollowTheirModeSupport(KingbaseCompatibilityMode mode, string? gated) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
-            // "*" gates every object collection; otherwise a comma-separated list names the gated collections.
-            var gatedNames = gated == "*" ? null : gated?.Split(',') ?? [];
-            bool Supported(string name) => gatedNames is not null && !gatedNames.Contains(name, StringComparer.OrdinalIgnoreCase);
+            // A comma-separated list names the collections this mode still gates; an empty value gates none.
+            var gatedNames = gated?.Split(',') ?? [];
+            bool Supported(string name) => !gatedNames.Contains(name, StringComparer.OrdinalIgnoreCase);
             using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             using var directory = await connection.GetSchemaAsync(token);

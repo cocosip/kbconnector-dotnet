@@ -16,7 +16,7 @@ public sealed class ObjectSchemaTests
     {
         using var connection = new KingbaseConnection();
         using var command = KingbaseObjectSchema.Command(KingbaseObjectSchema.Find("Schemas")!, null, connection, null);
-        Assert.Contains("FROM information_schema.schemata ORDER BY", command.CommandText);
+        Assert.Contains("FROM information_schema.schemata s JOIN pg_catalog.pg_namespace n ON", command.CommandText);
     }
 
     [Theory]
