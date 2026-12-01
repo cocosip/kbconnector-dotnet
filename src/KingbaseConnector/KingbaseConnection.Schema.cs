@@ -35,8 +35,12 @@ public sealed partial class KingbaseConnection
         {
             var session = OpenSession();
             if (_command is not null || _reader is not null) throw ActiveOperation();
-            if (session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
-                throw new NotSupportedException("Schema collections for this compatibility mode are not implemented.");
+            // The standard collections are built from the session catalog and always work. The object collections
+            // read information_schema, whose shape differs in the MySQL and SQL Server modes those servers emulate;
+            // they are enabled in PostgreSQL and Oracle modes until their mode-neutral sources land.
+            if (definition is not null && session.Identity.EffectiveMode is KingbaseCompatibilityMode.MySql or KingbaseCompatibilityMode.SqlServer)
+                throw new NotSupportedException("The " + name + " schema collection is not implemented for the "
+                    + session.Identity.EffectiveMode + " compatibility mode.");
             if (name != "ReservedWords" && definition is null) return KingbaseSchema.Create(name, session.Identity.Version, session.Catalog);
             command = definition is null ? new KingbaseCommand(KingbaseSchema.KeywordsSql, this) { Transaction = _transaction } :
                 KingbaseObjectSchema.Command(definition, restrictionValues, this, _transaction);

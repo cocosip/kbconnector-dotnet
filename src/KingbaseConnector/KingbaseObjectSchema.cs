@@ -78,7 +78,8 @@ internal static class KingbaseObjectSchema
             var field = definition.Fields[i];
             var column = results[0].Columns[i];
             var type = catalog.ByName["pg_catalog." + WireType(field.Type)];
-            if (column.Name != field.Name || column.TypeOid != type.Oid || column.TypeSize != type.Size)
+            // Oracle compatibility mode folds quoted aliases to lower case, so only the spelling may differ.
+            if (!string.Equals(column.Name, field.Name, StringComparison.OrdinalIgnoreCase) || column.TypeOid != type.Oid || column.TypeSize != type.Size)
                 throw InvalidMetadata();
         }
     }
