@@ -136,7 +136,8 @@ public sealed class ObjectSchemaTests
         {
             var request = await ReadExtended(stream, token);
             var sql = Encoding.UTF8.GetString(request[0]);
-            Assert.Contains("FROM information_schema." + (name == "Schemas" ? "schemata" : name.ToLowerInvariant()), sql);
+            Assert.Contains(name == "Columns" ? "JOIN pg_catalog.pg_attribute a ON" :
+                "FROM information_schema." + (name == "Schemas" ? "schemata" : name.ToLowerInvariant()), sql);
             Assert.Contains("COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1", sql);
             Assert.DoesNotContain(restrictions[1], sql);
             Assert.Contains(restrictions[1], Encoding.UTF8.GetString(request[1]));

@@ -167,7 +167,7 @@ internal static class PreparedAssetProbe
                 {
                     var query = await ReadFrames(stream, "PBDES", token);
                     var sql = Encoding.UTF8.GetString(query[0]);
-                    Require(sql.Contains("FROM information_schema." + name, StringComparison.Ordinal));
+                    Require(sql.Contains(name == "columns" ? "JOIN pg_catalog.pg_attribute a ON" : "FROM information_schema." + name, StringComparison.Ordinal));
                     Require(sql.Contains("COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $1", StringComparison.Ordinal));
                     Require(!sql.Contains("MiXeD汉%_'", StringComparison.Ordinal));
                     Require(Encoding.UTF8.GetString(query[1]).Contains("MiXeD汉%_'", StringComparison.Ordinal));

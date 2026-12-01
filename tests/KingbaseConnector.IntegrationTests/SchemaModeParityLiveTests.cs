@@ -24,7 +24,7 @@ public sealed class SchemaModeParityLiveTests
     [LiveTheory]
     [InlineData(KingbaseCompatibilityMode.PostgreSql, null)]
     [InlineData(KingbaseCompatibilityMode.Oracle, null)]
-    [InlineData(KingbaseCompatibilityMode.MySql, "Columns,Functions,Procedures,ProcedureParameters")]
+    [InlineData(KingbaseCompatibilityMode.MySql, "Functions,Procedures,ProcedureParameters")]
     [InlineData(KingbaseCompatibilityMode.SqlServer, "TypeAttributes")]
     public Task SchemaCollectionsFollowTheirModeSupport(KingbaseCompatibilityMode mode, string? gated) =>
         LiveProfile.Run(mode, async (settings, token) =>

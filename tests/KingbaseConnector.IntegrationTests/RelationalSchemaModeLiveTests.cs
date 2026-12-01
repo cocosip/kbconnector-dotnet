@@ -25,6 +25,65 @@ public sealed class RelationalSchemaModeLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task ColumnMetadataReadsTheCatalogFacts(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            using (var create = new KingbaseCommand(
+                "CREATE TEMP TABLE kb_mode_columns(a bigint, b varchar(20), c numeric(10,2))", connection))
+                await create.ExecuteNonQueryAsync(token);
+
+            using var columns = await connection.GetSchemaAsync("Columns", [null, null, "kb_mode_columns"], token);
+            var rows = columns.Rows.Cast<DataRow>().ToArray();
+            Assert.Equal(34, columns.Columns.Count);
+            Assert.Equal(new[] { "a", "b", "c" }, rows.Select(row => (string)row["COLUMN_NAME"]));
+            Assert.Equal(new[] { 1, 2, 3 }, rows.Select(row => (int)row["ORDINAL_POSITION"]));
+            Assert.Equal("pg_catalog", rows[0]["UDT_SCHEMA"]);
+            Assert.Equal("int8", rows[0]["UDT_NAME"]);
+            Assert.Equal(2, rows[0]["NUMERIC_PRECISION_RADIX"]);
+            Assert.Equal(10, rows[2]["NUMERIC_PRECISION_RADIX"]);
+            Assert.Equal(2, rows[2]["NUMERIC_SCALE"]);
+            // The SQL Server mode maps varchar to a base type whose length is not in the type, and its own view agrees.
+            if (mode == KingbaseCompatibilityMode.SqlServer) Assert.Equal(DBNull.Value, rows[1]["CHARACTER_MAXIMUM_LENGTH"]);
+            else
+            {
+                Assert.Equal(20L, rows[1]["CHARACTER_MAXIMUM_LENGTH"]);
+                Assert.Equal(80L, rows[1]["CHARACTER_OCTET_LENGTH"]);
+            }
+        });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    public Task ColumnIdentityAndGenerationReadTheCatalog(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            using (var create = new KingbaseCommand(
+                "CREATE TEMP TABLE kb_mode_identity(a bigint GENERATED ALWAYS AS IDENTITY (START WITH 7 INCREMENT BY 3 CYCLE), " +
+                "b int GENERATED ALWAYS AS (a + 1) STORED)", connection))
+                await create.ExecuteNonQueryAsync(token);
+
+            using var columns = await connection.GetSchemaAsync("Columns", [null, null, "kb_mode_identity"], token);
+            var rows = columns.Rows.Cast<DataRow>().ToDictionary(row => (string)row["COLUMN_NAME"]);
+            Assert.True((bool)rows["a"]["IS_IDENTITY"]);
+            Assert.Equal("ALWAYS", rows["a"]["IDENTITY_GENERATION"]);
+            Assert.Equal(7L, rows["a"]["IDENTITY_START"]);
+            Assert.Equal(3L, rows["a"]["IDENTITY_INCREMENT"]);
+            Assert.True((bool)rows["a"]["IDENTITY_CYCLE"]);
+            Assert.Equal("NEVER", rows["a"]["IS_GENERATED"]);
+            Assert.False((bool)rows["b"]["IS_IDENTITY"]);
+            Assert.Equal("ALWAYS", rows["b"]["IS_GENERATED"]);
+            Assert.False(string.IsNullOrEmpty((string)rows["b"]["GENERATION_EXPRESSION"]));
+        });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task RelationalCollectionsReadTheUnnestedCatalogArrays(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
