@@ -4,19 +4,19 @@ internal sealed partial class PgQuerySession
 {
     internal async Task<RowExchange> BeginRowsAsync(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
         CancellationToken token = default, Action? validateSession = null, PgPreparedStatement? statement = null,
-        Action<PgPreparedStatement>? attachStatement = null, Action? beforeExecute = null)
+        Action<PgPreparedStatement>? attachStatement = null, Action? beforeExecute = null, CancellationToken callerToken = default)
     {
         token.ThrowIfCancellationRequested();
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) throw new InvalidOperationException("A PG query exchange is already active.");
         RowExchange? rows = null; ExecutionPlan? plan = null;
         try
         {
-            ThrowIfDisposed(); ResetCommandOutcome(); validateSession?.Invoke();
+            ThrowIfDisposed(); ResetCommandOutcome(); ResetCancellation(); validateSession?.Invoke();
             if (statement is not null && statement.Sql != sql) throw new ArgumentException("The prepared statement does not match this SQL.", nameof(statement));
             plan = statement is not null ? await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token).ConfigureAwait(false) :
                 await CreateAutoPlanOwnedAsync(sql, catalog, parameters, token, validateSession, attachStatement).ConfigureAwait(false);
             beforeExecute?.Invoke();
-            rows = new RowExchange(this, validateSession, plan);
+            rows = new RowExchange(this, validateSession, plan, callerToken);
             await rows.StartAsync(plan.Request, token).ConfigureAwait(false);
             return rows;
         }
@@ -27,7 +27,8 @@ internal sealed partial class PgQuerySession
         }
     }
 
-    internal sealed class RowExchange(PgQuerySession owner, Action? validate, ExecutionPlan? plan = null) : IDisposable
+    internal sealed class RowExchange(PgQuerySession owner, Action? validate, ExecutionPlan? plan = null,
+        CancellationToken caller = default) : IDisposable
     {
         readonly byte[] _small = new byte[4];
         readonly byte[] _discard = new byte[8192];
@@ -217,15 +218,28 @@ internal sealed partial class PgQuerySession
         void Ready(byte[] payload)
         {
             var status = PgBackendMessages.ParseReadyForQuery(payload);
+            OperationCanceledException? cancellation = null;
             lock (_terminal)
             {
                 if (_finished) throw new ObjectDisposedException(nameof(RowExchange));
                 owner.ThrowIfDisposed(); owner.TransactionStatus = status; validate?.Invoke(); owner.ThrowIfDisposed();
                 if (_error is not null) plan?.Failed(_error); else plan?.Succeeded();
                 IsSynchronized = true; _finished = true;
-                try { if (_uncertain) { try { owner.Dispose(); } catch { } } }
+                // A caller cancel that reached the server either produced its own 57014 or lost the race to a
+                // completed statement. The first keeps this confirmed ReadyForQuery as the reuse point; the second
+                // leaves delivery ambiguous, so the physical session is never handed to another command.
+                var canceled = owner.CancelRequested && (_error is null || _error.SqlState == CanceledSqlState);
+                if (canceled && _error is null) { try { owner.Dispose(); } catch { } }
+                if (canceled)
+                {
+                    owner.CommandRejection = null;
+                    owner.ResetCancellation();
+                    cancellation = new OperationCanceledException(caller);
+                }
+                try { if (_uncertain && !canceled) { try { owner.Dispose(); } catch { } } }
                 finally { plan?.Dispose(); Release(); }
             }
+            if (cancellation is not null) throw cancellation;
             if (_error is not null) throw new PgQueryException(_error);
         }
         void CountControl(PgMessage message)
@@ -277,7 +291,7 @@ internal sealed partial class PgQuerySession
                 if (_finished) return;
                 _finished = true;
                 try { if (owner.WriteAttempts != _writeBaseline) owner.Dispose(); }
-                finally { plan?.Dispose(); Release(); }
+                finally { owner.ResetCancellation(); plan?.Dispose(); Release(); }
             }
         }
     }

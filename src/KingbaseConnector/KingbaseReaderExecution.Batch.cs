@@ -17,6 +17,8 @@ internal sealed partial class KingbaseReaderExecution
     internal async Task StartBatchAsync(KingbaseBatch batch, KingbaseBatchCommand[] commands, KingbaseTransaction? transaction)
     {
         _batch = batch; _batchCommands = commands; _transaction = transaction;
+        _caller.ThrowIfCancellationRequested();
+        using var startAbort = _caller.CanBeCanceled ? _caller.Register(Abort) : default;
         await StartNextBatchItemAsync(_token).ConfigureAwait(false); _header = _rows!.Header;
         if (_connection.HasCallbackFailure(_session!, _generation))
         { await DrainAsync().ConfigureAwait(false); ThrowCallbacks(); }
@@ -34,7 +36,7 @@ internal sealed partial class KingbaseReaderExecution
         _token.ThrowIfCancellationRequested();
         CheckStatementDeadline();
         _connection.ValidateReaderOwner(_command, _session!, _generation, _reader);
-        using var start = CancellationTokenSource.CreateLinkedTokenSource(token, _token);
+        using var start = CancellationTokenSource.CreateLinkedTokenSource(token, _token, _caller);
         token = start.Token;
         lock (_terminal)
         {
@@ -60,7 +62,8 @@ internal sealed partial class KingbaseReaderExecution
             statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
         if (!usePrepared) command.Prepared = null;
         _rows = await _queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, token, ValidateSession, usePrepared ? statement : null,
-            prepared => { lock (_command.SyncRoot) if (Volatile.Read(ref _finished) == 0) { command.Prepared = prepared; command.PreparedGeneration = _generation; } }, CheckStatementDeadline).ConfigureAwait(false);
+            prepared => { lock (_command.SyncRoot) if (Volatile.Read(ref _finished) == 0) { command.Prepared = prepared; command.PreparedGeneration = _generation; } },
+            CheckStatementDeadline, _caller).ConfigureAwait(false);
         if (_rows.IsSynchronized) AcknowledgeCurrent();
         await ValidateHeaderAsync().ConfigureAwait(false);
     }

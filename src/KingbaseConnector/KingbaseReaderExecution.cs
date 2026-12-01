@@ -49,7 +49,9 @@ internal sealed partial class KingbaseReaderExecution
         CancellationToken caller, int timeout, CommandBehavior behavior)
     {
         _command = command; _connection = connection; _cancel = cancel; _caller = caller; _timeout = timeout; _behavior = behavior;
-        _lifetime = CancellationTokenSource.CreateLinkedTokenSource(caller, cancel.Token, _deadline.Token); _token = _lifetime.Token;
+        // The caller token is deliberately outside the lifetime token: an in-flight row or field read must keep
+        // draining to ReadyForQuery after the caller asks to stop, so the confirmed synchronization point survives.
+        _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, _deadline.Token); _token = _lifetime.Token;
         _timer = timeout == 0 ? Task.CompletedTask : KingbaseCommand.WatchDeadline((long)timeout * 1000, _elapsed, _deadline, _stop.Token);
     }
     internal PgTextResult? Header => _hidden ? null : _header;
@@ -63,8 +65,14 @@ internal sealed partial class KingbaseReaderExecution
     }
     internal async Task StartAsync(PgParameterBindings bindings, PgPreparedStatement? prepared, Action<PgPreparedStatement> attach)
     {
+        _caller.ThrowIfCancellationRequested();
+        // Before the request reaches the wire there is nothing to drain, so a caller cancellation still aborts.
+        // The caller token is linked back in only for this pre-publication window (staging and the first reply).
+        using var start = CancellationTokenSource.CreateLinkedTokenSource(_caller, _token);
+        using var startAbort = _caller.CanBeCanceled ? _caller.Register(Abort) : default;
         _bindings = bindings;
-        _rows = await _session!.Queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, _token, ValidateSession, prepared, attach).ConfigureAwait(false);
+        _rows = await _session!.Queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, start.Token, ValidateSession, prepared, attach,
+            callerToken: _caller).ConfigureAwait(false);
         _header = _rows.Header;
         await ValidateHeaderAsync().ConfigureAwait(false);
         if (_connection.HasCallbackFailure(_session, _generation))
@@ -96,8 +104,11 @@ internal sealed partial class KingbaseReaderExecution
         {
             if (_failed) throw new InvalidOperationException("The streaming Reader execution has terminated after a failure.");
             CheckCancellation(caller); _connection.ValidateReaderOwner(_command, _session!, _generation, _reader);
-            using var call = CancellationTokenSource.CreateLinkedTokenSource(caller, _token);
-            using var abort = caller.Register(Abort);
+            using var call = CancellationTokenSource.CreateLinkedTokenSource(_token);
+            // An in-flight streaming exchange drains like an ordinary statement: one backend-key cancel and the
+            // confirmed ReadyForQuery keep the session. Sessions without a cancel channel keep the abort contract.
+            using var commandRegistration = RegisterCancellation(_caller);
+            using var callerRegistration = RegisterCancellation(caller);
             var result = await action(call.Token).ConfigureAwait(false);
             if (!_connection.OwnsReaderExecution(_command, _session!, _generation, _reader))
             { CheckCancellation(caller); throw new InvalidOperationException("The Kingbase reader no longer owns its connection."); }
@@ -119,6 +130,22 @@ internal sealed partial class KingbaseReaderExecution
         }
         finally { Volatile.Write(ref _busy, 0); }
     }
+    void RequestCallerCancel()
+    {
+        var queries = _queries; var rows = _rows;
+        // Only an exchange that is actually in flight has something to cancel; anything else retires instead of
+        // stranding a drain deadline on a session that has already reached its ready point.
+        if (queries is not null && rows is not null && !rows.IsSynchronized && Volatile.Read(ref _finished) == 0 &&
+            queries.HasActiveExchange)
+        {
+            try { queries.RequestCallerCancel(); } catch { /* The drain deadline retires an unresponsive session. */ }
+            return;
+        }
+        Abort();
+    }
+    CancellationTokenRegistration RegisterCancellation(CancellationToken token) => token.CanBeCanceled
+        ? _batchCommands is null && _queries!.HasCancelChannel ? token.Register(RequestCallerCancel) : token.Register(Abort)
+        : default;
     internal Task<bool> HasRowsAsync() => RunAsync(async token =>
     {
         if (_hidden || _hasRows || _rows!.IsSynchronized) return !_hidden && _hasRows;
@@ -274,6 +301,7 @@ internal sealed partial class KingbaseReaderExecution
     void CheckCancellation(CancellationToken caller)
     {
         caller.ThrowIfCancellationRequested();
+        _caller.ThrowIfCancellationRequested();
         if (_rows?.IsSynchronized == true) return;
         if (_timeout != 0 && _elapsed.ElapsedMilliseconds >= (long)_timeout * 1000) throw new TimeoutException("The Kingbase Reader command deadline elapsed.");
         _token.ThrowIfCancellationRequested();

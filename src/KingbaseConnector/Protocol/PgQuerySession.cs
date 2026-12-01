@@ -92,9 +92,10 @@ internal sealed partial class PgQuerySession : IDisposable
     internal PgTransactionStatus TransactionStatus { get; private set; } = PgTransactionStatus.Idle;
     internal void ResetCommandOutcome() { CommandRejection = null; UncertainError = null; }
     internal bool CancelRequested => Volatile.Read(ref _cancellationRequested) != 0;
+    internal bool HasCancelChannel => _cancelSender is not null;
 
     // One backend-key cancel per exchange. The bounded drain deadline retires a session the server never completes.
-    void RequestCallerCancel()
+    internal void RequestCallerCancel()
     {
         if (IsDisposed || _cancelSender is null || Interlocked.Exchange(ref _cancellationRequested, 1) != 0) return;
         var deadline = new CancellationTokenSource(_drainGrace);
