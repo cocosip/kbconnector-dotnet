@@ -29,7 +29,8 @@ internal sealed class PgTextCodecs
     {
         if (text is null) return DBNull.Value;
         var (name, type) = Resolve(oid);
-        if (type == typeof(string) || name == "bytea")
+        // A range is text but still carries a grammar to check, so it takes the scalar decode path below.
+        if ((type == typeof(string) && name != "range") || name == "bytea")
         {
             if (text.IndexOf('\0') >= 0) throw InvalidText();
             try { _ = PgBinary.Utf8.GetByteCount(text); } catch (EncoderFallbackException) { throw InvalidText(); }
@@ -67,6 +68,7 @@ internal sealed class PgTextCodecs
         {
             case "array": return DecodeArray(oid, text);
             case "record": return SplitComposite(text);
+            case "range": ValidateRange(text); return text;
             case "bool": return text switch { "t" => true, "f" => false, _ => throw InvalidText() };
             case "sqlserver_bit": return text switch { "1" => true, "0" => false, _ => throw InvalidText() };
             case "bit":
@@ -221,6 +223,8 @@ internal sealed class PgTextCodecs
         // An anonymous record and a declared composite both expose their field texts.
         if (type.Kind == 'p' && (type.Name == "record" || oid == RecordOid)) return ("record", typeof(string[]));
         if (type.Kind == 'c') return ("record", typeof(string[]));
+        // A catalogued range keeps the server's bracket grammar as validated text; typed bounds remain open.
+        if (type.Kind == 'r') return ("range", typeof(string));
         if (!Supported(type)) throw Unsupported();
         // Enum and SET values are their server text form; the server owns the label vocabulary, including empty labels.
         if (type.Kind is 'e' or 's') return ("text", typeof(string));
@@ -393,6 +397,55 @@ internal sealed class PgTextCodecs
             }
         }
         throw InvalidText();
+    }
+
+    // PG range text: empty, or [lower,upper) with either bound omitted only for an infinite side. A quoted bound
+    // doubles its quotes and backslashes; the canonical server text is kept as the value.
+    static void ValidateRange(string text)
+    {
+        if (text == "empty") return;
+        if (text.Length < 3 || text[0] is not ('[' or '(') || text[text.Length - 1] is not (')' or ']')) throw InvalidText();
+        var index = 1;
+        var lower = ReadBound(text, ref index);
+        if (index >= text.Length || text[index] != ',') throw InvalidText();
+        index++;
+        var upper = ReadBound(text, ref index);
+        // An omitted bound is infinite, and an infinite side is always exclusive.
+        if ((!lower && text[0] != '(') || (!upper && text[text.Length - 1] != ')')) throw InvalidText();
+        if (index != text.Length - 1) throw InvalidText();
+    }
+
+    static bool ReadBound(string text, ref int index)
+    {
+        if (index < text.Length && text[index] == '"')
+        {
+            index++;
+            while (index < text.Length)
+            {
+                if (text[index] == '"')
+                {
+                    if (index + 1 < text.Length && text[index + 1] == '"') { index += 2; continue; }
+                    index++;
+                    return true;
+                }
+                if (text[index] == '\\')
+                {
+                    if (index + 1 >= text.Length) throw InvalidText();
+                    index += 2;
+                    continue;
+                }
+                index++;
+            }
+            throw InvalidText();
+        }
+        var start = index;
+        while (index < text.Length && text[index] is not (',' or ')' or ']'))
+        {
+            // The canonical form quotes any bound carrying a structural character, a quote, a backslash or whitespace.
+            if (text[index] is '"' or '\\' or '(' or '[' or ' ' or '\t' or '\n' or '\r' or '\f' or '\v') throw InvalidText();
+            index++;
+        }
+        return index > start;
     }
 
     bool Supported(PgTypeDescription type) => type.Kind switch
