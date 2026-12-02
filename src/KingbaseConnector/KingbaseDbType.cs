@@ -10,5 +10,5 @@ public enum KingbaseDbType
     OracleDate, SqlServerDate, SqlServerDateTime, SqlServerDateTime2, SqlServerSmallDateTime, SqlServerTime,
     MySqlDate, MySqlDateTime, MySqlTimestamp, MySqlTime, MySqlYear,
     Blob, Clob, NClob,
-    Binary, VarBinary, Money, SqlServerMoney
+    Binary, VarBinary, Money, SqlServerMoney, SqlServerUniqueIdentifier
 }

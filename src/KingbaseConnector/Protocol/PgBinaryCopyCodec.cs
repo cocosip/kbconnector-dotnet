@@ -59,6 +59,7 @@ internal static class PgBinaryCopyCodec
         KingbaseDbType.Binary => ("sys.binary", "binary"),
         KingbaseDbType.VarBinary => ("sys.varbinary", "varbinary"),
         KingbaseDbType.SqlServerMoney => ("sys.money", "sqlserver_money"),
+        KingbaseDbType.SqlServerUniqueIdentifier => ("sys.uniqueidentifier", "uuid"),
         KingbaseDbType.SignedTinyint => ("sys.tinyint", "sbyte"),
         KingbaseDbType.UnsignedTinyint => ("sys.tinyint", "byte"),
         KingbaseDbType.UnsignedInteger => ("sys.uint4", "uint4"),

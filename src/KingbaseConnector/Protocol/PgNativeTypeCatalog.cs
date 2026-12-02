@@ -6,6 +6,7 @@ internal static class PgNativeTypeCatalog
         "date", "datetime", "datetime2", "smalldatetime", "time", "timestamp", "year", "blob", "clob", "nclob", "money",
         // Mode-native alias domains: a proven base scalar behind the mode's spelling (E117).
         "ora_date", "sysname", "json", "int1", "int3", "mediumint", "middleint", "mediumtext", "longtext", "tinytext",
+        "uniqueidentifier",
         "longblob", "mediumblob", "tinyblob",
         "simple_integer", "SIMPLE_INTEGER", "binary_integer", "BINARY_INTEGER", "natural", "NATURAL", "naturaln", "NATURALN",
         "positive", "POSITIVE", "positiven", "POSITIVEN", "signtype", "SIGNTYPE", "simple_float", "SIMPLE_FLOAT",
@@ -15,7 +16,8 @@ internal static class PgNativeTypeCatalog
         "timestamp_unconstrained", "TIMESTAMP_UNCONSTRAINED", "timestamp_ltz_unconstrained", "TIMESTAMP_LTZ_UNCONSTRAINED",
         "timestamp_tz_unconstrained", "TIMESTAMP_TZ_UNCONSTRAINED"];
     const string LobPredicate = "(pg_catalog.nameeq(t.typname,'blob'::pg_catalog.name) OR pg_catalog.nameeq(t.typname,'clob'::pg_catalog.name) OR pg_catalog.nameeq(t.typname,'nclob'::pg_catalog.name))";
-    readonly struct Spec(string codec, short size, char category, string input, string output, char kind = 'b', string? baseType = null)
+    readonly struct Spec(string codec, short size, char category, string input, string output, char kind = 'b', string? baseType = null,
+        bool internalIo = true)
     {
         internal string Codec { get; } = codec;
         internal short Size { get; } = size;
@@ -24,6 +26,8 @@ internal static class PgNativeTypeCatalog
         internal string Output { get; } = output;
         internal char Kind { get; } = kind;
         internal string? Base { get; } = baseType;
+        // A native C-language type (SQL Server uniqueidentifier) has exact IO names but not the internal-language flag.
+        internal bool InternalIo { get; } = internalIo;
     }
     static string Sql(KingbaseCompatibilityMode mode) => "SELECT t.oid,t.typnamespace,n.nspname,t.typname,t.typlen,t.typtype,t.typcategory,t.typisdefined,t.typbasetype,t.typelem,t.typarray,t.typtypmod," +
         "ni.nspname::pg_catalog.text OPERATOR(pg_catalog.||) '.'::pg_catalog.text OPERATOR(pg_catalog.||) pi.proname::pg_catalog.text," +
@@ -81,7 +85,7 @@ internal static class PgNativeTypeCatalog
             if (identity.EffectiveMode == KingbaseCompatibilityMode.Oracle && lob && schema != "pg_catalog") continue;
             var internalIo = Flag(row[14]!); var trustedOwner = Flag(row[15]!);
             var spec = Specification(identity.EffectiveMode, type.Name);
-            if (spec is not { } supported || !internalIo || !trustedOwner || type.Kind != supported.Kind || type.ElementTypeOid != 0 ||
+            if (spec is not { } supported || (!internalIo && supported.InternalIo) || !trustedOwner || type.Kind != supported.Kind || type.ElementTypeOid != 0 ||
                 type.Size != supported.Size || type.Category != supported.Category || row[12] != supported.Input || row[13] != supported.Output) continue;
             if (supported.Base is { } baseName)
             {
@@ -120,6 +124,8 @@ internal static class PgNativeTypeCatalog
         "ora_date" when mode == KingbaseCompatibilityMode.Oracle => new("oracle_date", 8, 'D', "pg_catalog.domain_in", "sys.ora_date_out", 'd', "sys.date"),
         "ora_date" when mode == KingbaseCompatibilityMode.MySql => new("oracle_date", 8, 'D', "pg_catalog.domain_in", "sys.ora_date_out", 'd', "pg_catalog.timestamp"),
         "sysname" when mode == KingbaseCompatibilityMode.SqlServer => new("varchar", -1, 'S', "pg_catalog.domain_in", "sys.nvarchar_out", 'd', "sys.nvarchar"),
+        "uniqueidentifier" when mode == KingbaseCompatibilityMode.SqlServer =>
+            new("uuid", 16, 'U', "sys.uniqueidentifier_in", "sys.uniqueidentifier_out", internalIo: false),
         "string" or "STRING" or "dbms_id" or "DBMS_ID" or "dbms_id_30" or "DBMS_ID_30" or "dbms_quoted_id" or "DBMS_QUOTED_ID" or
             "dbms_quoted_id_30" or "DBMS_QUOTED_ID_30" =>
             new("varchar", -1, 'S', "pg_catalog.domain_in", "pg_catalog.varcharout", 'd', "pg_catalog.varchar"),
