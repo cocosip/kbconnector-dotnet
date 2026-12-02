@@ -294,7 +294,11 @@ internal sealed class PgTextCodecs
     object DecodeArray(uint oid, string text)
     {
         var elementOid = _catalog.ByOid[oid].ElementTypeOid;
-        var fields = SplitArray(text);
+        // A declared dimension header is validated against the element count; the CLR array stays zero-based.
+        var (body, lower, upper) = StripArrayBounds(text);
+        var fields = SplitArray(body);
+        if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
+            throw InvalidText();
         var element = Resolve(elementOid).ClrType;
         var values = Array.CreateInstance(element, fields.Length);
         for (var i = 0; i < fields.Length; i++)
@@ -330,6 +334,39 @@ internal sealed class PgTextCodecs
         var text = "{" + string.Join(",", parts) + "}";
         ValidateText(text);
         return text;
+    }
+
+    // PG array text carries one '[lower:upper]=' header when the lower bound is not 1. The driver exposes only
+    // zero-based CLR arrays, so the header is validated for shape and count and its base is then dropped.
+    static (string Body, int? Lower, int? Upper) StripArrayBounds(string text)
+    {
+        if (text.Length == 0 || text[0] != '[') return (text, null, null);
+        var close = text.IndexOf(']');
+        var colon = text.IndexOf(':');
+        if (close < 0 || colon < 1 || colon > close) throw InvalidText();
+        if (close + 1 < text.Length && text[close + 1] == '[')
+            throw new NotSupportedException("A multi-dimensional array value is unsupported.");
+        if (close + 1 >= text.Length || text[close + 1] != '=') throw InvalidText();
+        var lower = ReadBound(text, 1, colon);
+        var upper = ReadBound(text, colon + 1, close);
+        return (text.Substring(close + 2), lower, upper);
+
+        static int ReadBound(string text, int start, int end)
+        {
+            var negative = text[start] == '-';
+            if (negative || text[start] == '+') start++;
+            if (end == start) throw InvalidText();
+            long value = 0;
+            for (var i = start; i < end; i++)
+            {
+                if (text[i] is < '0' or > '9') throw InvalidText();
+                value = value * 10 + (text[i] - '0');
+                if (value > 2147483648L) throw InvalidText();
+            }
+            value = negative ? -value : value;
+            if (value is < int.MinValue or > int.MaxValue) throw InvalidText();
+            return (int)value;
+        }
     }
 
     static string?[] SplitArray(string text)
