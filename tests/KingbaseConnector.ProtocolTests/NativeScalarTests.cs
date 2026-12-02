@@ -324,8 +324,10 @@ public sealed class NativeScalarTests
     internal static string?[] DynamicRow(int oid, string ns, string schema, string name, string size, char kind, char category, int baseOid = 0) =>
         Fields(oid, ns, schema, name, size, category.ToString()).Select((value, index) => index == 5 ? kind.ToString() : index == 8 ? baseOid.ToString(CultureInfo.InvariantCulture) : value).ToArray();
     // A sixteen-column native row with its own qualified input/output names.
-    internal static string?[] NativeRow(int oid, string name, string size, char category, string input, string output, int baseOid = 0, char kind = 'd') =>
-        DynamicRow(oid, "91", "sys", name, size, kind, category, baseOid).Concat(new string?[] { input, output, "t", "t" }).ToArray();
+    internal static string?[] NativeRow(int oid, string name, string size, char category, string input, string output, int baseOid = 0, char kind = 'd',
+        bool internalIo = true) =>
+        DynamicRow(oid, "91", "sys", name, size, kind, category, baseOid)
+            .Concat(new string?[] { input, output, internalIo ? "t" : "f", "t" }).ToArray();
     internal static List<string?[]> NativeRows(KingbaseCompatibilityMode mode)
     {
         var rows = new List<string?[]>();
