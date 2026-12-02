@@ -45,7 +45,8 @@ internal static class PgTestPeer
         await stream.ReadExactlyAsync(header, token);
         Assert.Equal((byte)'Q', header[0]);
         var length = ReadInt(header[1..]);
-        Assert.InRange(length, 5, 4096);
+        // The native catalog filter names every mode-native alias type, so its query exceeds the original guard.
+        Assert.InRange(length, 5, 16384);
         var payload = new byte[length - 4];
         await stream.ReadExactlyAsync(payload, token);
         Assert.Equal(0, payload[^1]);
