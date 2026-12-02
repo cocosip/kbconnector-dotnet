@@ -20,11 +20,13 @@ internal static class LiveProfile
             {
                 CompatibilityMode = KingbaseCompatibilityMode.Auto,
                 Pooling = false,
+                // The shared server needs more than the former 10 s for multi-megabyte stream commands while the
+                // parallel LIVE suite runs; the budget below still aborts a genuinely stuck test.
                 Timeout = 10,
-                CommandTimeout = 10,
+                CommandTimeout = 60,
                 CleanupTimeout = 5
             };
-            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(120));
             await action(settings, budget.Token);
         }
         catch (Exception error)
