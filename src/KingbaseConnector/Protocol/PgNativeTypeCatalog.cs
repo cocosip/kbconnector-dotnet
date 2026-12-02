@@ -3,7 +3,17 @@ namespace KingbaseConnector.Protocol;
 internal static class PgNativeTypeCatalog
 {
     static readonly string[] Names = ["varcharbyte", "bpcharbyte", "nchar", "nvarchar", "bit", "tinyint", "uint4", "uint8", "binary", "varbinary",
-        "date", "datetime", "datetime2", "smalldatetime", "time", "timestamp", "year", "blob", "clob", "nclob", "money"];
+        "date", "datetime", "datetime2", "smalldatetime", "time", "timestamp", "year", "blob", "clob", "nclob", "money",
+        // Mode-native alias domains: a proven base scalar behind the mode's spelling (E117).
+        "ora_date", "sysname", "json", "int1", "int3", "mediumint", "middleint", "mediumtext", "longtext", "tinytext",
+        "longblob", "mediumblob", "tinyblob",
+        "simple_integer", "SIMPLE_INTEGER", "binary_integer", "BINARY_INTEGER", "natural", "NATURAL", "naturaln", "NATURALN",
+        "positive", "POSITIVE", "positiven", "POSITIVEN", "signtype", "SIGNTYPE", "simple_float", "SIMPLE_FLOAT",
+        "simple_double", "SIMPLE_DOUBLE", "string", "STRING", "dbms_id", "DBMS_ID", "dbms_id_30", "DBMS_ID_30",
+        "dbms_quoted_id", "DBMS_QUOTED_ID", "dbms_quoted_id_30", "DBMS_QUOTED_ID_30",
+        "time_unconstrained", "TIME_UNCONSTRAINED", "time_tz_unconstrained", "TIME_TZ_UNCONSTRAINED",
+        "timestamp_unconstrained", "TIMESTAMP_UNCONSTRAINED", "timestamp_ltz_unconstrained", "TIMESTAMP_LTZ_UNCONSTRAINED",
+        "timestamp_tz_unconstrained", "TIMESTAMP_TZ_UNCONSTRAINED"];
     const string LobPredicate = "(pg_catalog.nameeq(t.typname,'blob'::pg_catalog.name) OR pg_catalog.nameeq(t.typname,'clob'::pg_catalog.name) OR pg_catalog.nameeq(t.typname,'nclob'::pg_catalog.name))";
     readonly struct Spec(string codec, short size, char category, string input, string output, char kind = 'b', string? baseType = null)
     {
@@ -75,8 +85,11 @@ internal static class PgNativeTypeCatalog
                 type.Size != supported.Size || type.Category != supported.Category || row[12] != supported.Input || row[13] != supported.Output) continue;
             if (supported.Base is { } baseName)
             {
-                if (!byName.TryGetValue(baseName, out var baseType) || type.BaseTypeOid != baseType.Oid || baseType.Kind != 'b' ||
-                    baseType.BaseTypeOid != 0 || baseType.ElementTypeOid != 0 || baseType.Size != type.Size || baseType.Category != type.Category) continue;
+                // An alias domain may sit on a native domain (MySQL's longblob over sys.blob), so a 'd' base is allowed
+                // when it has its own link, while a plain 'b' base must be the root.
+                if (!byName.TryGetValue(baseName, out var baseType) || type.BaseTypeOid != baseType.Oid || baseType.Kind is not ('b' or 'd') ||
+                    baseType.ElementTypeOid != 0 || baseType.Size != type.Size || baseType.Category != type.Category ||
+                    baseType.Kind == 'b' && baseType.BaseTypeOid != 0) continue;
             }
             else if (type.BaseTypeOid != 0) continue;
             type = PgTypeCatalog.ReadType(row, schema, supported.Codec);
@@ -103,6 +116,27 @@ internal static class PgNativeTypeCatalog
         "uint4" when mode == KingbaseCompatibilityMode.MySql => new("uint4", 4, 'N', "pg_catalog.uint4in", "pg_catalog.uint4out"),
         "uint8" when mode == KingbaseCompatibilityMode.MySql => new("uint8", 8, 'N', "pg_catalog.uint8in", "pg_catalog.uint8out"),
         "date" when mode == KingbaseCompatibilityMode.Oracle => new("oracle_date", 8, 'D', "pg_catalog.ora_date_in", "sys.ora_date_out", 'd', "pg_catalog.timestamp"),
+        // The Oracle-compatibility DATE alias keeps the same whole-second calendar as sys.date.
+        "ora_date" when mode == KingbaseCompatibilityMode.Oracle => new("oracle_date", 8, 'D', "pg_catalog.domain_in", "sys.ora_date_out", 'd', "sys.date"),
+        "ora_date" when mode == KingbaseCompatibilityMode.MySql => new("oracle_date", 8, 'D', "pg_catalog.domain_in", "sys.ora_date_out", 'd', "pg_catalog.timestamp"),
+        "sysname" when mode == KingbaseCompatibilityMode.SqlServer => new("varchar", -1, 'S', "pg_catalog.domain_in", "sys.nvarchar_out", 'd', "sys.nvarchar"),
+        "string" or "STRING" or "dbms_id" or "DBMS_ID" or "dbms_id_30" or "DBMS_ID_30" or "dbms_quoted_id" or "DBMS_QUOTED_ID" or
+            "dbms_quoted_id_30" or "DBMS_QUOTED_ID_30" =>
+            new("varchar", -1, 'S', "pg_catalog.domain_in", "pg_catalog.varcharout", 'd', "pg_catalog.varchar"),
+        "simple_integer" or "SIMPLE_INTEGER" or "binary_integer" or "BINARY_INTEGER" or "natural" or "NATURAL" or "naturaln" or "NATURALN" or
+            "positive" or "POSITIVE" or "positiven" or "POSITIVEN" or "signtype" or "SIGNTYPE" or "int1" or "int3" or "mediumint" or "middleint" =>
+            new("int4", 4, 'N', "pg_catalog.domain_in", "pg_catalog.int4out", 'd', "pg_catalog.int4"),
+        "simple_float" or "SIMPLE_FLOAT" => new("float4", 4, 'N', "pg_catalog.domain_in", "pg_catalog.float4out", 'd', "pg_catalog.float4"),
+        "simple_double" or "SIMPLE_DOUBLE" => new("float8", 8, 'N', "pg_catalog.domain_in", "pg_catalog.float8out", 'd', "pg_catalog.float8"),
+        "time_unconstrained" or "TIME_UNCONSTRAINED" => new("time", 8, 'D', "pg_catalog.domain_in", "pg_catalog.time_out", 'd', "pg_catalog.time"),
+        "time_tz_unconstrained" or "TIME_TZ_UNCONSTRAINED" => new("timetz", 12, 'D', "pg_catalog.domain_in", "pg_catalog.timetz_out", 'd', "pg_catalog.timetz"),
+        "timestamp_unconstrained" or "TIMESTAMP_UNCONSTRAINED" or "timestamp_ltz_unconstrained" or "TIMESTAMP_LTZ_UNCONSTRAINED" =>
+            new("timestamp", 8, 'D', "pg_catalog.domain_in", "pg_catalog.timestamp_out", 'd', "pg_catalog.timestamp"),
+        "timestamp_tz_unconstrained" or "TIMESTAMP_TZ_UNCONSTRAINED" =>
+            new("timestamptz", 8, 'D', "pg_catalog.domain_in", "pg_catalog.timestamptz_out", 'd', "pg_catalog.timestamptz"),
+        "mediumtext" or "longtext" or "tinytext" => new("text", -1, 'S', "pg_catalog.domain_in", "pg_catalog.textout", 'd', "pg_catalog.text"),
+        "longblob" or "mediumblob" or "tinyblob" => new("bytea", -1, 'U', "pg_catalog.domain_in", "pg_catalog.blobout", 'd', "sys.blob"),
+        "json" when mode == KingbaseCompatibilityMode.MySql => new("jsonb", -1, 'U', "pg_catalog.domain_in", "pg_catalog.jsonb_out", 'd', "pg_catalog.jsonb"),
         "date" when mode == KingbaseCompatibilityMode.SqlServer => new("sqlserver_date", 4, 'D', "sys.sqlserver_date_in", "sys.sqlserver_date_out"),
         "datetime" when mode == KingbaseCompatibilityMode.SqlServer => new("sqlserver_datetime", 8, 'D', "sys.sqlserver_datetime_in", "sys.sqlserver_datetime_out"),
         "datetime2" when mode == KingbaseCompatibilityMode.SqlServer => new("sqlserver_datetime2", 8, 'D', "sys.sqlserver_datetime2_in", "sys.sqlserver_datetime2_out"),
