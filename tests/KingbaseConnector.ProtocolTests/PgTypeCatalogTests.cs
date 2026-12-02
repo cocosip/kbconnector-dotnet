@@ -14,7 +14,7 @@ public sealed class PgTypeCatalogTests
             .Select(name => "pg_catalog.nameeq(t.typname,'" + name + "'::pg_catalog.name)")) +
         ")) OR ((t.typtype OPERATOR(pg_catalog.=) 'e' OR t.typtype OPERATOR(pg_catalog.=) 's' OR " +
         "t.typtype OPERATOR(pg_catalog.=) 'b' OR t.typtype OPERATOR(pg_catalog.=) 'd' OR " +
-        "t.typtype OPERATOR(pg_catalog.=) 'c' OR " +
+        "t.typtype OPERATOR(pg_catalog.=) 'c' OR t.typtype OPERATOR(pg_catalog.=) 'r' OR " +
         "t.typtype OPERATOR(pg_catalog.=) 'm') AND " +
         "NOT pg_catalog.pg_is_other_temp_schema(t.typnamespace)))";
 
@@ -248,6 +248,20 @@ public sealed class PgTypeCatalogTests
         var type = catalog.ByOid[5006];
         Assert.Equal('c', type.Kind); Assert.Equal('C', type.Category); Assert.Equal((short)-1, type.Size);
         Assert.Equal("pair", catalog.ByName["pg_catalog.pair"].Name);
-    }}
+    }
 
+    [Fact]
+    public async Task LoadsRangeTypesByKindAndRejectsForeignLayouts()
+    {
+        var range = Fields("int4range", "5006"); range[4] = "-1"; range[5] = "r"; range[6] = "R";
+        var foreign = Fields("oddrange", "5007"); foreign[4] = "-1"; foreign[5] = "r"; foreign[6] = "N";
+        var stream = new QueryStream(Response(Rows().Append(range).Append(foreign)));
+        using var session = Session(stream);
+        var catalog = await PgTypeCatalog.LoadAsync(session, Identity());
+        var type = catalog.ByOid[5006];
+        Assert.Equal('r', type.Kind); Assert.Equal('R', type.Category); Assert.Equal((short)-1, type.Size);
+        Assert.Equal("int4range", catalog.ByName["pg_catalog.int4range"].Name);
+        Assert.False(catalog.ByOid.ContainsKey(5007));
+    }
+}
 

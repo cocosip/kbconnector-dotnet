@@ -153,7 +153,7 @@ public sealed class EnumAndSetTypeTests
     public async Task UnknownDynamicRowsAndBadLayoutsRetireTheSession()
     {
         using var stray = new PgQuerySession(new PgWire(new QueryStream(
-            Catalog([.. Types, new PgTypeDescription(First + 20, SchemaNamespace, "user_type", 4, 'r', 'R', 0, 0, 0, -1, "public")]))),
+            Catalog([.. Types, new PgTypeDescription(First + 20, SchemaNamespace, "user_type", 4, 'x', 'U', 0, 0, 0, -1, "public")]))),
             new PgStartupResult(new Dictionary<string, string> { ["client_encoding"] = "UTF8" }, new PgBackendKey(1, 2)));
         await Assert.ThrowsAsync<IOException>(() => PgTypeCatalog.LoadAsync(stray, Identity()));
         using var zeroSize = new PgQuerySession(new PgWire(new QueryStream(
