@@ -47,6 +47,27 @@ public sealed class ArrayCodecTests
         Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "{1,2"));
     }
 
+    // A non-default lower bound keeps a '[lower:upper]=' header in the text; the CLR array is zero-based, so the
+    // header is validated for shape and element count and then dropped.
+    [Fact]
+    public async Task DeclaredBoundsAreValidatedAndDropped()
+    {
+        var codecs = new PgTextCodecs(await Catalog());
+        Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(codecs.Decode(Int4Array, "[2:3]={1,2}")));
+        Assert.Equal(new[] { 7, 8 }, Assert.IsType<int[]>(codecs.Decode(Int4Array, "[-1:0]={7,8}")));
+        Assert.Equal(new[] { "x", null }, Assert.IsType<string[]>(codecs.Decode(TextArray, "[0:1]={\"x\",NULL}")));
+        Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(codecs.Decode(Int4Array, "[+2:3]={1,2}")));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2:3]={1,2,3}"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[3:2]={1,2}"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2:3]={}"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2]={1,2}"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2:3]{1,2}"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[a:3]={1,2}"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2:3]={1,2}x"));
+        Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2147483647:2147483648]={1}"));
+        Assert.Throws<NotSupportedException>(() => codecs.Decode(Int4Array, "[1:2][1:2]={{1,2},{3,4}}"));
+    }
+
     [Fact]
     public async Task ArrayParametersBindThroughTheirElementType()
     {

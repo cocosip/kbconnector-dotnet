@@ -22,5 +22,13 @@ public sealed class ArrayLiveTests
                 Assert.Equal(new[] { "a", "b b" }, Assert.IsType<string[]>(await text.ExecuteScalarAsync(token)));
             using (var empty = new KingbaseCommand("SELECT ARRAY[]::int4[]", connection))
                 Assert.Empty(Assert.IsType<int[]>(await empty.ExecuteScalarAsync(token)));
+            // A non-default lower bound keeps its header in the server text; the driver validates it and exposes a
+            // zero-based CLR array.
+            using (var bounded = new KingbaseCommand("SELECT '[2:3]={1,2}'::int4[]", connection))
+                Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(await bounded.ExecuteScalarAsync(token)));
+            using (var negative = new KingbaseCommand("SELECT '[-1:0]={7,8}'::int4[]::text", connection))
+                Assert.Equal("[-1:0]={7,8}", await negative.ExecuteScalarAsync(token));
+            using (var nulls = new KingbaseCommand("SELECT '[0:1]={\"x\",NULL}'::text[]", connection))
+                Assert.Equal(new[] { "x", null }, Assert.IsType<string[]>(await nulls.ExecuteScalarAsync(token)));
         });
 }
