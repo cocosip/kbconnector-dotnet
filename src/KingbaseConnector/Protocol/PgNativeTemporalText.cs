@@ -4,7 +4,11 @@ namespace KingbaseConnector.Protocol;
 
 internal static class PgNativeTemporalText
 {
-    const long MySqlTimeLimit = (838 * 3600L + 59 * 60 + 59) * TimeSpan.TicksPerSecond;
+    internal const long MySqlTimeLimit = (838 * 3600L + 59 * 60 + 59) * TimeSpan.TicksPerSecond;
+    // Binary COPY reuses the text path's validation and normalization: the canonical text round-trips to the value
+    // the text codec publishes under the server's ISO DateStyle, so no rule is duplicated.
+    internal static object Normalize(string name, object value) => Decode(name, Encode(name, value), "ISO, MDY", provider: false);
+
     internal static bool Supports(string name) => name is "oracle_date" or "sqlserver_date" or "sqlserver_datetime" or "sqlserver_datetime2" or
         "sqlserver_smalldatetime" or "sqlserver_time" or "mysql_date" or "mysql_datetime" or "mysql_timestamp" or "mysql_time" or "mysql_year";
 
@@ -29,7 +33,7 @@ internal static class PgNativeTemporalText
         if (name == "sqlserver_date") { var value = KingbaseDate.Parse(text); var clr = value.ToDateTime(); return provider ? value : clr; }
         var precision = name == "sqlserver_datetime2" ? 7 : 3;
         if (text.Length > 27 || !ValidFraction(text) || !DateTime.TryParseExact(text, new[] { "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss." + new string('F', precision) }, CultureInfo.InvariantCulture, DateTimeStyles.None, out var result)) throw InvalidText();
-        ValidateSqlCalendar(name, result);
+        ValidateCalendar(name, result);
         if (name == "sqlserver_smalldatetime" && result.TimeOfDay.Ticks % TimeSpan.TicksPerMinute != 0) throw InvalidText();
         return result;
     }
@@ -81,14 +85,14 @@ internal static class PgNativeTemporalText
         }
         if (value is not DateTime calendar) throw WrongInput();
         if (calendar.Kind != DateTimeKind.Unspecified) throw WrongInput();
-        ValidateSqlCalendar(name, calendar);
+        ValidateCalendar(name, calendar);
         var digits = name == "sqlserver_datetime2" ? 7 : 3;
         if (digits == 3 && calendar.Ticks % TimeSpan.TicksPerMillisecond != 0) throw new ArgumentException("This SQL Server temporal input requires exact milliseconds.");
         return calendar.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " " + FormatSqlClock(calendar.TimeOfDay, digits);
     }
 
     static bool ValidYear(int year) => year == 0 || year is >= 1901 and <= 2155;
-    static void ValidateSqlCalendar(string name, DateTime value)
+    internal static void ValidateCalendar(string name, DateTime value)
     {
         if ((name == "sqlserver_datetime" && value.Year < 1753) || (name == "sqlserver_smalldatetime" && (value < new DateTime(1900, 1, 1) || value.Date > new DateTime(2079, 6, 6))))
             throw new ArgumentOutOfRangeException(nameof(value), "SQL Server temporal value is outside the supported calendar range.");

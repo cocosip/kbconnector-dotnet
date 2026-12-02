@@ -7,7 +7,11 @@ internal static class PgBinaryCopyTemporal
     const long DateEndDay = 2145031949;
     const long TimestampEndDay = 106751983;
 
-    internal static bool Supports(string name) => name is "date" or "time" or "timetz" or "timestamp" or "timestamptz" or "interval";
+    internal static bool Supports(string name) => name is "date" or "time" or "timetz" or "timestamp" or "timestamptz" or "interval" or
+        "oracle_date" or "sqlserver_date" or "sqlserver_datetime" or "sqlserver_datetime2" or "sqlserver_smalldatetime" or
+        "sqlserver_time" or "mysql_date" or "mysql_datetime" or "mysql_time" or "mysql_year";
+    // The native calendar types share the PG epoch: 2000-01-01 for days and microseconds. SQL Server TIME carries 100 ns
+    // ticks below one day, MySQL TIME carries signed microseconds as a duration, and YEAR is a native int4 domain.
 
     internal static byte[] Encode(string name, object value, int budget)
     {
@@ -39,6 +43,25 @@ internal static class PgBinaryCopyTemporal
             case "interval":
                 var interval = value is KingbaseInterval exactInterval ? exactInterval : value is TimeSpan duration ? KingbaseInterval.FromTimeSpan(duration) : throw WrongInput();
                 WriteInt64(bytes, 0, interval.Microseconds); PgBinary.WriteInt32(bytes, 8, interval.Days); PgBinary.WriteInt32(bytes, 12, interval.Months); break;
+            case "oracle_date":
+                WriteInt64(bytes, 0, Timestamp(KingbaseTimestamp.FromDateTime((DateTime)PgNativeTemporalText.Normalize(name, value)))); break;
+            case "sqlserver_date":
+                PgBinary.WriteInt32(bytes, 0, (int)CheckedDay(KingbaseDate.FromDateTime((DateTime)PgNativeTemporalText.Normalize(name, value)), DateEndDay)); break;
+            case "mysql_date":
+                PgBinary.WriteInt32(bytes, 0, (int)CheckedDay(KingbaseDate.FromDateTime((DateTime)PgNativeTemporalText.Normalize(name, value)), DateEndDay)); break;
+            case "sqlserver_datetime2":
+                // datetime2 keeps 100 ns ticks from the same epoch; the other native calendars carry microseconds.
+                WriteInt64(bytes, 0, EpochTicks((DateTime)PgNativeTemporalText.Normalize(name, value))); break;
+            case "sqlserver_datetime" or "sqlserver_smalldatetime" or "mysql_datetime":
+                var calendar = (DateTime)PgNativeTemporalText.Normalize(name, value);
+                if (calendar.Ticks % 10 != 0) calendar = new DateTime(calendar.Ticks - calendar.Ticks % 10, calendar.Kind);
+                WriteInt64(bytes, 0, Timestamp(KingbaseTimestamp.FromDateTime(calendar))); break;
+            case "sqlserver_time":
+                WriteInt64(bytes, 0, ((TimeSpan)PgNativeTemporalText.Normalize(name, value)).Ticks); break;
+            case "mysql_time":
+                WriteInt64(bytes, 0, ((TimeSpan)PgNativeTemporalText.Normalize(name, value)).Ticks / 10); break;
+            case "mysql_year":
+                PgBinary.WriteInt32(bytes, 0, (int)PgNativeTemporalText.Normalize(name, value)); break;
             default: throw WrongInput();
         }
         return bytes;
@@ -63,11 +86,54 @@ internal static class PgBinaryCopyTemporal
             case "timestamp": return ReadTimestamp(bytes);
             case "timestamptz": return new KingbaseTimestampTz(ReadTimestamp(bytes));
             case "interval": return new KingbaseInterval(PgBinary.ReadInt32(bytes, 12), PgBinary.ReadInt32(bytes, 8), ReadInt64(bytes));
+            case "oracle_date":
+                var oracle = ReadTimestamp(bytes);
+                if (!oracle.IsFinite || oracle.Time.Ticks % TimeSpan.TicksPerSecond != 0) throw Invalid();
+                return oracle;
+            case "sqlserver_date": return Date(ValidDay(PgBinary.ReadInt32(bytes, 0)));
+            case "mysql_date":
+                var mysqlDate = Date(ValidDay(PgBinary.ReadInt32(bytes, 0))).ToDateTime();
+                try { return KingbaseMySqlDate.FromDateTime(mysqlDate); }
+                catch (Exception error) when (error is ArgumentException or ArgumentOutOfRangeException) { throw Invalid(); }
+            case "mysql_datetime":
+                var mysqlCalendar = ReadTimestamp(bytes);
+                if (!mysqlCalendar.IsFinite) throw Invalid();
+                try { return KingbaseMySqlDateTime.FromDateTime(mysqlCalendar.ToDateTime()); }
+                catch (Exception error) when (error is ArgumentException or ArgumentOutOfRangeException) { throw Invalid(); }
+            case "sqlserver_datetime2":
+                var wideTicks = ReadInt64(bytes);
+                var wideDay = Floor(wideTicks, TimeSpan.TicksPerDay);
+                if (wideDay < MinDay || wideDay >= TimestampEndDay) throw Invalid();
+                try { return new DateTime(Date(wideDay).ToDateTime().Ticks + (wideTicks - wideDay * TimeSpan.TicksPerDay), DateTimeKind.Unspecified); }
+                catch (Exception error) when (error is ArgumentException or ArgumentOutOfRangeException) { throw Invalid(); }
+            case "sqlserver_datetime" or "sqlserver_smalldatetime":
+                var calendar = ReadTimestamp(bytes);
+                if (!calendar.IsFinite) throw Invalid();
+                DateTime clr;
+                try { clr = calendar.ToDateTime(); }
+                catch (Exception error) when (error is ArgumentException or ArgumentOutOfRangeException) { throw Invalid(); }
+                PgNativeTemporalText.ValidateCalendar(name, clr); return clr;
+            case "sqlserver_time":
+                var clock = ReadInt64(bytes);
+                if (clock < 0 || clock >= TimeSpan.TicksPerDay) throw Invalid();
+                return TimeSpan.FromTicks(clock);
+            case "mysql_time":
+                var duration = ReadInt64(bytes);
+                if (duration < -PgNativeTemporalText.MySqlTimeLimit / 10 || duration > PgNativeTemporalText.MySqlTimeLimit / 10) throw Invalid();
+                return TimeSpan.FromTicks(duration * 10);
+            case "mysql_year":
+                var year = PgBinary.ReadInt32(bytes, 0);
+                if (year != 0 && (year < 1901 || year > 2155)) throw Invalid();
+                return year;
             default: throw Invalid();
         }
     }
 
-    static int Size(string name) => name switch { "date" => 4, "timetz" => 12, "interval" => 16, _ => 8 };
+    static int Size(string name) => name switch
+    {
+        "date" or "sqlserver_date" or "mysql_date" or "mysql_year" => 4, "timetz" => 12, "interval" => 16, _ => 8
+    };
+    static int ValidDay(int day) { if (day < MinDay || day >= DateEndDay) throw Invalid(); return day; }
     static TimeSpan Time(object value)
     {
         var time = value switch { TimeSpan exact => exact,
@@ -85,6 +151,7 @@ internal static class PgBinaryCopyTemporal
     }
     static long Timestamp(KingbaseTimestamp timestamp) => !timestamp.IsFinite ? timestamp == KingbaseTimestamp.PositiveInfinity ? long.MaxValue : long.MinValue :
         CheckedDay(timestamp.Date, TimestampEndDay) * MicrosecondsPerDay + timestamp.Time.Ticks / 10;
+    static long EpochTicks(DateTime value) => CheckedDay(KingbaseDate.FromDateTime(value.Date), TimestampEndDay) * TimeSpan.TicksPerDay + value.TimeOfDay.Ticks;
     static KingbaseTimestamp ReadTimestamp(byte[] bytes)
     {
         var micros = ReadInt64(bytes);

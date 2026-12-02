@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace KingbaseConnector.Protocol;
 
 internal static class PgBinaryCopyCodec
@@ -14,8 +16,10 @@ internal static class PgBinaryCopyCodec
             var (key, name) = Selector(selectors[index]);
             // Binary COPY takes base scalar types only, so their own catalog row must not expose an element type.
             // sys.binary/sys.varbinary are native varlena types with the same field layout as bytea.
-            if (!catalog.ByName.TryGetValue(key, out var type) || type.Kind != 'b' ||
-                type.BaseTypeOid != 0 || type.ElementTypeOid != 0 || type.CodecName != name)
+            // Oracle DATE and MySQL YEAR are native domains, so their own row is accepted with its validated base link.
+            if (!catalog.ByName.TryGetValue(key, out var type) || type.ElementTypeOid != 0 || type.CodecName != name ||
+                !(type.Kind == 'b' && type.BaseTypeOid == 0 ||
+                  key.StartsWith("sys.", StringComparison.Ordinal) && type.Kind == 'd' && type.BaseTypeOid != 0))
                 throw new NotSupportedException("The binary COPY base type is unavailable in the actual catalog.");
             layouts.GetFieldType(type.Oid);
             names[index] = name;
@@ -64,6 +68,19 @@ internal static class PgBinaryCopyCodec
         KingbaseDbType.NChar => ("sys.nchar", "bpchar"),
         KingbaseDbType.NVarchar => ("sys.nvarchar", "varchar"),
         KingbaseDbType.SqlServerBit => ("sys.bit", "sqlserver_bit"),
+        KingbaseDbType.OracleDate => ("sys.date", "oracle_date"),
+        KingbaseDbType.SqlServerDate => ("sys.date", "sqlserver_date"),
+        KingbaseDbType.SqlServerDateTime => ("sys.datetime", "sqlserver_datetime"),
+        KingbaseDbType.SqlServerDateTime2 => ("sys.datetime2", "sqlserver_datetime2"),
+        KingbaseDbType.SqlServerSmallDateTime => ("sys.smalldatetime", "sqlserver_smalldatetime"),
+        KingbaseDbType.SqlServerTime => ("sys.time", "sqlserver_time"),
+        KingbaseDbType.MySqlDate => ("sys.date", "mysql_date"),
+        KingbaseDbType.MySqlDateTime => ("sys.datetime", "mysql_datetime"),
+        KingbaseDbType.MySqlTime => ("sys.time", "mysql_time"),
+        KingbaseDbType.MySqlYear => ("sys.year", "mysql_year"),
+        KingbaseDbType.Int128 => ("pg_catalog.int16", "int16"),
+        KingbaseDbType.MySqlTimestamp => throw new NotSupportedException(
+            "Binary COPY cannot carry mysql_timestamp: its binary field is a UTC instant while the text value is the session calendar."),
         _ => throw new NotSupportedException("This type has no implemented binary COPY codec.")
     };
 
@@ -75,6 +92,22 @@ internal static class PgBinaryCopyCodec
             if (value is not bool flag) throw new InvalidCastException("Binary COPY sys.bit input requires a Boolean.");
             if (budget < 1) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
             return [flag ? (byte)1 : (byte)0];
+        }
+        if (name == "int16")
+        {
+            if (budget < 16) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            var wide = value switch
+            {
+                BigInteger exact => exact,
+                ulong unsigned => unsigned,
+                _ => throw new InvalidCastException("Binary COPY int16 input requires the exact BigInteger or UInt64 value.")
+            };
+            var limit = BigInteger.One << 127;
+            if (wide < -limit || wide >= limit) throw new ArgumentOutOfRangeException(nameof(value), "Binary COPY int16 value is outside the 128-bit range.");
+            var payload = new byte[16];
+            var magnitude = wide.Sign < 0 ? wide + (limit << 1) : wide;
+            for (var index = 15; index >= 0; index--) { payload[index] = (byte)(magnitude & 0xFF); magnitude >>= 8; }
+            return payload;
         }
         if (name is "money" or "sqlserver_money")
         {
@@ -129,6 +162,12 @@ internal static class PgBinaryCopyCodec
         {
             if (bytes.Length != 1 || bytes[0] > 1) throw Invalid();
             return bytes[0] == 1;
+        }
+        if (name == "int16")
+        {
+            if (bytes.Length != 16) throw Invalid();
+            var little = (byte[])bytes.Clone(); Array.Reverse(little);
+            return new BigInteger(little);
         }
         if (name is "money" or "sqlserver_money")
         {
