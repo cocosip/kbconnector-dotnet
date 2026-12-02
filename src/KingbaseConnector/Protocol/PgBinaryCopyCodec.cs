@@ -7,33 +7,75 @@ internal static class PgBinaryCopyCodec
     {
         if (selectors is null) throw new ArgumentNullException(nameof(selectors));
         if (selectors.Count > 1024) throw new ArgumentException("Binary COPY supports at most 1024 columns.", nameof(selectors));
-        var names = selectors.Select(type => type switch {
-            KingbaseDbType.Boolean => "bool", KingbaseDbType.Smallint => "int2", KingbaseDbType.Integer => "int4",
-            KingbaseDbType.Bigint => "int8", KingbaseDbType.Oid => "oid", KingbaseDbType.Real => "float4",
-            KingbaseDbType.Double => "float8", KingbaseDbType.Text => "text", KingbaseDbType.Varchar => "varchar",
-            KingbaseDbType.Char => "bpchar", KingbaseDbType.Bytea => "bytea", KingbaseDbType.Uuid => "uuid",
-            KingbaseDbType.Numeric => "numeric", KingbaseDbType.Date => "date", KingbaseDbType.Time => "time",
-            KingbaseDbType.TimeTz => "timetz", KingbaseDbType.Timestamp => "timestamp", KingbaseDbType.TimestampTz => "timestamptz", KingbaseDbType.Interval => "interval",
-            KingbaseDbType.Json => "json", KingbaseDbType.Jsonb => "jsonb", KingbaseDbType.Bit => "bit", KingbaseDbType.Varbit => "varbit", KingbaseDbType.Xml => "xml",
-            KingbaseDbType.Binary => "binary", KingbaseDbType.VarBinary => "varbinary", KingbaseDbType.Money => "money", KingbaseDbType.SqlServerMoney => "sqlserver_money",
-            _ => throw new NotSupportedException("This type has no implemented binary COPY codec.") }).ToArray();
         var layouts = new PgTextCodecs(catalog);
-        foreach (var name in names)
+        var names = new string[selectors.Count];
+        for (var index = 0; index < selectors.Count; index++)
         {
+            var (key, name) = Selector(selectors[index]);
             // Binary COPY takes base scalar types only, so their own catalog row must not expose an element type.
             // sys.binary/sys.varbinary are native varlena types with the same field layout as bytea.
-            var key = name switch { "binary" or "varbinary" => "sys." + name, "sqlserver_money" => "sys.money", _ => "pg_catalog." + name };
             if (!catalog.ByName.TryGetValue(key, out var type) || type.Kind != 'b' ||
                 type.BaseTypeOid != 0 || type.ElementTypeOid != 0 || type.CodecName != name)
                 throw new NotSupportedException("The binary COPY base type is unavailable in the actual catalog.");
             layouts.GetFieldType(type.Oid);
+            names[index] = name;
         }
         return names;
     }
 
+    // The selector names the catalog identity; the layout is the field format the COPY stream carries, so the native
+    // text types share the varlena layouts and the one-byte integers keep the signedness of their catalog codec.
+    static (string Key, string Layout) Selector(KingbaseDbType type) => type switch
+    {
+        KingbaseDbType.Boolean => ("pg_catalog.bool", "bool"),
+        KingbaseDbType.Smallint => ("pg_catalog.int2", "int2"),
+        KingbaseDbType.Integer => ("pg_catalog.int4", "int4"),
+        KingbaseDbType.Bigint => ("pg_catalog.int8", "int8"),
+        KingbaseDbType.Oid => ("pg_catalog.oid", "oid"),
+        KingbaseDbType.Real => ("pg_catalog.float4", "float4"),
+        KingbaseDbType.Double => ("pg_catalog.float8", "float8"),
+        KingbaseDbType.Text => ("pg_catalog.text", "text"),
+        KingbaseDbType.Varchar => ("pg_catalog.varchar", "varchar"),
+        KingbaseDbType.Char => ("pg_catalog.bpchar", "bpchar"),
+        KingbaseDbType.Bytea => ("pg_catalog.bytea", "bytea"),
+        KingbaseDbType.Uuid => ("pg_catalog.uuid", "uuid"),
+        KingbaseDbType.Numeric => ("pg_catalog.numeric", "numeric"),
+        KingbaseDbType.Date => ("pg_catalog.date", "date"),
+        KingbaseDbType.Time => ("pg_catalog.time", "time"),
+        KingbaseDbType.TimeTz => ("pg_catalog.timetz", "timetz"),
+        KingbaseDbType.Timestamp => ("pg_catalog.timestamp", "timestamp"),
+        KingbaseDbType.TimestampTz => ("pg_catalog.timestamptz", "timestamptz"),
+        KingbaseDbType.Interval => ("pg_catalog.interval", "interval"),
+        KingbaseDbType.Json => ("pg_catalog.json", "json"),
+        KingbaseDbType.Jsonb => ("pg_catalog.jsonb", "jsonb"),
+        KingbaseDbType.Bit => ("pg_catalog.bit", "bit"),
+        KingbaseDbType.Varbit => ("pg_catalog.varbit", "varbit"),
+        KingbaseDbType.Xml => ("pg_catalog.xml", "xml"),
+        KingbaseDbType.Money => ("pg_catalog.money", "money"),
+        KingbaseDbType.Binary => ("sys.binary", "binary"),
+        KingbaseDbType.VarBinary => ("sys.varbinary", "varbinary"),
+        KingbaseDbType.SqlServerMoney => ("sys.money", "sqlserver_money"),
+        KingbaseDbType.SignedTinyint => ("sys.tinyint", "sbyte"),
+        KingbaseDbType.UnsignedTinyint => ("sys.tinyint", "byte"),
+        KingbaseDbType.UnsignedInteger => ("sys.uint4", "uint4"),
+        KingbaseDbType.UnsignedBigint => ("sys.uint8", "uint8"),
+        KingbaseDbType.VarcharByte => ("sys.varcharbyte", "varchar"),
+        KingbaseDbType.CharByte => ("sys.bpcharbyte", "bpchar"),
+        KingbaseDbType.NChar => ("sys.nchar", "bpchar"),
+        KingbaseDbType.NVarchar => ("sys.nvarchar", "varchar"),
+        KingbaseDbType.SqlServerBit => ("sys.bit", "sqlserver_bit"),
+        _ => throw new NotSupportedException("This type has no implemented binary COPY codec.")
+    };
+
     internal static byte[]? Encode(string name, object? value, int budget)
     {
         if (value is null or DBNull) return null;
+        if (name == "sqlserver_bit")
+        {
+            if (value is not bool flag) throw new InvalidCastException("Binary COPY sys.bit input requires a Boolean.");
+            if (budget < 1) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            return [flag ? (byte)1 : (byte)0];
+        }
         if (name is "money" or "sqlserver_money")
         {
             var money = name == "money";
@@ -53,6 +95,8 @@ internal static class PgBinaryCopyCodec
         var length = name switch {
             "bool" when value is bool => 1, "int2" when value is short => 2,
             "int4" when value is int => 4, "int8" when value is long => 8, "oid" when value is uint => 4,
+            "sbyte" when value is sbyte => 1, "byte" when value is byte => 1,
+            "uint4" when value is uint => 4, "uint8" when value is ulong => 8,
             "float4" when value is float => 4, "float8" when value is double => 8, "uuid" when value is Guid => 16,
             "bytea" or "binary" or "varbinary" when value is byte[] bytes => bytes.Length,
             "text" or "varchar" or "bpchar" or "json" or "jsonb" when value is string text && text.IndexOf('\0') < 0 => checked(PgBinary.Utf8.GetByteCount(text) + (name == "jsonb" ? 1 : 0)),
@@ -70,13 +114,22 @@ internal static class PgBinaryCopyCodec
         if (value is float single) return Network(BitConverter.GetBytes(single));
         if (value is double number) return Network(BitConverter.GetBytes(number));
         var result = new byte[length];
-        var integer = value switch { short small => (ulong)(long)small, int i => (ulong)(long)i, long big => (ulong)big, uint oid => oid, _ => 0UL };
+        var integer = value switch
+        {
+            sbyte tiny => (ulong)(long)tiny, byte octet => octet, short small => (ulong)(long)small,
+            int i => (ulong)(long)i, long big => (ulong)big, uint oid => oid, ulong wide => wide, _ => 0UL
+        };
         for (var i = length - 1; i >= 0; i--) { result[i] = (byte)integer; integer >>= 8; }
         return result;
     }
 
     internal static object Decode(string name, byte[] bytes)
     {
+        if (name == "sqlserver_bit")
+        {
+            if (bytes.Length != 1 || bytes[0] > 1) throw Invalid();
+            return bytes[0] == 1;
+        }
         if (name is "money" or "sqlserver_money")
         {
             if (bytes.Length != 8) throw Invalid();
@@ -85,15 +138,23 @@ internal static class PgBinaryCopyCodec
         if (name == "numeric") return PgBinaryCopyNumeric.Decode(bytes);
         if (PgBinaryCopyTemporal.Supports(name)) return PgBinaryCopyTemporal.Decode(name, bytes);
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Decode(bytes);
-        var size = name switch { "bool" => 1, "int2" => 2, "int4" or "oid" or "float4" => 4, "int8" or "float8" => 8, "uuid" => 16, _ => -1 };
+        var size = name switch
+        {
+            "bool" or "sbyte" or "byte" => 1, "int2" => 2, "int4" or "oid" or "float4" or "uint4" => 4,
+            "int8" or "float8" or "uint8" => 8, "uuid" => 16, _ => -1
+        };
         if (size != -1 && bytes.Length != size) throw Invalid();
         switch (name)
         {
             case "bool": return bytes[0] switch { 0 => false, 1 => true, _ => throw Invalid() };
+            case "sbyte": return (sbyte)bytes[0];
+            case "byte": return bytes[0];
             case "int2": return (short)((bytes[0] << 8) | bytes[1]);
             case "int4": return PgBinary.ReadInt32(bytes, 0);
             case "oid": return (uint)PgBinary.ReadInt32(bytes, 0);
             case "int8": ulong number = 0; foreach (var b in bytes) number = (number << 8) | b; return (long)number;
+            case "uint4": return (uint)PgBinary.ReadInt32(bytes, 0);
+            case "uint8": ulong wide = 0; foreach (var b in bytes) wide = (wide << 8) | b; return wide;
             case "float4": return BitConverter.ToSingle(Network((byte[])bytes.Clone()), 0);
             case "float8": return BitConverter.ToDouble(Network((byte[])bytes.Clone()), 0);
             case "uuid": var uuid = (byte[])bytes.Clone(); GuidOrder(uuid); return new Guid(uuid);
