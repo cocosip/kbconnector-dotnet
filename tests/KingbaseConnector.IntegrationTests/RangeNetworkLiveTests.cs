@@ -2,7 +2,7 @@ using KingbaseConnector;
 
 namespace KingbaseConnector.IntegrationTests;
 
-// E112: a catalogued range keeps its validated bracket text and network types keep their server text in every mode.
+// E112/E113: a catalogued range exposes its boundaries as a CLR range value and network types keep their server text.
 public sealed class RangeNetworkLiveTests
 {
     [LiveTheory]
@@ -10,7 +10,7 @@ public sealed class RangeNetworkLiveTests
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task RangeValuesExposeTheirValidatedText(KingbaseCompatibilityMode mode) =>
+    public Task RangeValuesExposeTheirBoundaries(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
             await using var connection = await Open(settings, token);
@@ -21,17 +21,24 @@ public sealed class RangeNetworkLiveTests
                 "'[2024-01-01,2024-02-01)'::pg_catalog.daterange, NULL::pg_catalog.int4range", connection);
             await using var reader = await command.ExecuteReaderAsync(token);
             Assert.True(await reader.ReadAsync(token));
-            Assert.Equal(typeof(string), reader.GetFieldType(0));
-            Assert.Equal(typeof(string), reader.GetProviderSpecificFieldType(0));
+            Assert.Equal(typeof(KingbaseRange), reader.GetFieldType(0));
+            Assert.Equal(typeof(KingbaseRange), reader.GetProviderSpecificFieldType(0));
             Assert.Equal("int4range", reader.GetDataTypeName(0));
-            Assert.Equal("[1,10)", reader.GetString(0));
-            Assert.Equal("empty", reader.GetString(1));
-            Assert.Equal("(,6)", reader.GetString(2));
-            Assert.Equal("(,)", reader.GetString(3));
-            Assert.Equal("[1.5,2.5)", reader.GetString(4));
-            Assert.Equal("[2024-01-01,2024-02-01)", reader.GetString(5));
+            Assert.Equal(KingbaseRange.Parse("[1,10)"), Assert.IsType<KingbaseRange>(reader.GetValue(0)));
+            Assert.Equal(new KingbaseRange("1", "10", lowerInclusive: true, upperInclusive: false), reader.GetValue(0));
+            Assert.True(Assert.IsType<KingbaseRange>(reader.GetValue(1)).IsEmpty);
+            var closedLower = Assert.IsType<KingbaseRange>(reader.GetValue(2));
+            Assert.True(closedLower.IsLowerInfinite);
+            Assert.Equal("6", closedLower.Upper);
+            var unbounded = Assert.IsType<KingbaseRange>(reader.GetValue(3));
+            Assert.True(unbounded.IsLowerInfinite);
+            Assert.True(unbounded.IsUpperInfinite);
+            Assert.Equal(new KingbaseRange("1.5", "2.5", lowerInclusive: true, upperInclusive: false), reader.GetValue(4));
+            Assert.Equal(new KingbaseRange("2024-01-01", "2024-02-01", lowerInclusive: true, upperInclusive: false),
+                reader.GetValue(5));
             Assert.True(reader.IsDBNull(6));
             Assert.Same(DBNull.Value, reader.GetValue(6));
+            Assert.Throws<InvalidCastException>(() => reader.GetString(0));
         });
 
     [LiveTheory(writes: true)]
@@ -39,14 +46,15 @@ public sealed class RangeNetworkLiveTests
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task RangeParametersRoundTripTheirText(KingbaseCompatibilityMode mode) =>
+    public Task RangeParametersRoundTripTheirValue(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
             await using var connection = await Open(settings, token);
             await Execute(connection, "CREATE TEMPORARY TABLE kb_t22_range (id pg_catalog.int4, r pg_catalog.int4range)", token);
             await using (var insert = new KingbaseCommand("INSERT INTO kb_t22_range VALUES (1, :r)", connection))
             {
-                insert.Parameters.Add(new KingbaseParameter("r", "[1,10)") { DataTypeName = "pg_catalog.int4range" });
+                insert.Parameters.Add(new KingbaseParameter("r", new KingbaseRange("1", "10", lowerInclusive: true, upperInclusive: false))
+                { DataTypeName = "pg_catalog.int4range" });
                 Assert.Equal(1, await insert.ExecuteNonQueryAsync(token));
             }
             await Execute(connection, "INSERT INTO kb_t22_range VALUES (2, NULL)", token);
@@ -66,7 +74,7 @@ public sealed class RangeNetworkLiveTests
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task DeclaredRangeSubtypesKeepTheSameBracketText(KingbaseCompatibilityMode mode) =>
+    public Task DeclaredRangeSubtypesKeepTheSameBoundaries(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
             var schema = "kb_range_" + mode.ToString().ToLowerInvariant();
@@ -84,10 +92,10 @@ public sealed class RangeNetworkLiveTests
                     "SELECT '[\"a,b\",\"c\"\"d\")'::" + schema + ".textrange, 'empty'::" + schema + ".textrange", connection);
                 await using var reader = await command.ExecuteReaderAsync(token);
                 Assert.True(await reader.ReadAsync(token));
-                Assert.Equal(typeof(string), reader.GetFieldType(0));
+                Assert.Equal(typeof(KingbaseRange), reader.GetFieldType(0));
                 Assert.Equal("textrange", reader.GetDataTypeName(0));
-                Assert.Equal("[\"a,b\",\"c\"\"d\")", reader.GetString(0));
-                Assert.Equal("empty", reader.GetString(1));
+                Assert.Equal(new KingbaseRange("a,b", "c\"d", lowerInclusive: true, upperInclusive: false), reader.GetValue(0));
+                Assert.True(Assert.IsType<KingbaseRange>(reader.GetValue(1)).IsEmpty);
             }
             finally
             {
