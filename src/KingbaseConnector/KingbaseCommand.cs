@@ -214,7 +214,11 @@ public sealed partial class KingbaseCommand : DbCommand
         var name = routine.Trim();
         if (name.IndexOf('\0') >= 0) throw new ArgumentException("The routine name contains an invalid character.", nameof(routine));
         var parts = name.Split('.');
-        if (parts.Length > 2) throw new ArgumentException("A routine name accepts at most a schema and a name.", nameof(routine));
+        // Oracle-mode packages address schema.package.routine through the same routine command.
+        if (parts.Length > 3) throw new ArgumentException("A routine name accepts at most a schema, a package and a name.", nameof(routine));
+        foreach (var part in parts)
+            if (part.Length == 0 || part.Trim().Length != part.Length)
+                throw new ArgumentException("A routine name part is empty or carries surrounding whitespace.", nameof(routine));
         var arguments = new List<string>(parameters.Count);
         foreach (KingbaseParameter parameter in parameters)
         {
