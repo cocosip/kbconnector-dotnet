@@ -279,6 +279,7 @@ public sealed partial class KingbaseConnection : DbConnection
         KingbaseDataReader? reader;
         ConnectionState previous;
         bool hadCommand;
+        bool hadTransaction;
         TaskCompletionSource<object?> completion;
         CancellationTokenSource? idleProbeCts;
         Task? idleProbeLoop;
@@ -319,6 +320,7 @@ public sealed partial class KingbaseConnection : DbConnection
             _idleProbe = null;
             // A reload also holds the wire, so closing while it runs must not hand the session back as reusable.
             hadCommand = _command is not null || _reloading;
+            hadTransaction = _transaction is not null;
             _command = null;
             _transaction = null;
             InvalidateLargeObjects();
@@ -353,7 +355,8 @@ public sealed partial class KingbaseConnection : DbConnection
             {
                 if (lease is not null) await lease.ReturnAsync(reusable).ConfigureAwait(false);
                 else physical?.Dispose();
-                if (mySqlLease is not null) await mySqlLease.ReturnAsync(reusable && !mySqlPoolDirty && mySql?.IsUsable == true).ConfigureAwait(false);
+                if (mySqlLease is not null)
+                    await mySqlLease.ReturnAsync(reusable && !mySqlPoolDirty && !hadTransaction && mySql?.IsUsable == true).ConfigureAwait(false);
                 else mySql?.Dispose();
             }
             catch (Exception error) { failure ??= error; }
