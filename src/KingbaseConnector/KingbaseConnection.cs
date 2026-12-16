@@ -198,10 +198,20 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         PgMySqlSession? session = null;
         PgMySqlPool.Lease? mySqlLease = null;
+        SystemTransactionEnlistment? claimedEnlistment = null;
+        PendingMySqlEnlisted? claimedPending = null;
+        var ambient = System.Transactions.Transaction.Current;
         try
         {
             Notify(ConnectionState.Closed, ConnectionState.Connecting);
-            if (snapshot.Pooling)
+            if (ambient is not null)
+                claimedEnlistment = TryClaimPendingMySqlEnlisted(this, ambient, snapshot.GetPoolKey(), out claimedPending);
+            if (claimedPending is not null)
+            {
+                session = claimedPending.Session;
+                mySqlLease = claimedPending.Lease;
+            }
+            else if (snapshot.Pooling)
             {
                 mySqlLease = _owner?.MySqlPool is { } privatePool
                     ? await privatePool.RentAsync(opening.Token).ConfigureAwait(false)
@@ -222,10 +232,20 @@ public sealed partial class KingbaseConnection : DbConnection
                 _opened = true;
             }
             Notify(ConnectionState.Connecting, ConnectionState.Open);
-            if (System.Transactions.Transaction.Current is { } ambient) EnlistTransaction(ambient);
+            if (claimedPending is not null && claimedEnlistment is not null)
+                AttachClaimedMySqlEnlisted(ambient!, claimedEnlistment, claimedPending);
+            else if (System.Transactions.Transaction.Current is { } current) EnlistTransaction(current);
         }
         catch (Exception error)
         {
+            if (claimedPending is not null && claimedEnlistment is not null && session is not null &&
+                claimedEnlistment.TryRestoreMySql(claimedPending))
+            {
+                session = null;
+                mySqlLease = null;
+                claimedPending = null;
+                claimedEnlistment = null;
+            }
             try { await CloseCoreAsync(disposing: false, failedOpening: opening).ConfigureAwait(false); } catch { }
             cancellationToken.ThrowIfCancellationRequested();
             throw error is PgMySqlException mysql ? mysql.ToPublicException() : error;
@@ -276,7 +296,7 @@ public sealed partial class KingbaseConnection : DbConnection
             // Closing an idle enlisted connection keeps its physical transaction for the system transaction.
             if (failedOpening is null && expectedReader is null && expectedTransaction is null)
             {
-                if (!TryDetachEnlisted(out _))
+                if (!TryDetachEnlisted(out _) && !TryDetachMySqlEnlisted(out _))
                 {
                     if (_systemEnlistment is { } abandoned)
                     {
