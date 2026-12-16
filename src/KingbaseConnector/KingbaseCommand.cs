@@ -206,6 +206,20 @@ public sealed partial class KingbaseCommand : DbCommand
         return procedureCall ? "CALL " + call : "SELECT * FROM " + call;
     }
 
+    // A table command reads the whole quoted table, optionally schema-qualified; it cannot carry parameter placeholders.
+    static string TableSql(string table, KingbaseParameterCollection parameters)
+    {
+        if (parameters.Count != 0) throw new NotSupportedException("CommandType.TableDirect does not accept parameters.");
+        var name = table.Trim();
+        if (name.IndexOf('\0') >= 0) throw new ArgumentException("The table name contains an invalid character.", nameof(table));
+        var parts = name.Split('.');
+        if (parts.Length is < 1 or > 2) throw new ArgumentException("A table name accepts at most a schema and a name.", nameof(table));
+        foreach (var part in parts)
+            if (part.Length == 0 || part.Trim().Length != part.Length)
+                throw new ArgumentException("A table name part is empty or carries surrounding whitespace.", nameof(table));
+        return "SELECT * FROM " + string.Join(".", parts.Select(part => "\"" + part.Replace("\"", "\"\"") + "\""));
+    }
+
     // Output and InputOutput parameters read the first returned row by column name, like an ADO.NET provider.
     void MapRoutineOutputs(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog)
     {
@@ -265,13 +279,18 @@ public sealed partial class KingbaseCommand : DbCommand
                 throw new NotSupportedException("This CommandBehavior requires an unimplemented execution contract.");
             if (operation != Operation.Unprepare && _batch is null)
             {
-                if (_type is not (CommandType.Text or CommandType.StoredProcedure))
-                    throw new NotSupportedException("Only Text and StoredProcedure commands are implemented.");
+                if (_type is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
+                    throw new NotSupportedException("Only Text, StoredProcedure and TableDirect commands are implemented.");
                 if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             }
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             transaction = _transaction;
-            text = _type == CommandType.StoredProcedure ? RoutineSql(_text, _parameters, _procedureCall) : _text;
+            text = _type switch
+            {
+                CommandType.StoredProcedure => RoutineSql(_text, _parameters, _procedureCall),
+                CommandType.TableDirect => TableSql(_text, _parameters),
+                _ => _text
+            };
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared;
             preparedGeneration = _preparedGeneration;

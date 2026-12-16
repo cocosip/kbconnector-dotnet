@@ -26,12 +26,15 @@ public sealed partial class KingbaseCommand
             if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
             if (batchCommands is null)
             {
-                if (_type != CommandType.Text) throw new NotSupportedException("Only Text commands are implemented.");
+                if (_type is not (CommandType.Text or CommandType.TableDirect))
+                    throw new NotSupportedException("Only Text and TableDirect commands are implemented.");
                 if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             }
             else if (batchCommands.Length == 0) throw new InvalidOperationException("The Kingbase batch has no commands.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
-            transaction = _transaction; text = _text; timeout = _timeout ?? connection.DefaultCommandTimeout;
+            transaction = _transaction;
+            text = _type == CommandType.TableDirect ? TableSql(_text, _parameters) : _text;
+            timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared; preparedGeneration = _preparedGeneration;
             cancel = new CancellationTokenSource(); _cancel = cancel; _executing = true;
         }
