@@ -33,6 +33,7 @@ public sealed class MySqlPublicPoolingTests
     static byte[] Column(string name, byte type) => Str("def").Concat(Str("")).Concat(Str("t")).Concat(Str("t"))
         .Concat(Str(name)).Concat(Str(name)).Concat(new byte[] { 0x0c, 33, 0, 0, 0, 0, 0, type, 0, 0, 0, 0, 0 }).ToArray();
     static byte[] Eof() => new byte[] { 0xFE, 0, 0, 2, 0 };
+    static byte[] Ok(int affected) => new byte[] { 0, (byte)affected, 0, 0, 0, 0, 0 };
     static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken token)
     {
         var offset = 0;
@@ -127,6 +128,68 @@ public sealed class MySqlPublicPoolingTests
         Assert.Equal(ConnectionState.Closed, second.State);
         await first.CloseAsync();
         KingbaseConnection.ClearPool(first);
+        await peer;
+    }
+
+    [Fact]
+    public async Task ClosingWithActiveTransactionDisposesPooledSessionInsteadOfReusing()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            static async Task ExpectOkAsync(Stream stream, string expected, CancellationToken token)
+            {
+                var packet = await ReadPacketAsync(stream, token);
+                Assert.Equal(expected, Encoding.UTF8.GetString(packet, 1, packet.Length - 1));
+                await WritePacketAsync(stream, 1, Ok(0), token);
+            }
+            using (var socket = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = socket.GetStream())
+            {
+                await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+                _ = await ReadPacketAsync(stream, guard.Token);
+                await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+                await ExpectOkAsync(stream, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", guard.Token);
+                await ExpectOkAsync(stream, "START TRANSACTION", guard.Token);
+                await ExpectOkAsync(stream, "UPDATE t SET x=1", guard.Token);
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            using (var socket = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = socket.GetStream())
+            {
+                await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+                _ = await ReadPacketAsync(stream, guard.Token);
+                await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+                var query = await ReadPacketAsync(stream, guard.Token);
+                Assert.Equal("SELECT 2", Encoding.UTF8.GetString(query, 1, query.Length - 1));
+                await SendScalarAsync(stream, "2", guard.Token);
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+        }, guard.Token);
+        var connectionString = ConnectionString(port);
+        using (var first = new KingbaseConnection(connectionString))
+        {
+            await first.OpenAsync(guard.Token);
+            var transaction = await first.BeginTransactionAsync(guard.Token);
+            using var update = first.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = "UPDATE t SET x=1";
+            await update.ExecuteNonQueryAsync(guard.Token);
+            await first.CloseAsync();
+            Assert.Equal(ConnectionState.Closed, first.State);
+        }
+        KingbaseConnection second = new(connectionString);
+        await second.OpenAsync(guard.Token);
+        using (var command = second.CreateCommand())
+        {
+            command.CommandText = "SELECT 2";
+            Assert.Equal(2, Convert.ToInt32(await command.ExecuteScalarAsync(guard.Token)));
+        }
+        await second.CloseAsync();
+        KingbaseConnection.ClearPool(second);
+        second.Dispose();
         await peer;
     }
 }
