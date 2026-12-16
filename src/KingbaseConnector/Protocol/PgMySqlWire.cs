@@ -1,0 +1,281 @@
+using System.Text;
+
+namespace KingbaseConnector.Protocol;
+
+/// <summary>Framed MySQL packets: 3-byte little-endian length, sequence byte, payload.</summary>
+internal sealed class PgMySqlPackets
+{
+    const int MaxPacketSize = 0xFFFFFF;
+    readonly Stream _stream;
+    int _sequence;
+
+    internal PgMySqlPackets(Stream stream) => _stream = stream ?? throw new ArgumentNullException(nameof(stream));
+    internal void StartCommand() => _sequence = 0;
+
+    internal async Task<byte[]> ReadAsync(CancellationToken token, int maximum = 64 * 1024 * 1024)
+    {
+        MemoryStream? combined = null;
+        try
+        {
+            while (true)
+            {
+                var header = new byte[4];
+                await ReadExactAsync(header, token).ConfigureAwait(false);
+                var length = header[0] | (header[1] << 8) | (header[2] << 16);
+                if (_sequence != header[3]) throw new IOException("Unexpected MySQL packet sequence id.");
+                _sequence = (_sequence + 1) & 0xFF;
+                var payload = new byte[length];
+                await ReadExactAsync(payload, token).ConfigureAwait(false);
+                if (combined is not null)
+                {
+                    if (combined.Length + length > maximum) throw new IOException("MySQL packet exceeds the configured limit.");
+                    combined.Write(payload, 0, length);
+                }
+                else if (length == MaxPacketSize) { combined = new MemoryStream(); combined.Write(payload, 0, length); }
+                else return payload;
+                if (length < MaxPacketSize) return combined!.ToArray();
+            }
+        }
+        catch { combined?.Dispose(); throw; }
+    }
+
+    internal async Task WriteAsync(byte[] payload, CancellationToken token)
+    {
+        if (payload is null) throw new ArgumentNullException(nameof(payload));
+        var offset = 0;
+        while (true)
+        {
+            var length = Math.Min(MaxPacketSize, payload.Length - offset);
+            var header = new byte[4] { (byte)length, (byte)(length >> 8), (byte)(length >> 16), (byte)_sequence };
+            await _stream.WriteAsync(header, 0, 4, token).ConfigureAwait(false);
+            if (length != 0) await _stream.WriteAsync(payload, offset, length, token).ConfigureAwait(false);
+            await _stream.FlushAsync(token).ConfigureAwait(false);
+            _sequence = (_sequence + 1) & 0xFF;
+            offset += length;
+            if (length < MaxPacketSize) break;
+            if (offset == payload.Length)
+            {
+                var empty = new byte[4] { 0, 0, 0, (byte)_sequence };
+                await _stream.WriteAsync(empty, 0, 4, token).ConfigureAwait(false);
+                await _stream.FlushAsync(token).ConfigureAwait(false);
+                break;
+            }
+        }
+    }
+
+    async Task ReadExactAsync(byte[] buffer, CancellationToken token)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = await _stream.ReadAsync(buffer, offset, buffer.Length - offset, token).ConfigureAwait(false);
+            if (read == 0) throw new IOException("MySQL packet stream ended unexpectedly.");
+            offset += read;
+        }
+    }
+}
+
+internal sealed class PgMySqlResult
+{
+    internal PgMySqlResult(IReadOnlyList<string> columns, IReadOnlyList<string?[]> rows, ulong affectedRows, ulong lastInsertId)
+    { Columns = columns; Rows = rows; AffectedRows = affectedRows; LastInsertId = lastInsertId; }
+    internal IReadOnlyList<string> Columns { get; }
+    internal IReadOnlyList<string?[]> Rows { get; }
+    internal ulong AffectedRows { get; }
+    internal ulong LastInsertId { get; }
+}
+
+internal sealed class PgMySqlException : Exception
+{
+    internal PgMySqlException(int number, string sqlState, string message) : base(message)
+    { Number = number; SqlState = sqlState; }
+    internal int Number { get; }
+    internal string SqlState { get; }
+}
+
+/// <summary>Minimal native MySQL wire session: handshake/auth and COM_QUERY text results over an already opened stream.</summary>
+internal sealed class PgMySqlSession : IDisposable
+{
+    readonly Stream _stream;
+    readonly PgMySqlPackets _packets;
+    readonly bool _ownsStream;
+    readonly uint _capabilities;
+    bool _disposed;
+
+    PgMySqlSession(Stream stream, bool ownsStream, uint capabilities)
+    { _stream = stream; _packets = new PgMySqlPackets(stream); _ownsStream = ownsStream; _capabilities = capabilities; }
+
+    internal static async Task<PgMySqlSession> OpenAsync(Stream stream, string username, string database, string password,
+        bool ownsStream = false, CancellationToken token = default)
+    {
+        if (stream is null) throw new ArgumentNullException(nameof(stream));
+        var packets = new PgMySqlPackets(stream);
+        var greeting = PgMySqlHandshake.ParseGreeting(await packets.ReadAsync(token).ConfigureAwait(false));
+        var plugin = greeting.AuthPlugin == "" ? PgMySqlHandshake.NativePassword : greeting.AuthPlugin;
+        if (plugin is not (PgMySqlHandshake.NativePassword or PgMySqlHandshake.CachingSha2Password))
+            throw new NotSupportedException("Unsupported MySQL authentication plugin.");
+        await packets.WriteAsync(PgMySqlHandshake.BuildHandshakeResponse(greeting, username, database, password, plugin), token).ConfigureAwait(false);
+        while (true)
+        {
+            var reply = await packets.ReadAsync(token).ConfigureAwait(false);
+            if (reply.Length == 0) throw new IOException("Empty MySQL authentication packet.");
+            if (reply[0] == 0x00) return new PgMySqlSession(stream, ownsStream, greeting.Capabilities);
+            if (reply[0] == 0xFF) throw ParseError(reply, greeting.Capabilities);
+            if (reply[0] == 0xFE)
+            {
+                var end = Array.IndexOf(reply, (byte)0, 1);
+                if (end < 0) throw new IOException("Invalid MySQL auth switch packet.");
+                plugin = Encoding.ASCII.GetString(reply, 1, end - 1);
+                var seedLength = reply.Length - end - 1;
+                var seed = new byte[seedLength];
+                Buffer.BlockCopy(reply, end + 1, seed, 0, seedLength);
+                if (seed.Length > 0 && seed[seed.Length - 1] == 0) Array.Resize(ref seed, seed.Length - 1);
+                await packets.WriteAsync(PgMySqlHandshake.Scramble(plugin, password, seed), token).ConfigureAwait(false);
+                continue;
+            }
+            if (reply[0] == 0x01)
+            {
+                if (reply.Length < 2) throw new IOException("Truncated MySQL auth continuation packet.");
+                if (reply[1] == 0x03) continue;
+                if (reply[1] == 0x04) throw new NotSupportedException("MySQL caching_sha2_password full authentication requires a TLS transport.");
+                throw new NotSupportedException("Unsupported MySQL authentication continuation.");
+            }
+            throw new IOException("Unexpected MySQL authentication packet.");
+        }
+    }
+
+    internal async Task<PgMySqlResult> QueryAsync(string sql, CancellationToken token = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
+        if (sql is null) throw new ArgumentNullException(nameof(sql));
+        var encoded = Encoding.UTF8.GetBytes(sql);
+        var command = new byte[encoded.Length + 1];
+        command[0] = 0x03;
+        Buffer.BlockCopy(encoded, 0, command, 1, encoded.Length);
+        _packets.StartCommand();
+        await _packets.WriteAsync(command, token).ConfigureAwait(false);
+        var first = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (first.Length == 0) throw new IOException("Empty MySQL query response.");
+        if (first[0] == 0xFF) throw ParseError(first, _capabilities);
+        if (first[0] == 0x00) return ParseOk(first, Array.Empty<string>(), Array.Empty<string?[]>());
+        var offset = 0;
+        var columnCount = ReadLenEncInt(first, ref offset);
+        if (columnCount <= 0 || columnCount > 4096 || offset != first.Length) throw new IOException("Invalid MySQL result column count.");
+        var columns = new string[columnCount];
+        for (var i = 0; i < columnCount; i++)
+        {
+            var definition = await _packets.ReadAsync(token).ConfigureAwait(false);
+            var position = 0;
+            _ = ReadLenEncString(definition, ref position); // catalog
+            _ = ReadLenEncString(definition, ref position); // schema
+            _ = ReadLenEncString(definition, ref position); // table
+            _ = ReadLenEncString(definition, ref position); // org_table
+            columns[i] = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column name cannot be NULL.");
+        }
+        await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
+        var rows = new List<string?[]>();
+        while (true)
+        {
+            var packet = await _packets.ReadAsync(token).ConfigureAwait(false);
+            if (packet.Length == 0) throw new IOException("Empty MySQL row packet.");
+            if (packet[0] == 0xFF) throw ParseError(packet, _capabilities);
+            if (IsTerminator(packet)) break;
+            var row = new string?[columnCount];
+            var position = 0;
+            for (var i = 0; i < columnCount; i++) row[i] = ReadLenEncString(packet, ref position);
+            if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
+            rows.Add(row);
+        }
+        return new PgMySqlResult(columns, rows, 0, 0);
+    }
+
+    internal Task QuitAsync(CancellationToken token = default)
+    {
+        if (_disposed) return Task.CompletedTask;
+        _packets.StartCommand();
+        return _packets.WriteAsync(new byte[] { 0x01 }, token);
+    }
+
+    async Task ExpectSetTerminatorAsync(CancellationToken token)
+    {
+        var packet = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (packet.Length == 0 || !IsTerminator(packet)) throw new IOException("Missing MySQL result-set terminator.");
+    }
+
+    static bool IsTerminator(byte[] packet) => packet[0] == 0xFE && packet.Length < 9;
+
+    PgMySqlResult ParseOk(byte[] packet, IReadOnlyList<string> columns, IReadOnlyList<string?[]> rows)
+    {
+        var position = 1;
+        var affected = ReadLenEncIntOrZero(packet, ref position);
+        var insertId = ReadLenEncIntOrZero(packet, ref position);
+        return new PgMySqlResult(columns, rows, affected, insertId);
+    }
+
+    static PgMySqlException ParseError(byte[] packet, uint capabilities)
+    {
+        if (packet.Length < 3) throw new IOException("Truncated MySQL error packet.");
+        var number = packet[1] | (packet[2] << 8);
+        var offset = 3;
+        var state = "";
+        if ((capabilities & PgMySqlHandshake.Protocol41) != 0 && packet.Length >= 9 && packet[offset] == (byte)'#')
+        {
+            state = Encoding.ASCII.GetString(packet, offset + 1, 5);
+            offset += 6;
+        }
+        var message = Encoding.UTF8.GetString(packet, offset, packet.Length - offset);
+        return new PgMySqlException(number, state, message);
+    }
+
+    static ulong ReadLenEncIntOrZero(byte[] packet, ref int offset)
+    {
+        if (offset >= packet.Length) return 0;
+        if (packet[offset] == 0xFB) { offset++; return 0; }
+        return (ulong)ReadLenEncInt(packet, ref offset);
+    }
+
+    static int ReadLenEncInt(byte[] packet, ref int offset)
+    {
+        if (offset >= packet.Length) throw new IOException("Truncated MySQL length-encoded integer.");
+        var first = packet[offset++];
+        if (first < 0xFB) return first;
+        if (first == 0xFC)
+        {
+            if (packet.Length - offset < 2) throw new IOException("Truncated MySQL length-encoded integer.");
+            var value = packet[offset] | (packet[offset + 1] << 8); offset += 2; return value;
+        }
+        if (first == 0xFD)
+        {
+            if (packet.Length - offset < 3) throw new IOException("Truncated MySQL length-encoded integer.");
+            var value = packet[offset] | (packet[offset + 1] << 8) | (packet[offset + 2] << 16); offset += 3; return value;
+        }
+        if (first == 0xFE)
+        {
+            if (packet.Length - offset < 8) throw new IOException("Truncated MySQL length-encoded integer.");
+            ulong value = 0;
+            for (var i = 0; i < 8; i++) value |= (ulong)packet[offset + i] << (i * 8);
+            offset += 8;
+            if (value > int.MaxValue) throw new IOException("MySQL length-encoded integer is too large.");
+            return (int)value;
+        }
+        throw new IOException("Invalid MySQL length-encoded integer.");
+    }
+
+    static string? ReadLenEncString(byte[] packet, ref int offset)
+    {
+        if (offset >= packet.Length) throw new IOException("Truncated MySQL length-encoded string.");
+        if (packet[offset] == 0xFB) { offset++; return null; }
+        var length = ReadLenEncInt(packet, ref offset);
+        if (length < 0 || length > packet.Length - offset) throw new IOException("Truncated MySQL length-encoded string.");
+        var value = Encoding.UTF8.GetString(packet, offset, length);
+        offset += length;
+        return value;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_ownsStream) _stream.Dispose();
+    }
+}
