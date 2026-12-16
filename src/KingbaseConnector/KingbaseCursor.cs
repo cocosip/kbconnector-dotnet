@@ -1,0 +1,55 @@
+using KingbaseConnector.Protocol;
+
+namespace KingbaseConnector;
+
+/// <summary>
+/// A refcursor resource bound to the connection session and transaction that produced it. Fetching is buffered;
+/// closing the parent reader is required before a cursor on the same connection can fetch.
+/// </summary>
+public sealed class KingbaseCursor
+{
+    readonly KingbaseConnection _connection;
+    readonly PgPhysicalSession _session;
+    readonly long _generation;
+    readonly KingbaseTransaction? _transaction;
+    int _closed;
+
+    internal KingbaseCursor(KingbaseConnection connection, PgPhysicalSession session, long generation, string name,
+        KingbaseTransaction? transaction)
+    {
+        _connection = connection;
+        _session = session;
+        _generation = generation;
+        _transaction = transaction;
+        Name = name;
+    }
+
+    /// <summary>The server cursor name.</summary>
+    public string Name { get; }
+
+    /// <summary>True while the originating connection session/transaction still owns this cursor and it is not closed.</summary>
+    public bool IsValid => Volatile.Read(ref _closed) == 0 && _connection.OwnsCursor(_session, _generation, _transaction);
+
+    /// <summary>Fetches forward rows into a buffered reader; zero fetches all remaining rows.</summary>
+    public async Task<KingbaseDataReader> FetchAsync(int count = 0, CancellationToken cancellationToken = default)
+    {
+        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+        if (!IsValid) throw new InvalidOperationException("The Kingbase refcursor is no longer valid on this connection.");
+        var sql = (count == 0 ? "FETCH FORWARD ALL" : "FETCH FORWARD " + count.ToString(System.Globalization.CultureInfo.InvariantCulture)) +
+            " FROM \"" + Name.Replace("\"", "\"\"") + "\"";
+        using var command = new KingbaseCommand(sql, _connection);
+        return await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Closes the server cursor when it is still valid; an already invalid cursor is a no-op.</summary>
+    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        if (!_connection.OwnsCursor(_session, _generation, _transaction)) return;
+        using var command = new KingbaseCommand(
+            "CLOSE \"" + Name.Replace("\"", "\"\"") + "\"", _connection);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public override string ToString() => Name;
+}

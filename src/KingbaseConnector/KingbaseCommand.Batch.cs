@@ -103,7 +103,7 @@ public sealed partial class KingbaseCommand
                 }
                 if (preparedItem) continue;
                 if (command.CommandType == CommandType.StoredProcedure && !schemaOnly)
-                    MapRoutineOutputs(results, session.Catalog, command.Parameters);
+                    MapRoutineOutputs(results, session.Catalog, command.Parameters, connection, session, generation);
                 // Acknowledgment remains visible even if local result validation or the following deadline check fails.
                 if (!schemaOnly) command.ExecutionStatus = KingbaseBatchCommandStatus.Succeeded;
                 foreach (var result in results)

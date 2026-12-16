@@ -249,7 +249,8 @@ public sealed partial class KingbaseCommand : DbCommand
     }
 
     // Output and InputOutput parameters read the first returned row by column name, like an ADO.NET provider.
-    static void MapRoutineOutputs(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog, KingbaseParameterCollection parameters)
+    static void MapRoutineOutputs(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog, KingbaseParameterCollection parameters,
+        KingbaseConnection? connection = null, PgPhysicalSession? session = null, long generation = 0)
     {
         var outputs = new List<KingbaseParameter>();
         foreach (KingbaseParameter parameter in parameters)
@@ -267,7 +268,14 @@ public sealed partial class KingbaseCommand : DbCommand
             for (var i = 0; i < result.Columns.Count; i++)
                 if (string.Equals(result.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
             if (index < 0) throw new InvalidOperationException($"The routine result has no column for the '{name}' output parameter.");
-            parameter.Value = row[index] is null ? DBNull.Value : codecs.Decode(result.Columns[index].TypeOid, row[index]);
+            var typeOid = result.Columns[index].TypeOid;
+            if (row[index] is { } cursorName && connection is not null && session is not null &&
+                catalog.ByOid.TryGetValue(typeOid, out var columnType) &&
+                columnType.Namespace == "pg_catalog" && columnType.Name == "refcursor" &&
+                connection.CreateCursor(session, generation, cursorName) is { } cursor)
+                parameter.Value = cursor;
+            else
+                parameter.Value = row[index] is null ? DBNull.Value : codecs.Decode(typeOid, row[index]);
         }
     }
 
@@ -452,7 +460,7 @@ public sealed partial class KingbaseCommand : DbCommand
             if (_transactionOperation == KingbaseTransactionOperation.None) CheckCancellation();
             ValidateResultSchema?.Invoke(results, session.Catalog);
             if (_type == CommandType.StoredProcedure && operation == Operation.Execute && !schemaOnly)
-                MapRoutineOutputs(results, session.Catalog, _parameters);
+                MapRoutineOutputs(results, session.Catalog, _parameters, connection, session, generation);
             if ((behavior & CommandBehavior.KeyInfo) != 0)
             {
                 results = await EnrichMetadataAsync(connection, session, generation, results, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);
