@@ -125,6 +125,56 @@ public sealed class RoutineOutputLiveTests
             Assert.Equal(42, value.Value);
         });
 
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    public Task BatchProcedureInputOutputRetriesAsCallAndMapsTheRow(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            await Execute(connection,
+                "CREATE PROCEDURE pg_temp.kbc_batch_proc(INOUT x int) AS $$ BEGIN x := x * 2; END $$ LANGUAGE plpgsql", token);
+            using var batch = connection.CreateBatch();
+            var routine = batch.CreateBatchCommand();
+            routine.CommandText = "pg_temp.kbc_batch_proc";
+            routine.CommandType = CommandType.StoredProcedure;
+            var value = new KingbaseParameter("x", 21) { Direction = ParameterDirection.InputOutput, DbType = DbType.Int32 };
+            routine.Parameters.Add(value);
+            batch.BatchCommands.Add(routine);
+            await batch.ExecuteNonQueryAsync(token);
+            Assert.Equal(42, value.Value);
+            Assert.Equal(KingbaseBatchCommandStatus.Succeeded, routine.ExecutionStatus);
+            Assert.Null(batch.FailedCommandIndex);
+        });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    public Task StreamingBatchProcedureRetryRecordsItsInput(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            await Execute(connection, "CREATE TEMP TABLE kb_batch_proc_log (x integer)", token);
+            await Execute(connection,
+                "CREATE PROCEDURE pg_temp.kbc_batch_touch(IN x int) AS $$ BEGIN INSERT INTO kb_batch_proc_log VALUES (x); END $$ LANGUAGE plpgsql", token);
+            using var batch = connection.CreateBatch();
+            var routine = batch.CreateBatchCommand();
+            routine.CommandText = "pg_temp.kbc_batch_touch";
+            routine.CommandType = CommandType.StoredProcedure;
+            routine.Parameters.AddWithValue("x", 7);
+            batch.BatchCommands.Add(routine);
+            using (var reader = await batch.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token))
+            {
+                Assert.False(await reader.ReadAsync(token));
+                Assert.False(await reader.NextResultAsync(token));
+            }
+            Assert.Equal(KingbaseBatchCommandStatus.Succeeded, routine.ExecutionStatus);
+            using var check = new KingbaseCommand("SELECT x FROM kb_batch_proc_log", connection);
+            Assert.Equal(7, await check.ExecuteScalarAsync(token));
+        });
+
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)
     {
         using var command = new KingbaseCommand(sql, connection);
