@@ -111,4 +111,42 @@ public sealed class MySqlPublicConnectionTests
         Assert.Equal(ConnectionState.Closed, connection.State);
         await peer;
     }
+
+    [Fact]
+    public async Task ChangeDatabaseUsesBacktickQuotedUseAndKeepsStateOnFailure()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, new byte[] { 0, 0, 0, 0, 0, 0, 0 }, guard.Token);
+            async Task ExpectUse(string expected, byte[] response)
+            {
+                var query = await ReadPacketAsync(stream, guard.Token);
+                Assert.Equal(expected, Encoding.UTF8.GetString(query, 1, query.Length - 1));
+                await WritePacketAsync(stream, 1, response, guard.Token);
+            }
+            await ExpectUse("USE `new``db`", new byte[] { 0, 0, 0, 0, 0, 0, 0 });
+            await ExpectUse("USE `next`", new byte[] { 0, 0, 0, 0, 0, 0, 0 });
+            await ExpectUse("USE `missing`", new byte[] { 0xFF, 0x48, 0x04, (byte)'#', (byte)'4', (byte)'2', (byte)'0', (byte)'0', (byte)'0' }
+                .Concat(Encoding.ASCII.GetBytes("Unknown database")).ToArray());
+        }, guard.Token);
+        using var connection = new KingbaseConnection(ConnectionString(port));
+        await connection.OpenAsync(guard.Token);
+        connection.ChangeDatabase("new`db");
+        Assert.Equal("new`db", connection.Database);
+        await connection.ChangeDatabaseAsync("next", guard.Token);
+        Assert.Equal("next", connection.Database);
+        var error = await Assert.ThrowsAsync<KingbaseException>(() => connection.ChangeDatabaseAsync("missing", guard.Token));
+        Assert.Equal("42000", error.SqlState);
+        Assert.Equal("next", connection.Database);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        await connection.CloseAsync();
+        await peer;
+    }
 }
