@@ -43,4 +43,57 @@ public sealed class RefCursorLiveTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => active.FetchAsync(cancellationToken: token));
             await active.CloseAsync(token);
         });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    public Task CursorInputAndMultipleCursorOutputsStayInTheSameTransaction(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            foreach (var sql in new[]
+            {
+                "CREATE FUNCTION pg_temp.kbc_make_pair(OUT c1 refcursor, OUT c2 refcursor) AS $$ BEGIN OPEN c1 FOR SELECT 1 AS x; OPEN c2 FOR SELECT 2 AS x; END $$ LANGUAGE plpgsql",
+                "CREATE FUNCTION pg_temp.kbc_read(c refcursor, OUT v int) AS $$ BEGIN FETCH c INTO v; END $$ LANGUAGE plpgsql"
+            })
+            {
+                using var create = new KingbaseCommand(sql, connection);
+                await create.ExecuteNonQueryAsync(token);
+            }
+            using var transaction = connection.BeginTransaction();
+            using var make = new KingbaseCommand("pg_temp.kbc_make_pair", connection)
+            {
+                CommandType = CommandType.StoredProcedure, Transaction = transaction
+            };
+            var first = new KingbaseParameter("c1", null) { Direction = ParameterDirection.Output, DataTypeName = "refcursor" };
+            var second = new KingbaseParameter("c2", null) { Direction = ParameterDirection.Output, DataTypeName = "refcursor" };
+            make.Parameters.Add(first); make.Parameters.Add(second);
+            await make.ExecuteNonQueryAsync(token);
+            var cursor1 = Assert.IsType<KingbaseCursor>(first.Value);
+            var cursor2 = Assert.IsType<KingbaseCursor>(second.Value);
+            Assert.True(cursor1.IsValid && cursor2.IsValid);
+
+            using var read = new KingbaseCommand("pg_temp.kbc_read", connection)
+            {
+                CommandType = CommandType.StoredProcedure, Transaction = transaction
+            };
+            read.Parameters.Add(new KingbaseParameter("c", cursor1));
+            var output = new KingbaseParameter("v", null) { Direction = ParameterDirection.Output };
+            read.Parameters.Add(output);
+            await read.ExecuteNonQueryAsync(token);
+            Assert.Equal(1, Convert.ToInt32(output.Value));
+
+            using (var rows = await cursor2.FetchAsync(cancellationToken: token))
+            {
+                Assert.True(await rows.ReadAsync(token));
+                Assert.Equal(2, rows.GetInt32(0));
+                Assert.False(await rows.ReadAsync(token));
+            }
+            await cursor1.CloseAsync(token);
+            await cursor2.CloseAsync(token);
+            Assert.False(cursor1.IsValid);
+            Assert.False(cursor2.IsValid);
+            await transaction.CommitAsync(token);
+        });
 }
