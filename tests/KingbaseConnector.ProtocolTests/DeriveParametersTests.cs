@@ -18,6 +18,21 @@ public sealed class DeriveParametersTests
     static void Add(DataTable table, int ordinal, string? name, string mode, string? udt) =>
         table.Rows.Add(ordinal, name, mode, udt);
 
+    static DataTable Functions(params string[] specifics)
+    {
+        var table = new DataTable();
+        table.Columns.Add("SPECIFIC_NAME", typeof(string));
+        foreach (var specific in specifics) table.Rows.Add(specific);
+        return table;
+    }
+
+    static DataTable Parameters(params (int Ordinal, string Mode, string? Udt)[] rows)
+    {
+        var table = Table();
+        foreach (var row in rows) Add(table, row.Ordinal, "arg" + row.Ordinal, row.Mode, row.Udt);
+        return table;
+    }
+
     [Fact]
     public void DeclaredDirectionsAndTypesBecomeParametersInOrdinalOrder()
     {
@@ -63,5 +78,45 @@ public sealed class DeriveParametersTests
         using var empty = new KingbaseCommand("", connection);
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await Task.Run(() => KingbaseCommandBuilder.DeriveParameters(empty)));
         Assert.Throws<ArgumentNullException>(() => KingbaseCommandBuilder.DeriveParameters(null!));
+    }
+
+    [Fact]
+    public void ExplicitArgumentTypesSelectOneOverloadAndNormalizeAliases()
+    {
+        var functions = Functions("f_int4", "f_text", "f_empty");
+        var parameters = new Dictionary<string, DataTable>
+        {
+            ["f_int4"] = Parameters((1, "IN", "int4"), (2, "OUT", "text")),
+            ["f_text"] = Parameters((1, "IN", "text")),
+            ["f_empty"] = Parameters((1, "OUT", "int4"))
+        };
+
+        var numeric = KingbaseCommandBuilder.FindMatchingOverload(functions, ["integer"], name => parameters[name], out var numericSpecific);
+        Assert.Same(parameters["f_int4"], numeric);
+        Assert.Equal("f_int4", numericSpecific);
+
+        var text = KingbaseCommandBuilder.FindMatchingOverload(functions, ["text"], name => parameters[name], out var textSpecific);
+        Assert.Same(parameters["f_text"], text);
+        Assert.Equal("f_text", textSpecific);
+
+        var none = KingbaseCommandBuilder.FindMatchingOverload(functions, [], name => parameters[name], out var noneSpecific);
+        Assert.Same(parameters["f_empty"], none);
+        Assert.Equal("f_empty", noneSpecific);
+    }
+
+    [Fact]
+    public void ExplicitArgumentTypesReportMissingAndAmbiguousOverloads()
+    {
+        var functions = Functions("f_first", "f_second");
+        var parameters = new Dictionary<string, DataTable>
+        {
+            ["f_first"] = Parameters((1, "IN", "int4"), (2, "INOUT", "text")),
+            ["f_second"] = Parameters((1, "IN", "int4"), (2, "IN", "text"))
+        };
+        var missing = KingbaseCommandBuilder.FindMatchingOverload(functions, ["int4"], name => parameters[name], out var missingSpecific);
+        Assert.Null(missing);
+        Assert.Null(missingSpecific);
+        Assert.Throws<InvalidOperationException>(() =>
+            KingbaseCommandBuilder.FindMatchingOverload(functions, ["int4", "text"], name => parameters[name], out _));
     }
 }

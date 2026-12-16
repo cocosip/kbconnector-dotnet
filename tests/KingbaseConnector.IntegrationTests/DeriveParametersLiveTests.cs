@@ -40,6 +40,28 @@ public sealed class DeriveParametersLiveTests
             using var ambiguous = new KingbaseCommand("pg_temp.kbc_derive", connection);
             Assert.Throws<NotSupportedException>(() => KingbaseCommandBuilder.DeriveParameters(ambiguous));
 
+            using var textOverload = new KingbaseCommand("pg_temp.kbc_derive", connection);
+            KingbaseCommandBuilder.DeriveParameters(textOverload, "text");
+            Assert.Equal(CommandType.StoredProcedure, textOverload.CommandType);
+            Assert.Equal(3, textOverload.Parameters.Count);
+            Assert.Equal(ParameterDirection.Input, textOverload.Parameters[0].Direction);
+            Assert.Equal("text", Assert.IsType<KingbaseParameter>(textOverload.Parameters[0]).DataTypeName);
+            textOverload.Parameters[0].Value = "ok";
+            await textOverload.ExecuteNonQueryAsync(token);
+            Assert.Equal("ok?", textOverload.Parameters[1].Value);
+            Assert.Equal(2, textOverload.Parameters[2].Value);
+
+            using var intOverload = new KingbaseCommand("pg_temp.kbc_derive", connection);
+            KingbaseCommandBuilder.DeriveParameters(intOverload, "integer");
+            Assert.Single(intOverload.Parameters);
+            Assert.Equal(ParameterDirection.Input, intOverload.Parameters[0].Direction);
+            Assert.Equal("int4", Assert.IsType<KingbaseParameter>(intOverload.Parameters[0]).DataTypeName);
+            intOverload.Parameters[0].Value = 5;
+            Assert.Equal(5, await intOverload.ExecuteScalarAsync(token));
+
+            using var unmatched = new KingbaseCommand("pg_temp.kbc_derive", connection);
+            Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.DeriveParameters(unmatched, "int8"));
+
             using var missing = new KingbaseCommand("pg_temp.kbc_absent_routine", connection);
             Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.DeriveParameters(missing));
         });
