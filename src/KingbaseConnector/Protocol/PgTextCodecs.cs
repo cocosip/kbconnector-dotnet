@@ -221,8 +221,8 @@ internal sealed class PgTextCodecs
             "bool" => (bool)value ? "t" : "f",
             "sqlserver_bit" => (bool)value ? "1" : "0",
             "bit" or "varbit" => EncodeBits((BitArray)value),
-            // sys.binary/sys.varbinary take literal bytes as text, so their text input cannot carry raw values.
-            "binary" or "varbinary" => throw new NotSupportedException("Binary values cannot be written through the text parameter format."),
+            // sys.binary/sys.varbinary accept the same 0x-prefixed hex literal that their output produces.
+            "binary" or "varbinary" => EncodePrefixedBytes((byte[])value),
             "float4" => EncodeFloating((float)value),
             "float8" => EncodeFloating((double)value),
             "numeric" => KingbaseNumeric.FromDecimal((decimal)value).ToString(),
@@ -680,6 +680,18 @@ internal sealed class PgTextCodecs
         return value;
     }
     // sys.binary/sys.varbinary text results are "0x" plus the stored bytes as hex; nothing else is legal.
+    static string EncodePrefixedBytes(byte[] bytes)
+    {
+        const string digits = "0123456789abcdef";
+        var chars = new char[2 + bytes.Length * 2];
+        chars[0] = '0'; chars[1] = 'x';
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            chars[2 + i * 2] = digits[bytes[i] >> 4];
+            chars[3 + i * 2] = digits[bytes[i] & 15];
+        }
+        return new string(chars);
+    }
     static byte[] DecodePrefixedBytes(string text)
     {
         if (text.Length < 2 || text[0] != '0' || (text[1] != 'x' && text[1] != 'X') || (text.Length - 2) % 2 != 0) throw InvalidText();
