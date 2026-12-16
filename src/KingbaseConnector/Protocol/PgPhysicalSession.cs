@@ -97,6 +97,7 @@ internal sealed class PgPhysicalSession : IDisposable
         if (settings.WireProtocol != KingbaseWireProtocol.PostgreSql)
             throw new NotSupportedException("The PG physical session requires PostgreSql wire protocol.");
         var startupMessage = CreateStartupMessage(settings);
+        var endpoints = settings.Endpoints();
 
         var elapsed = Stopwatch.StartNew();
         var budget = (long)settings.Timeout * 1000;
@@ -104,48 +105,60 @@ internal sealed class PgPhysicalSession : IDisposable
         using var stopTimer = new CancellationTokenSource();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
         var timer = budget == 0 ? Task.CompletedTask : WatchDeadlineAsync(budget, elapsed, deadline, stopTimer.Token);
-        PgTransport? transport = null;
-        PgWire? wire = null;
-        PgQuerySession? queries = null;
-        var password = KingbaseCredentials.Resolve(settings);
+        var password = "";
+        Exception? lastError = null;
         try
         {
-            CheckDeadline();
-            if (passwordProvider is not null)
-                password = await PgPasswordProvider.GetAsync(passwordProvider, settings, linked.Token).ConfigureAwait(false);
-            CheckDeadline();
-            transport = await PgTransport.ConnectAsync(settings.Host, settings.Port, settings.SslMode, linked.Token, settings.RootCertificate, settings.TcpKeepalive).ConfigureAwait(false);
-            using var abort = linked.Token.Register(() => { try { transport.Dispose(); } catch { } });
-            CheckDeadline();
-            wire = new PgWire(transport.Stream);
-            var startup = await PgStartup.RunAsync(wire, startupMessage, settings.Username, password, linked.Token).ConfigureAwait(false);
-            CheckDeadline();
-            // Caller cancellation sends the backend-key cancel on a fresh plaintext connection and drains;
-            // the drain grace reuses the bounded cleanup budget before retiring an unresponsive session.
-            var cancelHost = settings.Host;
-            var cancelPort = settings.Port;
-            var backendKey = startup.BackendKey;
-            queries = new PgQuerySession(wire, startup, settings.MaxAutoPrepare, settings.AutoPrepareMinUsages,
-                token => PgCancelChannel.SendAsync(cancelHost, cancelPort, backendKey.ProcessId, backendKey.SecretKey, token),
-                TimeSpan.FromSeconds(settings.CleanupTimeout));
-            var identity = await PgIdentityProbe.RunAsync(queries, settings.CompatibilityMode, linked.Token).ConfigureAwait(false);
-            CheckDeadline();
-            var catalog = await PgTypeCatalog.LoadAsync(queries, identity, linked.Token).ConfigureAwait(false);
-            CheckDeadline();
-            var resetState = prepareForPooling ? await PgSessionResetState.CaptureAsync(queries, identity, linked.Token).ConfigureAwait(false) : null;
-            // Detach the creation token before the final success boundary.
-            abort.Dispose();
-            CheckDeadline();
-            return new PgPhysicalSession(transport, queries, startup, identity, catalog, resetState, settings.CleanupTimeout);
-        }
-        catch
-        {
-            try { if (queries is not null) queries.Dispose(); else wire?.Dispose(); } catch { }
-            try { transport?.Dispose(); } catch { }
-            cancellationToken.ThrowIfCancellationRequested();
-            if (budget != 0 && (deadline.IsCancellationRequested || elapsed.ElapsedMilliseconds >= budget))
-                throw new TimeoutException("PG session initialization timed out.");
-            throw;
+            foreach (var endpoint in endpoints)
+            {
+                CheckDeadline();
+                var endpointSettings = settings.ForEndpoint(endpoint.Host, endpoint.Port);
+                PgTransport? transport = null;
+                PgWire? wire = null;
+                PgQuerySession? queries = null;
+                try
+                {
+                    // Passfile entries and a password provider see the endpoint actually being tried.
+                    password = KingbaseCredentials.Resolve(endpointSettings);
+                    if (passwordProvider is not null)
+                        password = await PgPasswordProvider.GetAsync(passwordProvider, endpointSettings, linked.Token).ConfigureAwait(false);
+                    CheckDeadline();
+                    transport = await PgTransport.ConnectAsync(endpoint.Host, endpoint.Port, endpointSettings.SslMode, linked.Token, endpointSettings.RootCertificate, endpointSettings.TcpKeepalive).ConfigureAwait(false);
+                    using var abort = linked.Token.Register(() => { try { transport.Dispose(); } catch { } });
+                    CheckDeadline();
+                    wire = new PgWire(transport.Stream);
+                    var startup = await PgStartup.RunAsync(wire, startupMessage, endpointSettings.Username, password, linked.Token).ConfigureAwait(false);
+                    CheckDeadline();
+                    // Caller cancellation sends the backend-key cancel to the selected endpoint and drains;
+                    // the drain grace reuses the bounded cleanup budget before retiring an unresponsive session.
+                    var cancelHost = endpoint.Host;
+                    var cancelPort = endpoint.Port;
+                    var backendKey = startup.BackendKey;
+                    queries = new PgQuerySession(wire, startup, endpointSettings.MaxAutoPrepare, endpointSettings.AutoPrepareMinUsages,
+                        token => PgCancelChannel.SendAsync(cancelHost, cancelPort, backendKey.ProcessId, backendKey.SecretKey, token),
+                        TimeSpan.FromSeconds(endpointSettings.CleanupTimeout));
+                    var identity = await PgIdentityProbe.RunAsync(queries, endpointSettings.CompatibilityMode, linked.Token).ConfigureAwait(false);
+                    CheckDeadline();
+                    var catalog = await PgTypeCatalog.LoadAsync(queries, identity, linked.Token).ConfigureAwait(false);
+                    CheckDeadline();
+                    var resetState = prepareForPooling ? await PgSessionResetState.CaptureAsync(queries, identity, linked.Token).ConfigureAwait(false) : null;
+                    // Detach the creation token before the final success boundary.
+                    abort.Dispose();
+                    CheckDeadline();
+                    return new PgPhysicalSession(transport, queries, startup, identity, catalog, resetState, endpointSettings.CleanupTimeout);
+                }
+                catch (Exception error)
+                {
+                    try { if (queries is not null) queries.Dispose(); else wire?.Dispose(); } catch { }
+                    try { transport?.Dispose(); } catch { }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (budget != 0 && (deadline.IsCancellationRequested || elapsed.ElapsedMilliseconds >= budget))
+                        throw new TimeoutException("PG session initialization timed out.");
+                    lastError = error;
+                }
+                finally { password = ""; }
+            }
+            throw lastError ?? new InvalidOperationException("No Kingbase endpoints are configured.");
         }
         finally
         {

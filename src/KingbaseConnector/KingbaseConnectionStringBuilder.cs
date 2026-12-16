@@ -70,7 +70,16 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     }
 
     public string Host { get => (string)this["Host"]; set => this["Host"] = value; }
-    public int Port { get => (int)this["Port"]; set => this["Port"] = value; }
+    public int Port
+    {
+        get => this["Port"] switch
+        {
+            int port => port,
+            string list => ParsePort(list.Substring(0, list.IndexOf(','))),
+            _ => throw InvalidValue("Port")
+        };
+        set => this["Port"] = value;
+    }
     public string Database { get => (string)this["Database"]; set => this["Database"] = value; }
     public string Username { get => (string)this["Username"]; set => this["Username"] = value; }
     public string Password { get => (string)this["Password"]; set => this["Password"] = value; }
@@ -128,6 +137,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         if (string.IsNullOrWhiteSpace(Host) || string.IsNullOrWhiteSpace(Database) ||
             string.IsNullOrWhiteSpace(Username))
             throw new ArgumentException("Host, Database and Username must be explicitly specified.");
+        _ = Endpoints();
         if (MinPoolSize > MaxPoolSize)
             throw new ArgumentException("Minimum Pool Size must not exceed Maximum Pool Size.");
         if (RootCertificate.Length != 0 && SslMode != KingbaseSslMode.VerifyFull)
@@ -162,6 +172,46 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         return normalized.ConnectionString;
     }
 
+    /// <summary>The ordered host/port endpoints; a single port applies to every host.</summary>
+    internal (string Host, int Port)[] Endpoints()
+    {
+        var hosts = Host.Split(',');
+        var ports = new int[hosts.Length];
+        if (this["Port"] is int single) for (var i = 0; i < ports.Length; i++) ports[i] = single;
+        else if (this["Port"] is string list)
+        {
+            var parts = list.Split(',');
+            if (parts.Length != hosts.Length)
+                throw new ArgumentException("A Port list must contain one entry per host or one shared port.");
+            for (var i = 0; i < parts.Length; i++) ports[i] = ParsePort(parts[i]);
+        }
+        else throw InvalidValue("Port");
+        var endpoints = new (string Host, int Port)[hosts.Length];
+        for (var i = 0; i < hosts.Length; i++)
+        {
+            var host = hosts[i].Trim();
+            if (host.Length == 0) throw new ArgumentException("A Host list entry must not be empty.");
+            endpoints[i] = (host, ports[i]);
+        }
+        return endpoints;
+    }
+
+    /// <summary>One endpoint with the rest of this configuration preserved.</summary>
+    internal KingbaseConnectionStringBuilder ForEndpoint(string host, int port)
+    {
+        var copy = new KingbaseConnectionStringBuilder(ConnectionString);
+        copy.Host = host;
+        copy.Port = port;
+        return copy;
+    }
+
+    static int ParsePort(string text)
+    {
+        if (!int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var port) || port is < 1 or > 65535)
+            throw InvalidValue("Port");
+        return port;
+    }
+
     static bool TryResolveKeyword(string keyword, out string canonical)
     {
         if (keyword is null) throw new ArgumentNullException(nameof(keyword));
@@ -174,6 +224,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     static object ConvertValue(string keyword, object value)
     {
         var defaultValue = Defaults[keyword];
+        if (keyword == "Port" && value is string portList && portList.IndexOf(',') >= 0)
+            return string.Join(",", portList.Split(',').Select(ParsePort));
         if (defaultValue is string)
         {
             if (value is not string text || text.IndexOf('\0') >= 0)
