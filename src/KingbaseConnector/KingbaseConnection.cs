@@ -209,6 +209,7 @@ public sealed partial class KingbaseConnection : DbConnection
                 _opened = true;
             }
             Notify(ConnectionState.Connecting, ConnectionState.Open);
+            if (System.Transactions.Transaction.Current is { } ambient) EnlistTransaction(ambient);
         }
         catch (Exception error)
         {

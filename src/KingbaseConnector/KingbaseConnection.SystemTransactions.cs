@@ -149,7 +149,7 @@ public sealed partial class KingbaseConnection
             if (pending is null && ReferenceEquals(_systemEnlistment, enlistment))
             {
                 _systemTransaction = null; _systemEnlistment = null;
-                try { _session?.Dispose(); } catch { }
+                try { _session?.Dispose(); _mySqlSession?.Dispose(); _mySqlSession = null; } catch { }
             }
         }
         if (pending is not null) ReleasePending(pending, false);
