@@ -1,0 +1,126 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using KingbaseConnector.Protocol;
+using static KingbaseConnector.ProtocolTests.PgTestPeer;
+using static KingbaseConnector.ProtocolTests.PublicExecutionTests;
+
+namespace KingbaseConnector.ProtocolTests;
+
+/// <summary>P05: role queries select or reject endpoints according to Target Session Attributes.</summary>
+public sealed class TargetSessionAttributesTests
+{
+    const string Product = "KingbaseES V009R001C001B0001";
+
+    static KingbaseConnectionStringBuilder Settings(KingbaseTargetSessionAttributes target, params int[] ports)
+    {
+        var builder = new KingbaseConnectionStringBuilder
+        {
+            Host = string.Join(",", ports.Select(_ => "127.0.0.1")), Database = "db", Username = "user",
+            Password = "private-password", Pooling = false, SslMode = KingbaseSslMode.Disable,
+            TargetSessionAttributes = target
+        };
+        builder["Port"] = string.Join(",", ports.Select(port => port.ToString(CultureInfo.InvariantCulture)));
+        return builder;
+    }
+
+    static int Port(TcpListener listener) => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+    static async Task HandshakeAsync(Stream stream, CancellationToken token)
+    {
+        await ReadStartupAsync(stream, token);
+        await stream.WriteAsync(Join(Frame('R', Int32(0)), Status("client_encoding", "UTF8"), Status("server_version", "14"),
+            Status("database_mode", "pg"), Status("standard_conforming_strings", "on"), Frame('K', Join(Int32(1), Int32(2))), Ready()), token);
+        Assert.Equal("SELECT pg_catalog.version();", await ReadQueryAsync(stream, token));
+        await stream.WriteAsync(Scalar(Product), token);
+    }
+
+    static async Task HandshakeAndRoleAsync(Stream stream, string recovery, string readOnly, CancellationToken token)
+    {
+        await HandshakeAsync(stream, token);
+        Assert.Equal("SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')",
+            await ReadQueryAsync(stream, token));
+        await stream.WriteAsync(Join(Description(2, 25, -1), Row([recovery, readOnly]), Complete(), Ready()), token);
+    }
+
+    static Task RejectingEndpointAsync(TcpListener listener, string recovery, string readOnly, CancellationToken token) =>
+        Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(token);
+            using var stream = client.GetStream();
+            await HandshakeAndRoleAsync(stream, recovery, readOnly, token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
+        }, token);
+
+    static Task AcceptingEndpointAsync(TcpListener listener, string recovery, string readOnly, CancellationToken token, bool expectRole = true) =>
+        Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(token);
+            using var stream = client.GetStream();
+            if (expectRole) await HandshakeAndRoleAsync(stream, recovery, readOnly, token);
+            else await HandshakeAsync(stream, token);
+            Assert.Contains("FROM sys_catalog.sys_type", await ReadQueryAsync(stream, token));
+            await stream.WriteAsync(Catalog(), token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
+        }, token);
+
+    [Fact]
+    public async Task PrimaryTargetSkipsAStandbyEndpointAndUsesTheNextPrimary()
+    {
+        using var standby = Listen();
+        using var primary = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var first = RejectingEndpointAsync(standby, "t", "off", guard.Token);
+        var second = AcceptingEndpointAsync(primary, "f", "off", guard.Token);
+        var settings = Settings(KingbaseTargetSessionAttributes.Primary, Port(standby), Port(primary));
+        using (var session = await PgPhysicalSession.OpenAsync(settings.ConnectionString, guard.Token))
+            Assert.Equal("14", session.Identity.StartupVersion);
+        await Task.WhenAll(first, second).WaitAsync(guard.Token);
+    }
+
+    [Theory]
+    [InlineData("t", "off")]
+    [InlineData("f", "on")]
+    public async Task ReadOnlyTargetRejectsAWritablePrimary(string recovery, string readOnly)
+    {
+        using var writable = Listen();
+        using var readOnlyListener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var first = RejectingEndpointAsync(writable, "f", "off", guard.Token);
+        var second = AcceptingEndpointAsync(readOnlyListener, recovery, readOnly, guard.Token);
+        var settings = Settings(KingbaseTargetSessionAttributes.ReadOnly, Port(writable), Port(readOnlyListener));
+        using (var session = await PgPhysicalSession.OpenAsync(settings.ConnectionString, guard.Token))
+            Assert.Equal("14", session.Identity.StartupVersion);
+        await Task.WhenAll(first, second).WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task PreferPrimaryRetriesTheFirstStandbyAsAFallback()
+    {
+        using var first = Listen();
+        using var second = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var firstPeer = Task.Run(async () =>
+        {
+            await RejectingEndpointAsync(first, "t", "on", guard.Token);
+            await AcceptingEndpointAsync(first, "t", "on", guard.Token, expectRole: false);
+        }, guard.Token);
+        var secondPeer = RejectingEndpointAsync(second, "t", "on", guard.Token);
+        var settings = Settings(KingbaseTargetSessionAttributes.PreferPrimary, Port(first), Port(second));
+        using (var session = await PgPhysicalSession.OpenAsync(settings.ConnectionString, guard.Token))
+            Assert.Equal("14", session.Identity.StartupVersion);
+        await Task.WhenAll(firstPeer, secondPeer).WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public void BuilderParsesTargetSessionAttributesAndRejectsUnknownValues()
+    {
+        var builder = new KingbaseConnectionStringBuilder(
+            "Host=h;Database=d;Username=u;Target Session Attributes=prefer-primary");
+        Assert.Equal(KingbaseTargetSessionAttributes.PreferPrimary, builder.TargetSessionAttributes);
+        Assert.Equal(KingbaseTargetSessionAttributes.PreferPrimary,
+            new KingbaseConnectionStringBuilder(builder.ConnectionString).TargetSessionAttributes);
+        Assert.Throws<ArgumentException>(() =>
+            _ = new KingbaseConnectionStringBuilder("Host=h;Database=d;Username=u;Target Session Attributes=nearest"));
+    }
+}

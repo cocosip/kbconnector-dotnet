@@ -534,13 +534,20 @@ public sealed class PublicExecutionTests
     };
     static byte[] Tag(string tag) => Frame('C', Encoding.ASCII.GetBytes(tag + "\0"));
     internal static byte[] Value(string value) => Join(Frame('1'), Frame('2'), Description(1, Oid("int4"), 4), Row([value]), Complete(), Ready());
-    internal static async Task Initialize(Stream stream, CancellationToken token, bool readStartup = true, string mode = "pg", byte[]? nativeCatalogResponse = null, IEnumerable<PgTypeDescription>? catalogTypes = null, string? integerDatetimes = null)
+    internal static async Task Initialize(Stream stream, CancellationToken token, bool readStartup = true, string mode = "pg", byte[]? nativeCatalogResponse = null, IEnumerable<PgTypeDescription>? catalogTypes = null, string? integerDatetimes = null,
+        IEnumerable<(string Sql, byte[] Response)>? preCatalogQueries = null)
     {
         if (readStartup) await ReadStartupAsync(stream, token);
         await stream.WriteAsync(Join(Frame('R', Int32(0)), Status("client_encoding", "UTF8"), Status("server_version", "14"),
             Status("database_mode", mode), Status("standard_conforming_strings", "on"), integerDatetimes is null ? [] : Status("integer_datetimes", integerDatetimes), Frame('K', Join(Int32(1), Int32(2))), Ready()), token);
         Assert.Equal("SELECT pg_catalog.version();", await ReadQueryAsync(stream, token));
         await stream.WriteAsync(Scalar(Product), token);
+        if (preCatalogQueries is not null)
+            foreach (var (sql, response) in preCatalogQueries)
+            {
+                Assert.Equal(sql, await ReadQueryAsync(stream, token));
+                await stream.WriteAsync(response, token);
+            }
         Assert.Contains("FROM sys_catalog.sys_type", await ReadQueryAsync(stream, token));
         await stream.WriteAsync(Catalog(catalogTypes ?? Types.Select(t => new PgTypeDescription(Oid(t.Name), 90, t.Name, t.Size, 'b', 'U', 0, 0, 0, -1))), token);
         await NativeCatalogAsync(stream, mode, token, nativeCatalogResponse);
