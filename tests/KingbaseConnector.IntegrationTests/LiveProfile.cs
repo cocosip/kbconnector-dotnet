@@ -46,6 +46,9 @@ internal static class LiveProfile
     internal static string? SkipReason(bool writes) =>
         Environment.GetEnvironmentVariable("KINGBASE_TEST_LIVE") != "1" ? "LIVE not enabled." :
         writes && Environment.GetEnvironmentVariable("KINGBASE_TEST_WRITES") != "1" ? "LIVE temporary-table writes not enabled." : null;
+
+    internal static string? SkipTlsReason() =>
+        SkipReason(false) ?? (Environment.GetEnvironmentVariable("KINGBASE_TEST_TLS") != "1" ? "LIVE TLS not enabled." : null);
 }
 
 internal sealed class LiveFactAttribute : FactAttribute
@@ -56,4 +59,9 @@ internal sealed class LiveFactAttribute : FactAttribute
 internal sealed class LiveTheoryAttribute : TheoryAttribute
 {
     public LiveTheoryAttribute(bool writes = false) => Skip = LiveProfile.SkipReason(writes);
+}
+
+internal sealed class LiveTlsTheoryAttribute : TheoryAttribute
+{
+    public LiveTlsTheoryAttribute() => Skip = LiveProfile.SkipTlsReason();
 }
