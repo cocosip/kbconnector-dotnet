@@ -231,6 +231,14 @@ internal sealed class PgTextCodecs
             ValidateText(mac.Text);
             return mac.Text;
         }
+        if (value is KingbaseCursor cursor)
+        {
+            var type = _catalog.ByOid[oid];
+            if (type.Namespace != "pg_catalog" || type.Name != "refcursor")
+                throw new InvalidCastException("KingbaseCursor input requires a refcursor parameter type.");
+            ValidateText(cursor.Name);
+            return cursor.Name;
+        }
         if (value.GetType() != clrType) throw new InvalidCastException("PG scalar input requires its exact mapped CLR type.");
         var text = name switch
         {
