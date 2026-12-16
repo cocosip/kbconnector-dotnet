@@ -141,10 +141,14 @@ internal sealed class PgMySqlSession : IDisposable
     readonly uint _capabilities;
     readonly PgCertificateTrust? _trust;
     readonly bool _tls;
+    readonly string _serverVersion;
     bool _disposed;
 
-    PgMySqlSession(Stream stream, PgMySqlPackets packets, bool ownsStream, uint capabilities, bool tls, PgCertificateTrust? trust)
-    { _stream = stream; _packets = packets; _ownsStream = ownsStream; _capabilities = capabilities; _tls = tls; _trust = trust; }
+    PgMySqlSession(Stream stream, PgMySqlPackets packets, bool ownsStream, uint capabilities, bool tls, PgCertificateTrust? trust,
+        string serverVersion)
+    { _stream = stream; _packets = packets; _ownsStream = ownsStream; _capabilities = capabilities; _tls = tls; _trust = trust; _serverVersion = serverVersion; }
+
+    internal string ServerVersion => _serverVersion;
 
     internal static async Task<PgMySqlSession> OpenAsync(Stream stream, string username, string database, string password,
         bool ownsStream = false, CancellationToken token = default, KingbaseSslMode sslMode = KingbaseSslMode.Disable,
@@ -191,7 +195,7 @@ internal sealed class PgMySqlSession : IDisposable
         {
             var reply = await packets.ReadAsync(token).ConfigureAwait(false);
             if (reply.Length == 0) throw new IOException("Empty MySQL authentication packet.");
-            if (reply[0] == 0x00) return new PgMySqlSession(current, packets, ownsStream, greeting.Capabilities | (tls ? PgMySqlHandshake.ClientSsl : 0), tls, trust);
+            if (reply[0] == 0x00) return new PgMySqlSession(current, packets, ownsStream, greeting.Capabilities | (tls ? PgMySqlHandshake.ClientSsl : 0), tls, trust, greeting.ServerVersion);
             if (reply[0] == 0xFF) throw ParseError(reply, greeting.Capabilities);
             if (reply[0] == 0xFE)
             {

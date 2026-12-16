@@ -14,6 +14,7 @@ public sealed partial class KingbaseConnection : DbConnection
     readonly KingbaseDataSource? _owner;
     KingbaseConnectionStringBuilder _settings = new();
     PgPhysicalSession? _session;
+    PgMySqlSession? _mySqlSession;
     PgSessionPool.Lease? _lease;
     TaskCompletionSource<object?>? _closing;
     CancellationTokenSource? _opening;
@@ -71,13 +72,26 @@ public sealed partial class KingbaseConnection : DbConnection
     public override int ConnectionTimeout { get { lock (_sync) return _settings.Timeout; } }
     internal int DefaultCommandTimeout { get { lock (_sync) return _settings.CommandTimeout; } }
     internal int CleanupTimeout { get { lock (_sync) return _settings.CleanupTimeout; } }
-    public override string ServerVersion { get { lock (_sync) return OpenSession().Identity.Version.RawText; } }
+    public override string ServerVersion
+    {
+        get
+        {
+            lock (_sync)
+            {
+                if (_mySqlSession is not null) return _mySqlSession.ServerVersion;
+                return OpenSession().Identity.Version.RawText;
+            }
+        }
+    }
     public override ConnectionState State { get { lock (_sync) return _state; } }
     protected override DbProviderFactory DbProviderFactory => KingbaseFactory.Instance;
     public override void Open() => OpenAsync(CancellationToken.None).GetAwaiter().GetResult();
     public override async Task OpenAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        bool mySql;
+        lock (_sync) { ThrowIfDisposed(); mySql = _settings.WireProtocol == KingbaseWireProtocol.MySql; }
+        if (mySql) { await OpenMySqlAsync(cancellationToken).ConfigureAwait(false); return; }
         using var opening = _owner?.CreateOpening(cancellationToken) ?? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         string connectionString;
         KingbaseConnectionStringBuilder snapshot;
@@ -161,6 +175,53 @@ public sealed partial class KingbaseConnection : DbConnection
             lock (_sync) { if (ReferenceEquals(_opening, opening)) _opening = null; }
         }
     }
+    async Task OpenMySqlAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var opening = _owner?.CreateOpening(cancellationToken) ?? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        KingbaseConnectionStringBuilder snapshot;
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (_closing is not null) throw new InvalidOperationException("Kingbase connection cleanup is still active.");
+            if (_state != ConnectionState.Closed) throw new InvalidOperationException("The Kingbase connection is not closed.");
+            snapshot = new KingbaseConnectionStringBuilder(_settings.ConnectionString);
+            snapshot.Validate();
+            if (snapshot.Pooling) throw new NotSupportedException("Connection pooling is not implemented for the native MySQL wire backend.");
+            if (_owner is not null) throw new NotSupportedException("KingbaseDataSource is not implemented for the native MySQL wire backend.");
+            _opening = opening;
+            _generation++;
+            _state = ConnectionState.Connecting;
+        }
+        PgMySqlSession? session = null;
+        try
+        {
+            Notify(ConnectionState.Closed, ConnectionState.Connecting);
+            session = await PgMySqlConnector.OpenAsync(snapshot.ConnectionString, opening.Token, _owner?.PasswordProvider).ConfigureAwait(false);
+            lock (_sync)
+            {
+                opening.Token.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(_opening, opening) || _state != ConnectionState.Connecting)
+                    throw new OperationCanceledException("Kingbase opening was closed.", opening.Token);
+                _mySqlSession = session;
+                session = null;
+                _state = ConnectionState.Open;
+                _opened = true;
+            }
+            Notify(ConnectionState.Connecting, ConnectionState.Open);
+        }
+        catch (Exception)
+        {
+            try { await CloseCoreAsync(disposing: false, failedOpening: opening).ConfigureAwait(false); } catch { }
+            cancellationToken.ThrowIfCancellationRequested();
+            throw;
+        }
+        finally
+        {
+            session?.Dispose();
+            lock (_sync) { if (ReferenceEquals(_opening, opening)) _opening = null; }
+        }
+    }
     public override void Close() => CloseCore(disposing: false);
     void CloseCore(bool disposing, CancellationTokenSource? failedOpening = null,
         KingbaseDataReader? expectedReader = null, PgPhysicalSession? expectedSession = null, long expectedGeneration = 0,
@@ -171,6 +232,7 @@ public sealed partial class KingbaseConnection : DbConnection
         KingbaseTransaction? expectedTransaction = null)
     {
         PgPhysicalSession? physical;
+        PgMySqlSession? mySql;
         PgSessionPool.Lease? lease;
         CancellationTokenSource? opening;
         CancellationTokenSource? operationCancel;
@@ -205,6 +267,7 @@ public sealed partial class KingbaseConnection : DbConnection
             }
             previous = _state;
             physical = _session; _session = null;
+            mySql = _mySqlSession; _mySqlSession = null;
             if (physical is { IsUsable: true }) { physical.Queries.NotificationHandler = null; physical.Queries.NoticeHandler = null; }
             _callbackFailure = null;
             lease = _lease; _lease = null;
@@ -248,6 +311,7 @@ public sealed partial class KingbaseConnection : DbConnection
             {
                 if (lease is not null) await lease.ReturnAsync(reusable).ConfigureAwait(false);
                 else physical?.Dispose();
+                mySql?.Dispose();
             }
             catch (Exception error) { failure ??= error; }
             lock (_sync) { if (ReferenceEquals(_closing, completion)) _closing = null; }
