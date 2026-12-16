@@ -19,8 +19,7 @@ public sealed partial class KingbaseCommand
             const CommandBehavior known = CommandBehavior.SingleResult | CommandBehavior.SingleRow |
                 CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess | CommandBehavior.CloseConnection;
             if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
-            if ((behavior & (CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess |
-                CommandBehavior.CloseConnection)) != 0)
+            if ((behavior & (CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess)) != 0)
                 throw new NotSupportedException("This CommandBehavior is not implemented for the native MySQL wire backend.");
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type != CommandType.Text) throw new NotSupportedException("Only Text commands are implemented for the native MySQL wire backend.");
@@ -44,7 +43,8 @@ public sealed partial class KingbaseCommand
             var results = await session.QueryManyAsync(text, linked.Token).ConfigureAwait(false);
             var adapted = PgMySqlResultAdapter.Adapt(results, behavior);
             connection.CompleteMySqlTransaction(this, session, generation, _transactionOperation);
-            return new KingbaseDataReader(adapted, PgTypeCatalog.MySqlText());
+            return new KingbaseDataReader(adapted, PgTypeCatalog.MySqlText(), behavior,
+                _ => { if ((behavior & CommandBehavior.CloseConnection) != 0) connection.Close(); });
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
