@@ -164,6 +164,88 @@ public sealed class SystemTransactionTests
     }
 
     [Fact]
+    public async Task ReopeningAClosedEnlistedConnectionReusesItsPendingSession()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            await Expect(stream, "BEGIN ISOLATION LEVEL READ COMMITTED", Result("BEGIN", 'T'), guard.Token);
+            await Expect(stream, "UPDATE t SET x=1", Result("UPDATE 1", 'T'), guard.Token);
+            await Expect(stream, "UPDATE t SET x=2", Result("UPDATE 1", 'T'), guard.Token);
+            await Expect(stream, "COMMIT", Result("COMMIT", 'I'), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var scope = new TransactionScope(TransactionScopeOption.Required, ReadCommitted, TransactionScopeAsyncFlowOption.Enabled);
+        var disposed = false;
+        try
+        {
+            using (var first = new KingbaseConnection(Settings(listener).ConnectionString))
+            {
+                await first.OpenAsync(guard.Token);
+                using var command = new KingbaseCommand("UPDATE t SET x=1", first);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(guard.Token));
+            }
+            using (var second = new KingbaseConnection(Settings(listener).ConnectionString))
+            {
+                await second.OpenAsync(guard.Token);
+                using var command = new KingbaseCommand("UPDATE t SET x=2", second);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(guard.Token));
+                scope.Complete();
+                scope.Dispose();
+                disposed = true;
+            }
+        }
+        finally { if (!disposed) scope.Dispose(); }
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task PooledReopenInsideScopeReusesThePendingLeaseWithOnePoolSlot()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var settings = PoolExecutionTests.Configuration(listener);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await PoolExecutionTests.InitializePool(stream, guard.Token);
+            await SavepointExecutionTests.Limit(stream, guard.Token);
+            await Expect(stream, "BEGIN ISOLATION LEVEL READ COMMITTED", Result("BEGIN", 'T'), guard.Token);
+            await Expect(stream, "UPDATE t SET x=1", Result("UPDATE 1", 'T'), guard.Token);
+            await Expect(stream, "UPDATE t SET x=2", Result("UPDATE 1", 'T'), guard.Token);
+            await Expect(stream, "COMMIT", Result("COMMIT", 'I'), guard.Token);
+            await PoolExecutionTests.Reset(stream, guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var scope = new TransactionScope(TransactionScopeOption.Required, ReadCommitted, TransactionScopeAsyncFlowOption.Enabled);
+        var disposed = false;
+        KingbaseConnection? last = null;
+        try
+        {
+            using (var first = new KingbaseConnection(settings.ConnectionString))
+            {
+                await first.OpenAsync(guard.Token);
+                using var command = new KingbaseCommand("UPDATE t SET x=1", first);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(guard.Token));
+            }
+            using (var second = new KingbaseConnection(settings.ConnectionString))
+            {
+                last = second;
+                await second.OpenAsync(guard.Token);
+                using var command = new KingbaseCommand("UPDATE t SET x=2", second);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(guard.Token));
+                scope.Complete();
+                scope.Dispose();
+                disposed = true;
+            }
+            KingbaseConnection.ClearPool(last);
+        }
+        finally { if (!disposed) scope.Dispose(); }
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
     public void ClosedOrLocallyTransactedConnectionsRejectExplicitEnlistment()
     {
         using var transaction = new CommittableTransaction();

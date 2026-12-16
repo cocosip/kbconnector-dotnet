@@ -98,6 +98,37 @@ public sealed class SystemTransactionLiveTests
             Assert.Equal(2L, await Count(admin, table, token));
         }));
 
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task ReopeningInsideScopeReusesThePendingSessionWithOnePoolSlot(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, (settings, token) => WithTable(settings, mode, async (admin, table) =>
+        {
+            var pooled = new KingbaseConnectionStringBuilder(settings.ConnectionString) { Pooling = true, MaxPoolSize = 1 };
+            var scope = new TransactionScope(TransactionScopeOption.Required, ReadCommitted, TransactionScopeAsyncFlowOption.Enabled);
+            var disposed = false;
+            try
+            {
+                using (var first = new KingbaseConnection(pooled.ConnectionString))
+                {
+                    await first.OpenAsync(token);
+                    await Execute(first, $"INSERT INTO {table} (id) VALUES (30)", token);
+                }
+                using (var second = new KingbaseConnection(pooled.ConnectionString))
+                {
+                    await second.OpenAsync(token);
+                    await Execute(second, $"INSERT INTO {table} (id) VALUES (31)", token);
+                    scope.Complete();
+                    scope.Dispose();
+                    disposed = true;
+                }
+            }
+            finally { if (!disposed) scope.Dispose(); }
+            Assert.Equal(2L, await Count(admin, table, token));
+        }));
+
     static async Task WithTable(KingbaseConnectionStringBuilder settings, KingbaseCompatibilityMode mode,
         Func<KingbaseConnection, string, Task> action)
     {
