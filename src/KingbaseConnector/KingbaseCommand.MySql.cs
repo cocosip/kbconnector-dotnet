@@ -24,11 +24,10 @@ public sealed partial class KingbaseCommand
                 throw new NotSupportedException("This CommandBehavior is not implemented for the native MySQL wire backend.");
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type != CommandType.Text) throw new NotSupportedException("Only Text commands are implemented for the native MySQL wire backend.");
-            if (_parameters.Count != 0) throw new NotSupportedException("Parameters are not implemented for the native MySQL wire backend.");
             if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             if (_transaction is not null) throw new NotSupportedException("Transactions are not implemented for the native MySQL wire backend.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
-            text = _text;
+            text = PgMySqlParameterBinder.Bind(_text, _parameters);
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             cancel = new CancellationTokenSource();
             _cancel = cancel;
