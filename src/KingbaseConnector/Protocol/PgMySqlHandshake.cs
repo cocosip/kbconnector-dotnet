@@ -12,6 +12,7 @@ internal static class PgMySqlHandshake
     internal const uint Transactions = 0x00002000;
     internal const uint SecureConnection = 0x00008000;
     internal const uint PluginAuth = 0x00080000;
+    internal const uint ClientSsl = 0x00000800;
     internal const string NativePassword = "mysql_native_password";
     internal const string CachingSha2Password = "caching_sha2_password";
     internal const byte ProtocolVersion = 10;
@@ -95,14 +96,16 @@ internal static class PgMySqlHandshake
         return scramble;
     }
 
-    internal static byte[] BuildHandshakeResponse(Greeting greeting, string username, string? database, string password, string? plugin = null)
+    internal static byte[] BuildHandshakeResponse(Greeting greeting, string username, string? database, string password, string? plugin = null, bool ssl = false)
     {
         if (greeting is null) throw new ArgumentNullException(nameof(greeting));
         if (username is null) throw new ArgumentNullException(nameof(username));
         if ((greeting.Capabilities & Protocol41) == 0) throw new NotSupportedException("MySQL server requires protocol 4.1 support.");
         if (username.IndexOf('\0') >= 0 || (database is not null && database.IndexOf('\0') >= 0))
             throw new ArgumentException("MySQL names cannot contain NUL.");
-        var capabilities = greeting.Capabilities & (LongPassword | ConnectWithDb | Protocol41 | Transactions | SecureConnection | PluginAuth);
+        if (ssl && (greeting.Capabilities & ClientSsl) == 0) throw new NotSupportedException("MySQL server does not support TLS.");
+        var capabilities = greeting.Capabilities & (LongPassword | ConnectWithDb | Protocol41 | Transactions | SecureConnection | PluginAuth | ClientSsl);
+        if (ssl) capabilities |= ClientSsl; else capabilities &= ~ClientSsl;
         if (database is not null && (capabilities & ConnectWithDb) == 0)
             throw new NotSupportedException("MySQL server does not support database selection.");
         var authPlugin = plugin ?? (greeting.AuthPlugin == "" ? NativePassword : greeting.AuthPlugin);
@@ -121,6 +124,19 @@ internal static class PgMySqlHandshake
         if ((capabilities & ConnectWithDb) != 0) WriteNullTerminated(output, database ?? "");
         if ((capabilities & PluginAuth) != 0) WriteNullTerminated(output, authPlugin);
         return output.ToArray();
+    }
+
+    internal static byte[] BuildSslRequest(Greeting greeting)
+    {
+        if (greeting is null) throw new ArgumentNullException(nameof(greeting));
+        if ((greeting.Capabilities & ClientSsl) == 0) throw new NotSupportedException("MySQL server does not support TLS.");
+        var capabilities = (greeting.Capabilities & (LongPassword | ConnectWithDb | Protocol41 | Transactions | SecureConnection | PluginAuth | ClientSsl)) | ClientSsl;
+        var request = new byte[32];
+        request[0] = (byte)capabilities; request[1] = (byte)(capabilities >> 8);
+        request[2] = (byte)(capabilities >> 16); request[3] = (byte)(capabilities >> 24);
+        request[4] = 0; request[5] = 0; request[6] = 0; request[7] = 1; // 16 MiB max packet
+        request[8] = 33;
+        return request;
     }
 
     static byte[] Concat(byte[] left, byte[] right)

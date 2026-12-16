@@ -1,4 +1,7 @@
 using System.Text;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 
 namespace KingbaseConnector.Protocol;
 
@@ -9,7 +12,8 @@ internal sealed class PgMySqlPackets
     readonly Stream _stream;
     int _sequence;
 
-    internal PgMySqlPackets(Stream stream) => _stream = stream ?? throw new ArgumentNullException(nameof(stream));
+    internal PgMySqlPackets(Stream stream, int sequence = 0)
+    { _stream = stream ?? throw new ArgumentNullException(nameof(stream)); _sequence = sequence & 0xFF; }
     internal void StartCommand() => _sequence = 0;
 
     internal async Task<byte[]> ReadAsync(CancellationToken token, int maximum = 64 * 1024 * 1024)
@@ -100,26 +104,59 @@ internal sealed class PgMySqlSession : IDisposable
     readonly PgMySqlPackets _packets;
     readonly bool _ownsStream;
     readonly uint _capabilities;
+    readonly PgCertificateTrust? _trust;
+    readonly bool _tls;
     bool _disposed;
 
-    PgMySqlSession(Stream stream, bool ownsStream, uint capabilities)
-    { _stream = stream; _packets = new PgMySqlPackets(stream); _ownsStream = ownsStream; _capabilities = capabilities; }
+    PgMySqlSession(Stream stream, PgMySqlPackets packets, bool ownsStream, uint capabilities, bool tls, PgCertificateTrust? trust)
+    { _stream = stream; _packets = packets; _ownsStream = ownsStream; _capabilities = capabilities; _tls = tls; _trust = trust; }
 
     internal static async Task<PgMySqlSession> OpenAsync(Stream stream, string username, string database, string password,
-        bool ownsStream = false, CancellationToken token = default)
+        bool ownsStream = false, CancellationToken token = default, KingbaseSslMode sslMode = KingbaseSslMode.Disable,
+        string host = "localhost", string rootCertificate = "")
     {
         if (stream is null) throw new ArgumentNullException(nameof(stream));
         var packets = new PgMySqlPackets(stream);
         var greeting = PgMySqlHandshake.ParseGreeting(await packets.ReadAsync(token).ConfigureAwait(false));
+        var tls = sslMode != KingbaseSslMode.Disable;
+        var current = stream;
+        PgCertificateTrust? trust = null;
+        if (tls)
+        {
+            if (rootCertificate.Length != 0 && sslMode != KingbaseSslMode.VerifyFull)
+                throw new ArgumentException("Root Certificate requires SSL Mode=VerifyFull.");
+            await packets.WriteAsync(PgMySqlHandshake.BuildSslRequest(greeting), token).ConfigureAwait(false);
+            if (rootCertificate.Length != 0) trust = await PgCertificateTrust.LoadAsync(rootCertificate, token).ConfigureAwait(false);
+            var ssl = sslMode == KingbaseSslMode.Require
+                ? new SslStream(current, leaveInnerStreamOpen: !ownsStream, (_, _, _, _) => true)
+                : trust is not null ? new SslStream(current, leaveInnerStreamOpen: !ownsStream, trust.Validate)
+                : new SslStream(current, leaveInnerStreamOpen: !ownsStream);
+            try
+            {
+#if NET8_0_OR_GREATER
+                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = host, EnabledSslProtocols = SslProtocols.None,
+                    CertificateChainPolicy = trust?.CreatePolicy(), CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                }, token).ConfigureAwait(false);
+#else
+                await ssl.AuthenticateAsClientAsync(host, null, SslProtocols.None, false).ConfigureAwait(false);
+#endif
+                if (!ssl.IsEncrypted || !ssl.IsSigned) throw new IOException("The MySQL TLS stream is not protected.");
+            }
+            catch { ssl.Dispose(); trust?.Dispose(); throw; }
+            current = ssl;
+            packets = new PgMySqlPackets(ssl, 2);
+        }
         var plugin = greeting.AuthPlugin == "" ? PgMySqlHandshake.NativePassword : greeting.AuthPlugin;
         if (plugin is not (PgMySqlHandshake.NativePassword or PgMySqlHandshake.CachingSha2Password))
             throw new NotSupportedException("Unsupported MySQL authentication plugin.");
-        await packets.WriteAsync(PgMySqlHandshake.BuildHandshakeResponse(greeting, username, database, password, plugin), token).ConfigureAwait(false);
+        await packets.WriteAsync(PgMySqlHandshake.BuildHandshakeResponse(greeting, username, database, password, plugin, tls), token).ConfigureAwait(false);
         while (true)
         {
             var reply = await packets.ReadAsync(token).ConfigureAwait(false);
             if (reply.Length == 0) throw new IOException("Empty MySQL authentication packet.");
-            if (reply[0] == 0x00) return new PgMySqlSession(stream, ownsStream, greeting.Capabilities);
+            if (reply[0] == 0x00) return new PgMySqlSession(current, packets, ownsStream, greeting.Capabilities | (tls ? PgMySqlHandshake.ClientSsl : 0), tls, trust);
             if (reply[0] == 0xFF) throw ParseError(reply, greeting.Capabilities);
             if (reply[0] == 0xFE)
             {
@@ -137,7 +174,13 @@ internal sealed class PgMySqlSession : IDisposable
             {
                 if (reply.Length < 2) throw new IOException("Truncated MySQL auth continuation packet.");
                 if (reply[1] == 0x03) continue;
-                if (reply[1] == 0x04) throw new NotSupportedException("MySQL caching_sha2_password full authentication requires a TLS transport.");
+                if (reply[1] == 0x04)
+                {
+                    if (!tls) throw new NotSupportedException("MySQL caching_sha2_password full authentication requires a TLS transport.");
+                    var clear = Encoding.UTF8.GetBytes(password + "\0");
+                    await packets.WriteAsync(clear, token).ConfigureAwait(false);
+                    continue;
+                }
                 throw new NotSupportedException("Unsupported MySQL authentication continuation.");
             }
             throw new IOException("Unexpected MySQL authentication packet.");
@@ -276,6 +319,8 @@ internal sealed class PgMySqlSession : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        if (_ownsStream) _stream.Dispose();
+        _trust?.Dispose();
+        if (_tls && _stream is SslStream tlsStream) tlsStream.Dispose();
+        else if (_ownsStream) _stream.Dispose();
     }
 }
