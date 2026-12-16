@@ -53,6 +53,26 @@ internal sealed class PgTypeCatalog
 
     internal IReadOnlyDictionary<uint, PgTypeDescription> ByOid { get; }
     internal IReadOnlyDictionary<string, PgTypeDescription> ByName { get; }
+
+    /// <summary>A minimal pg_catalog-shaped text codec catalog for native MySQL text results.</summary>
+    internal static PgTypeCatalog MySqlText()
+    {
+        var byOid = new Dictionary<uint, PgTypeDescription>();
+        var byName = new Dictionary<string, PgTypeDescription>(StringComparer.Ordinal);
+        void Add(uint oid, string name, short size, char category)
+        {
+            var type = new PgTypeDescription(oid, 90, name, size, 'b', category, 0, 0, 0, -1);
+            byOid.Add(oid, type);
+            byName.Add("pg_catalog." + name, type);
+        }
+        Add(16, "bool", 1, 'B'); Add(21, "int2", 2, 'N'); Add(23, "int4", 4, 'N');
+        Add(20, "int8", 8, 'N'); Add(25, "text", -1, 'S'); Add(17, "bytea", -1, 'U');
+        Add(1700, "numeric", -1, 'N'); Add(700, "float4", 4, 'N'); Add(701, "float8", 8, 'N');
+        Add(1114, "timestamp", 8, 'D'); Add(1186, "interval", 16, 'T');
+        Add(1043, "varchar", -1, 'S'); Add(1042, "bpchar", -1, 'S');
+        Add(114, "json", -1, 'U'); Add(3802, "jsonb", -1, 'U');
+        return new PgTypeCatalog(byOid, byName);
+    }
     internal IReadOnlyDictionary<uint, PgTypeDescription> ByElement { get; }
 
     // The initialization owner holds this session exclusively, as for identity probing.

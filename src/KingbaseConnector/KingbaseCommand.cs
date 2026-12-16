@@ -129,6 +129,10 @@ public sealed partial class KingbaseCommand : DbCommand
 
     Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
     {
+        KingbaseConnection? mysqlConnection;
+        lock (_sync) mysqlConnection = _connection;
+        if (mysqlConnection is not null && mysqlConnection.IsMySqlConnection)
+            return TracedAsync("reader", () => ExecuteMySqlAsync(behavior, caller));
         var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
         // Mapping routine outputs needs the first result row before the caller consumes it; that slice stays buffered.
         if (streaming && HasBufferedRoutineOutputs()) streaming = false;
@@ -281,6 +285,14 @@ public sealed partial class KingbaseCommand : DbCommand
 
     async Task<KingbaseDataReader?> OperationCoreAsync(Operation operation, CommandBehavior behavior, CancellationToken caller, bool scalar = false)
     {
+        KingbaseConnection? mysqlConnection;
+        lock (_sync) mysqlConnection = _connection;
+        if (mysqlConnection is not null && mysqlConnection.IsMySqlConnection)
+        {
+            if (operation != Operation.Execute)
+                throw new NotSupportedException("This command operation is not implemented for the native MySQL wire backend.");
+            return await ExecuteMySqlAsync(behavior, caller).ConfigureAwait(false);
+        }
         if (_batch is null) caller.ThrowIfCancellationRequested();
         KingbaseConnection connection;
         KingbaseTransaction? transaction;
