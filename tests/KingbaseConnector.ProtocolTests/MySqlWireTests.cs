@@ -117,6 +117,9 @@ public sealed class MySqlWireTests
         Assert.Equal("id", result.ColumnDefinitions[0].Name);
         Assert.Equal("t", result.ColumnDefinitions[0].Table);
         Assert.Equal(0xFD, result.ColumnDefinitions[0].TypeCode);
+        Assert.Equal("1", result.GetValue(0, 0));
+        Assert.Null(result.GetValue(1, 1));
+        Assert.Equal(new byte[] { (byte)'1' }, result.RawRows[0][0]);
     });
 
     [Fact]

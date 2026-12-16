@@ -66,7 +66,7 @@ public sealed class MySqlTypeMapTests
             Assert.Equal(typeof(string), PgMySqlTypeMap.GetClrType(Column(code)));
         Assert.Equal(KingbaseDbType.Varchar, PgMySqlTypeMap.GetProviderType(Column(15)));
         Assert.Equal(KingbaseDbType.Varchar, PgMySqlTypeMap.GetProviderType(Column(253)));
-        Assert.Equal(KingbaseDbType.Text, PgMySqlTypeMap.GetProviderType(Column(254)));
+        Assert.Equal(KingbaseDbType.Char, PgMySqlTypeMap.GetProviderType(Column(254)));
         Assert.Equal(KingbaseDbType.Json, PgMySqlTypeMap.GetProviderType(Column(245)));
         Assert.Equal(typeof(ulong), PgMySqlTypeMap.GetClrType(Column(16)));
         Assert.Equal(KingbaseDbType.Bit, PgMySqlTypeMap.GetProviderType(Column(16)));
