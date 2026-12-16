@@ -87,7 +87,6 @@ public sealed partial class KingbaseConnection : DbConnection
             if (_closing is not null) throw new InvalidOperationException("Kingbase connection cleanup is still active.");
             if (_state != ConnectionState.Closed) throw new InvalidOperationException("The Kingbase connection is not closed.");
             KingbaseDataSourceBuilder.ValidateExecutionSettings(_settings);
-            if (System.Transactions.Transaction.Current is not null) throw new NotSupportedException("Automatic system transaction enlistment is not yet implemented.");
             connectionString = _settings.ConnectionString;
             snapshot = new KingbaseConnectionStringBuilder(connectionString);
             _opening = opening;
@@ -110,6 +109,8 @@ public sealed partial class KingbaseConnection : DbConnection
             if (_owner is null) Publish(); else _owner.PublishOpen(Publish);
             Notify(ConnectionState.Connecting, ConnectionState.Open);
             KingbaseConnectorEventSource.Log.ConnectionOpened(_id, _session!.Identity.EffectiveMode.ToString(), _lease is not null);
+            // An ambient TransactionScope owns one local transaction from Open until the scope completes.
+            if (System.Transactions.Transaction.Current is { } ambient) EnlistTransaction(ambient);
 
             void Publish()
             {
@@ -170,6 +171,18 @@ public sealed partial class KingbaseConnection : DbConnection
             if (_state == ConnectionState.Closed && _opening is null) return Task.CompletedTask;
             completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
             _closing = completion;
+            // Closing an idle enlisted connection keeps its physical transaction for the system transaction.
+            if (failedOpening is null && expectedReader is null && expectedTransaction is null)
+            {
+                if (!TryDetachEnlisted(out _))
+                {
+                    if (_systemEnlistment is { } abandoned)
+                    {
+                        abandoned.MarkFailed();
+                        _systemTransaction = null; _systemEnlistment = null;
+                    }
+                }
+            }
             previous = _state;
             physical = _session; _session = null;
             if (physical is { IsUsable: true }) { physical.Queries.NotificationHandler = null; physical.Queries.NoticeHandler = null; }
@@ -318,8 +331,6 @@ public sealed partial class KingbaseConnection : DbConnection
     }
     internal bool OwnsTransaction(KingbaseTransaction transaction) { lock (_sync) return ReferenceEquals(_transaction, transaction); }
     internal void CloseTransaction(KingbaseTransaction transaction) => CloseCore(disposing: false, expectedTransaction: transaction);
-    public override void EnlistTransaction(System.Transactions.Transaction? transaction) =>
-        throw new NotSupportedException("System transaction enlistment is not yet implemented.");
     protected override DbCommand CreateDbCommand() { lock (_sync) { ThrowIfDisposed(); return new KingbaseCommand("", this); } }
     public new KingbaseCommand CreateCommand() => (KingbaseCommand)CreateDbCommand();
 #if NET6_0_OR_GREATER
