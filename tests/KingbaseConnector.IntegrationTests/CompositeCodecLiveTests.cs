@@ -33,6 +33,15 @@ public sealed class CompositeCodecLiveTests
                 Assert.Equal(new[] { "1", "x y" }, Assert.IsType<string[]>(reader.GetValue(0)));
                 Assert.Equal(new[] { "2", null }, Assert.IsType<string[]>(reader.GetValue(1)));
             }
+            // A value read from a declared composite can be bound back as the same declared type.
+            foreach (var fields in new[] { new[] { "7", "q\"b\\ c" }, new[] { "8", null }, new[] { "-3", "" } })
+            {
+                using var roundTrip = new KingbaseCommand("SELECT @p AS value", connection);
+                roundTrip.Parameters.Add(new KingbaseParameter("p", fields) { DataTypeName = schema + ".pair" });
+                using var reader = await roundTrip.ExecuteReaderAsync(token);
+                Assert.True(await reader.ReadAsync(token));
+                Assert.Equal(fields, Assert.IsType<string[]>(reader.GetValue(0)));
+            }
         }
         finally
         {
