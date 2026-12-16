@@ -66,6 +66,8 @@ internal sealed class PgTextCodecs
         switch (name)
         {
             case "array": return DecodeArray(oid, text);
+            case "int2vector": return DecodeInt2Vector(text);
+            case "oidvector": return DecodeOidVector(text);
             case "record": return SplitComposite(text);
             case "range": return KingbaseRange.Parse(text);
             case "bool": return text switch { "t" => true, "f" => false, _ => throw InvalidText() };
@@ -160,6 +162,17 @@ internal sealed class PgTextCodecs
             return rangeText;
         }
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Encode(name, value);
+        // The runtime treats equal-size signed/unsigned primitive arrays as isinst-compatible, so compare the exact type.
+        if (name == "int2vector")
+        {
+            if (value.GetType() != clrType) throw new InvalidCastException("int2vector input requires Int16[].");
+            return EncodeVector((short[])value);
+        }
+        if (name == "oidvector")
+        {
+            if (value.GetType() != clrType) throw new InvalidCastException("oidvector input requires UInt32[].");
+            return EncodeVector((uint[])value);
+        }
         if (name == "int16" && value is BigInteger wide) { ValidateWide(wide); return wide.ToString(CultureInfo.InvariantCulture); }
         if (name == "int16" && value is ulong unsignedWide) return ((BigInteger)unsignedWide).ToString(CultureInfo.InvariantCulture);
         if (name == "int8" && value is uint unsignedInteger) return ((long)unsignedInteger).ToString(CultureInfo.InvariantCulture);
@@ -245,11 +258,57 @@ internal sealed class PgTextCodecs
         return text.Append(')').ToString();
     }
 
+    // PG vectors are space-separated lists, not brace arrays: an empty vector has empty text and no NULL element.
+    static string EncodeVector<T>(T[] values) where T : IFormattable
+    {
+        var parts = new string[values.Length];
+        for (var i = 0; i < values.Length; i++) parts[i] = values[i].ToString(null, CultureInfo.InvariantCulture);
+        return string.Join(" ", parts);
+    }
+
+    static string[] SplitVector(string text)
+    {
+        if (text.Length == 0) return [];
+        var parts = text.Split(' ');
+        foreach (var part in parts) if (part.Length == 0) throw InvalidText();
+        return parts;
+    }
+
+    static short[] DecodeInt2Vector(string text)
+    {
+        var parts = SplitVector(text);
+        var values = new short[parts.Length];
+        for (var i = 0; i < parts.Length; i++)
+        {
+            ValidateNumber(parts[i], integer: true);
+            if (!short.TryParse(parts[i], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value)) throw OutOfRange();
+            values[i] = value;
+        }
+        return values;
+    }
+
+    static uint[] DecodeOidVector(string text)
+    {
+        var parts = SplitVector(text);
+        var values = new uint[parts.Length];
+        for (var i = 0; i < parts.Length; i++)
+        {
+            ValidateNumber(parts[i], integer: true);
+            if (parts[i][0] == '-') throw InvalidText();
+            if (!uint.TryParse(parts[i], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value)) throw OutOfRange();
+            values[i] = value;
+        }
+        return values;
+    }
+
     (string Name, Type ClrType) Resolve(uint oid)
     {
         // Array types are identified by their catalog category: KingbaseES reports pg_catalog.name with element type "char",
         // so a nonzero typelem alone does not mean the type is an array.
         if (!_catalog.ByOid.TryGetValue(oid, out var type)) throw Unsupported();
+        // int2vector and oidvector also report category A, but their server text is a space-separated list.
+        if (type.Kind == 'b' && type.Namespace == "pg_catalog" && type.Name == "int2vector") return ("int2vector", typeof(short[]));
+        if (type.Kind == 'b' && type.Namespace == "pg_catalog" && type.Name == "oidvector") return ("oidvector", typeof(uint[]));
         // An array keeps the element's codec, and its CLR type is the element's one-dimensional array.
         if (type.Category == 'A')
         {
