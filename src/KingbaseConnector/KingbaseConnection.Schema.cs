@@ -34,6 +34,7 @@ public sealed partial class KingbaseConnection
         lock (_sync)
         {
             var session = OpenSession();
+            WaitForIdleProbe();
             if (_command is not null || _reader is not null) throw ActiveOperation();
             if (name != "ReservedWords" && definition is null) return KingbaseSchema.Create(name, session.Identity.Version, session.Catalog);
             command = definition is null ? new KingbaseCommand(KingbaseSchema.KeywordsSql, this) { Transaction = _transaction } :

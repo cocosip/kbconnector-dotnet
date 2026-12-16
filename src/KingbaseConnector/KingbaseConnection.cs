@@ -111,6 +111,7 @@ public sealed partial class KingbaseConnection : DbConnection
             KingbaseConnectorEventSource.Log.ConnectionOpened(_id, _session!.Identity.EffectiveMode.ToString(), _lease is not null);
             // An ambient TransactionScope owns one local transaction from Open until the scope completes.
             if (System.Transactions.Transaction.Current is { } ambient) EnlistTransaction(ambient);
+            if (snapshot.KeepAlive > 0) StartIdleKeepAlive(snapshot.KeepAlive);
 
             void Publish()
             {
@@ -160,6 +161,8 @@ public sealed partial class KingbaseConnection : DbConnection
         ConnectionState previous;
         bool hadCommand;
         TaskCompletionSource<object?> completion;
+        CancellationTokenSource? idleProbeCts;
+        Task? idleProbeLoop;
         lock (_sync)
         {
             if (failedOpening is not null && !ReferenceEquals(_opening, failedOpening)) return Task.CompletedTask;
@@ -189,6 +192,9 @@ public sealed partial class KingbaseConnection : DbConnection
             _callbackFailure = null;
             lease = _lease; _lease = null;
             opening = _opening; _opening = null;
+            idleProbeCts = _idleProbeCts; _idleProbeCts = null;
+            idleProbeLoop = _idleProbeLoop; _idleProbeLoop = null;
+            _idleProbe = null;
             // A reload also holds the wire, so closing while it runs must not hand the session back as reusable.
             hadCommand = _command is not null || _reloading;
             _command = null;
@@ -198,6 +204,7 @@ public sealed partial class KingbaseConnection : DbConnection
             reader = _reader; _reader = null;
             _generation++;
             _state = ConnectionState.Closed;
+            Monitor.PulseAll(_sync);
         }
         _ = CompleteClose();
         return completion.Task;
@@ -209,6 +216,8 @@ public sealed partial class KingbaseConnection : DbConnection
             try
             {
                 try { opening?.Cancel(); } catch (ObjectDisposedException) { }
+                try { idleProbeCts?.Cancel(); } catch (ObjectDisposedException) { }
+                if (idleProbeLoop is not null) { try { await idleProbeLoop.ConfigureAwait(false); } catch { } }
                 try { operationCancel?.Cancel(); } catch (ObjectDisposedException) { }
                 if (reader?.IsStreaming == true)
                 {
@@ -236,6 +245,7 @@ public sealed partial class KingbaseConnection : DbConnection
         {
             OpenSession();
             if (_owner is not null) throw new InvalidOperationException("A DataSource connection has immutable configuration; create another source.");
+            WaitForIdleProbe();
             if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
             if (_transaction is not null || _session!.Queries.TransactionStatus != PgTransactionStatus.Idle)
                 throw new InvalidOperationException("Cannot change databases while a transaction is active.");
@@ -258,6 +268,7 @@ public sealed partial class KingbaseConnection : DbConnection
         lock (_sync)
         {
             physical = OpenSession();
+            WaitForIdleProbe();
             if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
             if (_closing is not null) throw new InvalidOperationException("Kingbase connection cleanup is still active.");
             if (_transaction is not null || physical.Queries.TransactionStatus != PgTransactionStatus.Idle)
@@ -353,6 +364,11 @@ public sealed partial class KingbaseConnection : DbConnection
     {
         lock (_sync)
         {
+            while (_idleProbe is not null && ReferenceEquals(_command, _idleProbe))
+            {
+                Monitor.Wait(_sync);
+                operationCancel.Token.ThrowIfCancellationRequested();
+            }
             var physical = OpenSession();
             if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
             if (operation == KingbaseTransactionOperation.Begin)
@@ -484,6 +500,8 @@ public sealed partial class KingbaseConnection : DbConnection
             _command = null;
             InvalidateLargeObjects();
             _operationCancel = null;
+            _idleProbe = null;
+            Monitor.PulseAll(_sync);
         }
         try { if (lease is not null) lease.ReturnAsync(canReset: false).GetAwaiter().GetResult(); else session.Dispose(); }
         finally { Notify(previous, ConnectionState.Broken); KingbaseConnectorEventSource.Log.ConnectionBroken(_id); }

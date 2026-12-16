@@ -50,6 +50,7 @@ public sealed partial class KingbaseConnection
             lock (_sync)
             {
                 var physical = OpenSession();
+                WaitForIdleProbe();
                 if (_command is not null || _reader is not null) throw ActiveOperation();
                 physical.Queries.Parameters.TryGetValue("standard_conforming_strings", out var status);
                 var plan = PgParameterPlan.Create(sql, Array.Empty<string?>(), physical.Identity.EffectiveMode,

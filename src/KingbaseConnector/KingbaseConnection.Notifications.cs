@@ -27,6 +27,7 @@ public sealed partial class KingbaseConnection
         lock (_sync)
         {
             var physical = OpenSession();
+            WaitForIdleProbe();
             if (_command is not null || _reader is not null) throw ActiveOperation();
             if (_transaction is not null || physical.Queries.TransactionStatus != PgTransactionStatus.Idle)
                 throw new InvalidOperationException("Notification waiting requires an idle connection outside a transaction.");

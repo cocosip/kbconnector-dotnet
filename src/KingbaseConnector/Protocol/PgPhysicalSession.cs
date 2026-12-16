@@ -32,6 +32,7 @@ internal sealed class PgPhysicalSession : IDisposable
     internal PgQuerySession Queries => Volatile.Read(ref _disposed) == 0 ? _queries
         : throw new ObjectDisposedException(nameof(PgPhysicalSession));
     internal void ValidateReportedBaseline() => (_resetState ?? throw new InvalidOperationException("This physical session has no pool baseline.")).ValidateReported(Queries);
+    internal bool HasReportedBaseline => _resetState is not null;
     // Called only while the connection owns this physical session's execution gate.
     internal async Task ReloadTypesAsync(CancellationToken cancellationToken)
     {

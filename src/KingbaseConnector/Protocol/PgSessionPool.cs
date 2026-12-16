@@ -133,7 +133,7 @@ internal sealed class PgSessionPool : IDisposable
         }
     }
 
-    static async Task Validate(PgPhysicalSession session, CancellationToken token)
+    internal static async Task Validate(PgPhysicalSession session, CancellationToken token)
     {
         if (!session.IsUsable) throw new IOException("The idle Kingbase session is no longer usable.");
         // Some Standard hosts cannot cancel pending socket/TLS reads. Abort the owned session instead.
@@ -147,7 +147,7 @@ internal sealed class PgSessionPool : IDisposable
             !queries.Parameters.TryGetValue("client_encoding", out var encoding) || encoding != "UTF8" ||
             (queries.Parameters.TryGetValue("database_mode", out var mode) && !PgIdentityProbe.MatchesMode(mode, session.Identity.EffectiveMode)))
             throw new IOException("Invalid idle Kingbase session validation.");
-        session.ValidateReportedBaseline();
+        if (session.HasReportedBaseline) session.ValidateReportedBaseline();
     }
 
     async Task ReturnAsync(Entry entry, bool canReset)
