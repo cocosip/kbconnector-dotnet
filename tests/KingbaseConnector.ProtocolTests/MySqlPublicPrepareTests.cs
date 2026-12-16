@@ -68,6 +68,12 @@ public sealed class MySqlPublicPrepareTests
             await WritePacketAsync(stream, 0, Greeting(), guard.Token);
             _ = await ReadPacketAsync(stream, guard.Token);
             await WritePacketAsync(stream, 2, new byte[] { 0, 0, 0, 0, 0, 0, 0 }, guard.Token);
+            var prepare = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal(0x16, prepare[0]);
+            Assert.Equal("SELECT 42", Encoding.UTF8.GetString(prepare, 1, prepare.Length - 1));
+            await WritePacketAsync(stream, 1, new byte[] { 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("v", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Eof(), guard.Token);
             var query = await ReadPacketAsync(stream, guard.Token);
             Assert.Equal("SELECT 42", Encoding.UTF8.GetString(query, 1, query.Length - 1));
             await WritePacketAsync(stream, 1, new byte[] { 1 }, guard.Token);
@@ -75,6 +81,8 @@ public sealed class MySqlPublicPrepareTests
             await WritePacketAsync(stream, 3, Eof(), guard.Token);
             await WritePacketAsync(stream, 4, Row("42"), guard.Token);
             await WritePacketAsync(stream, 5, Eof(), guard.Token);
+            var close = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal(new byte[] { 0x19, 1, 0, 0, 0 }, close);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
         }, guard.Token);
         using var connection = new KingbaseConnection(
