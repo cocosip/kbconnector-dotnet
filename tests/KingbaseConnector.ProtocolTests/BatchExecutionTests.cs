@@ -116,7 +116,7 @@ public sealed class BatchExecutionTests
 
     [Theory]
     [InlineData("empty")]
-    [InlineData("type")]
+    [InlineData("table")]
     [InlineData("null")]
     [InlineData("multiple")]
     public Task LocalMiddleFailurePreservesEarlierSuccessWithoutSendingInvalidCommand(string kind) => Run(async (stream, token) =>
@@ -128,7 +128,7 @@ public sealed class BatchExecutionTests
         using var batch = Make(connection, 3);
         var bad = batch.BatchCommands[1];
         if (kind == "empty") bad.CommandText = "";
-        if (kind == "type") bad.CommandType = CommandType.StoredProcedure;
+        if (kind == "table") { bad.CommandType = CommandType.TableDirect; bad.CommandText = "items"; bad.Parameters.AddWithValue("p", 1); }
         if (kind == "null") { bad.CommandText = "SELECT @p"; bad.Parameters.AddWithValue("p", DBNull.Value); }
         if (kind == "multiple") bad.CommandText = "SELECT 1; SELECT 2";
         await Assert.ThrowsAnyAsync<Exception>(() => batch.ExecuteNonQueryAsync(token));
