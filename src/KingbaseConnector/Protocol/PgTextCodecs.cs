@@ -138,7 +138,15 @@ internal sealed class PgTextCodecs
         var (name, clrType) = Resolve(oid);
         if (value is null || value is DBNull) return null;
         if (name == "array") return EncodeArray(oid, value);
-        if (name == "record") throw new NotSupportedException("A record value is read-only; the catalog carries no declared attributes here.");
+        if (name == "record")
+        {
+            // A declared composite accepts the field texts its Reader exposes; an anonymous record has no input type.
+            if (_catalog.ByOid[oid].Kind == 'c')
+                return value is string[] fields
+                    ? EncodeComposite(fields)
+                    : throw new InvalidCastException("A declared composite input requires its field texts as a string array.");
+            throw new NotSupportedException("An anonymous record value is read-only; bind a declared composite type instead.");
+        }
         // A range is written as its boundary value or its raw text form; the server still owns range input rules.
         if (name == "range")
         {
@@ -215,6 +223,26 @@ internal sealed class PgTextCodecs
         ValidateText(text);
         if (name == "char") ValidateInternalChar(text);
         return text;
+    }
+
+    // Declared composite input quotes every non-NULL field text; a doubled quote or backslash stays inside the field.
+    static string EncodeComposite(string[] fields)
+    {
+        var text = new StringBuilder("(");
+        for (var i = 0; i < fields.Length; i++)
+        {
+            if (i != 0) text.Append(',');
+            if (fields[i] is not { } field) continue;
+            ValidateText(field);
+            text.Append('"');
+            foreach (var c in field)
+            {
+                if (c is '"' or '\\') text.Append(c);
+                text.Append(c);
+            }
+            text.Append('"');
+        }
+        return text.Append(')').ToString();
     }
 
     (string Name, Type ClrType) Resolve(uint oid)
