@@ -156,4 +156,45 @@ public sealed class MySqlPublicCommandTests
         await connection.CloseAsync();
         await peer;
     }
+
+    [Fact]
+    public async Task ServerErrorMapsToKingbaseExceptionAndKeepsConnectionUsable()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            var error = new byte[] { 0xFF, 0x26, 0x04, (byte)'#' }
+                .Concat(Encoding.ASCII.GetBytes("23000Duplicate entry")).ToArray();
+            await WritePacketAsync(stream, 1, error, guard.Token);
+            var next = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("SELECT 1", Encoding.UTF8.GetString(next, 1, next.Length - 1));
+            await WritePacketAsync(stream, 1, new byte[] { 1 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("v", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Eof(), guard.Token);
+            await WritePacketAsync(stream, 4, Row("1"), guard.Token);
+            await WritePacketAsync(stream, 5, Eof(), guard.Token);
+        }, guard.Token);
+        using var connection = new KingbaseConnection(
+            $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;Pooling=false");
+        await connection.OpenAsync(guard.Token);
+        using var insert = connection.CreateCommand();
+        insert.CommandText = "INSERT x";
+        var error = await Assert.ThrowsAsync<KingbaseException>(() => insert.ExecuteNonQueryAsync(guard.Token));
+        Assert.Equal("23000", error.SqlState);
+        Assert.Equal("Duplicate entry", error.MessageText);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        using var select = connection.CreateCommand();
+        select.CommandText = "SELECT 1";
+        Assert.Equal(1, Convert.ToInt32(await select.ExecuteScalarAsync(guard.Token)));
+        await connection.CloseAsync();
+        await peer;
+    }
 }

@@ -87,4 +87,28 @@ public sealed class MySqlPublicConnectionTests
         await Assert.ThrowsAsync<NotSupportedException>(() => connection.OpenAsync());
         Assert.Equal(ConnectionState.Closed, connection.State);
     }
+
+    [Fact]
+    public async Task AuthenticationErrorMapsToPublicKingbaseExceptionAndStaysClosed()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            var error = new byte[] { 0xFF, 0x15, 0x04, (byte)'#' }
+                .Concat(Encoding.ASCII.GetBytes("28000Access denied")).ToArray();
+            await WritePacketAsync(stream, 2, error, guard.Token);
+        }, guard.Token);
+        using var connection = new KingbaseConnection(ConnectionString(port));
+        var error = await Assert.ThrowsAsync<KingbaseException>(() => connection.OpenAsync(guard.Token));
+        Assert.Equal("28000", error.SqlState);
+        Assert.Equal("Access denied", error.MessageText);
+        Assert.Equal(ConnectionState.Closed, connection.State);
+        await peer;
+    }
 }
