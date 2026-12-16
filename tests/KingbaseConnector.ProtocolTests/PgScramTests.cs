@@ -33,12 +33,39 @@ public sealed class PgScramTests
 
     [Theory]
     [InlineData("SCRAM-SHA-256-PLUS\0\0")]
-    [InlineData("SCRAM-SM3\0\0")]
     public void UnsupportedMechanismsNeverFallback(string mechanisms)
     {
         var auth = new PgPasswordAuthentication();
         Assert.Throws<NotSupportedException>(() => auth.Process(Auth(10, mechanisms), "private-user", "private-password"));
         Assert.Throws<IOException>(() => auth.Process(Auth(3), "user", "password"));
+    }
+
+    [Fact]
+    public void ScramSm3ExchangeMatchesIndependentVector()
+    {
+        var auth = new PgPasswordAuthentication(Nonce);
+        var initial = "n,,n=user,r=" + Nonce;
+        Assert.Equal(Frame('p', Join(Encoding.ASCII.GetBytes("SCRAM-SM3\0"), Int32(initial.Length), Encoding.ASCII.GetBytes(initial))),
+            auth.Process(Auth(10, "SCRAM-SM3\0\0"), "user", "pencil"));
+        Assert.False(auth.IsComplete);
+        Assert.Equal(Frame('p', Encoding.ASCII.GetBytes("c=biws,r=" + ServerNonce + ",p=rdmN9eDHKJCENvHHZodMbk196OdjlUe/tghWKHp58jQ=")),
+            auth.Process(Auth(11, First), "user", "pencil"));
+        Assert.False(auth.IsComplete);
+        Assert.Null(auth.Process(Auth(12, "v=lcl9gt8wUOGwNzncSTwLXKD2BbT6VJDAQXQ4swIU0MU="), "user", "pencil"));
+        Assert.False(auth.IsComplete);
+        Assert.Null(auth.Process(Auth(0), "user", "pencil"));
+        Assert.True(auth.IsComplete);
+    }
+
+    [Fact]
+    public void ScramSm3RejectsAServerNonceThatDoesNotExtendTheClientNonce()
+    {
+        var auth = new PgPasswordAuthentication();
+        var initial = auth.Process(Auth(10, "SCRAM-SM3\0\0"), "user", "pencil");
+        Assert.Equal((byte)'p', initial![0]);
+        Assert.False(auth.IsComplete);
+        Assert.Throws<IOException>(() => auth.Process(Auth(11, First), "user", "pencil"));
+        Assert.Throws<IOException>(() => auth.Process(Auth(12, "v=" + Signature), "user", "pencil"));
     }
 
     [Theory]
