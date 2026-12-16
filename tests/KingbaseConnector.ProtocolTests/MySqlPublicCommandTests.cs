@@ -296,4 +296,48 @@ public sealed class MySqlPublicCommandTests
         Assert.Equal(ConnectionState.Closed, connection.State);
         await peer;
     }
+
+    [Fact]
+    public async Task InputOnlyStoredProcedureUsesCallAndRejectsOutputParameters()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+            var query = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("CALL add_proc(2, 'x')", Encoding.UTF8.GetString(query, 1, query.Length - 1));
+            await WritePacketAsync(stream, 1, new byte[] { 1 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("result", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Eof(), guard.Token);
+            await WritePacketAsync(stream, 4, Row("5"), guard.Token);
+            await WritePacketAsync(stream, 5, Eof(), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        using var connection = new KingbaseConnection(
+            $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;Pooling=false");
+        await connection.OpenAsync(guard.Token);
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandType = CommandType.StoredProcedure;
+            command.CommandText = "add_proc";
+            command.Parameters.Add(new KingbaseParameter("a", 2));
+            command.Parameters.Add(new KingbaseParameter("b", "x"));
+            Assert.Equal(5, Convert.ToInt32(await command.ExecuteScalarAsync(guard.Token)));
+        }
+        using (var output = connection.CreateCommand())
+        {
+            output.CommandType = CommandType.StoredProcedure;
+            output.CommandText = "out_proc";
+            output.Parameters.Add(new KingbaseParameter("v", 1) { Direction = ParameterDirection.Output });
+            await Assert.ThrowsAsync<NotSupportedException>(() => output.ExecuteNonQueryAsync(guard.Token));
+        }
+        await connection.CloseAsync();
+        await peer;
+    }
 }
