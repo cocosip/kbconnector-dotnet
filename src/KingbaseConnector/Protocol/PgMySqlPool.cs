@@ -13,6 +13,7 @@ internal sealed class PgMySqlPool
     internal sealed class Lease(PgMySqlPool pool, Entry entry)
     {
         int _returned;
+        internal PgMySqlPool Pool => pool;
         internal PgMySqlSession Session => Volatile.Read(ref _returned) == 0 ? entry.Session : throw new ObjectDisposedException(nameof(Lease));
         internal Task ReturnAsync(bool canReset) => Interlocked.Exchange(ref _returned, 1) == 0 ? pool.ReturnAsync(entry, canReset) : Task.CompletedTask;
     }
@@ -22,11 +23,14 @@ internal sealed class PgMySqlPool
     readonly Stack<Entry> _idle = new();
     readonly int _timeout;
     readonly string _configuration;
+    readonly KingbasePasswordProvider? _passwordProvider;
     long _generation;
+    bool _disposed;
 
-    internal PgMySqlPool(KingbaseConnectionStringBuilder settings)
+    internal PgMySqlPool(KingbaseConnectionStringBuilder settings, KingbasePasswordProvider? passwordProvider = null)
     {
         _configuration = settings.ConnectionString;
+        _passwordProvider = passwordProvider;
         _slots = new SemaphoreSlim(settings.MaxPoolSize, settings.MaxPoolSize);
         _timeout = settings.Timeout;
     }
@@ -45,6 +49,7 @@ internal sealed class PgMySqlPool
                 Entry? entry = null;
                 lock (_sync)
                 {
+                    if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlPool));
                     if (_idle.Count > 0) entry = _idle.Pop();
                 }
                 if (entry is not null)
@@ -60,7 +65,7 @@ internal sealed class PgMySqlPool
                 using var openDeadline = new CancellationTokenSource(remaining);
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, openDeadline.Token);
                 PgMySqlSession session;
-                try { session = await PgMySqlConnector.OpenAsync(_configuration, linked.Token).ConfigureAwait(false); }
+                try { session = await PgMySqlConnector.OpenAsync(_configuration, linked.Token, _passwordProvider).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (openDeadline.IsCancellationRequested && !caller.IsCancellationRequested)
                 { throw new TimeoutException("The Kingbase pooled opening timed out."); }
                 if (_timeout > 0 && elapsed.Elapsed >= TimeSpan.FromSeconds(_timeout))
@@ -70,6 +75,7 @@ internal sealed class PgMySqlPool
                 }
                 lock (_sync)
                 {
+                    if (_disposed) { session.Dispose(); throw new ObjectDisposedException(nameof(PgMySqlPool)); }
                     entry = new Entry(_generation, session);
                 }
                 slotHeld = false;
@@ -96,7 +102,7 @@ internal sealed class PgMySqlPool
         var dispose = false;
         lock (_sync)
         {
-            if (!canReset || entry.Generation != _generation || !entry.Session.IsUsable) dispose = true;
+            if (_disposed || !canReset || entry.Generation != _generation || !entry.Session.IsUsable) dispose = true;
             else _idle.Push(entry);
         }
         if (dispose) entry.Session.Dispose();
@@ -114,6 +120,12 @@ internal sealed class PgMySqlPool
             _idle.Clear();
         }
         foreach (var entry in idle) entry.Session.Dispose();
+    }
+
+    internal void Dispose()
+    {
+        lock (_sync) _disposed = true;
+        Clear();
     }
 }
 

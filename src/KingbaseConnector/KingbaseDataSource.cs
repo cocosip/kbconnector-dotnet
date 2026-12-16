@@ -18,8 +18,9 @@ public sealed class KingbaseDataSource : IDisposable, IAsyncDisposable
     readonly CancellationTokenSource _closing = new();
     bool _disposed;
     internal PgSessionPool? Pool { get; }
+    internal PgMySqlPool? MySqlPool { get; }
     internal KingbasePasswordProvider? PasswordProvider { get; }
-    public void ClearPool() { EnsureAvailable(); Pool?.Clear(); }
+    public void ClearPool() { EnsureAvailable(); Pool?.Clear(); MySqlPool?.Clear(); }
 
     internal KingbaseDataSource(string configuration, KingbasePasswordProvider? passwordProvider = null)
     {
@@ -27,7 +28,11 @@ public sealed class KingbaseDataSource : IDisposable, IAsyncDisposable
         PasswordProvider = passwordProvider;
         var settings = new KingbaseConnectionStringBuilder(configuration);
         _redacted = settings.GetRedactedConnectionString();
-        if (settings.Pooling) Pool = PgPoolRegistry.CreatePrivate(settings, passwordProvider);
+        if (settings.Pooling)
+        {
+            if (settings.WireProtocol == KingbaseWireProtocol.MySql) MySqlPool = new PgMySqlPool(settings, passwordProvider);
+            else Pool = PgPoolRegistry.CreatePrivate(settings, passwordProvider);
+        }
     }
 #if NET8_0_OR_GREATER
     public override string ConnectionString => _redacted;
@@ -97,6 +102,7 @@ public sealed class KingbaseDataSource : IDisposable, IAsyncDisposable
         // Opening registrations may still unwind; keep their managed cancellation source alive.
         try { _closing.Cancel(); } catch (AggregateException) { }
         Pool?.Dispose();
+        MySqlPool?.Dispose();
     }
 
 #if NET8_0_OR_GREATER

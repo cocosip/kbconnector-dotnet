@@ -35,14 +35,16 @@ public sealed partial class KingbaseConnection : DbConnection
     {
         if (connection is null) throw new ArgumentNullException(nameof(connection));
         PgSessionPool? pool;
+        PgMySqlPool? mySqlPool;
         KingbaseConnectionStringBuilder settings;
         lock (connection._sync)
         {
             if (!connection._settings.Pooling) return;
             pool = connection._lease?.Pool ?? connection._owner?.Pool;
+            mySqlPool = connection._mySqlLease?.Pool ?? connection._owner?.MySqlPool;
             settings = new KingbaseConnectionStringBuilder(connection._settings.ConnectionString);
         }
-        if (settings.WireProtocol == KingbaseWireProtocol.MySql) { PgMySqlPoolRegistry.Clear(settings); return; }
+        if (settings.WireProtocol == KingbaseWireProtocol.MySql) { if (mySqlPool is not null) mySqlPool.Clear(); else PgMySqlPoolRegistry.Clear(settings); return; }
         if (pool is not null) pool.Clear(); else PgPoolRegistry.Clear(settings);
     }
     public static void ClearAllPools() { PgPoolRegistry.ClearAll(); PgMySqlPoolRegistry.ClearAll(); }
@@ -190,7 +192,6 @@ public sealed partial class KingbaseConnection : DbConnection
             if (_state != ConnectionState.Closed) throw new InvalidOperationException("The Kingbase connection is not closed.");
             snapshot = new KingbaseConnectionStringBuilder(_settings.ConnectionString);
             snapshot.Validate();
-            if (_owner is not null) throw new NotSupportedException("KingbaseDataSource is not implemented for the native MySQL wire backend.");
             _opening = opening;
             _generation++;
             _state = ConnectionState.Connecting;
@@ -202,7 +203,9 @@ public sealed partial class KingbaseConnection : DbConnection
             Notify(ConnectionState.Closed, ConnectionState.Connecting);
             if (snapshot.Pooling)
             {
-                mySqlLease = await PgMySqlPoolRegistry.RentAsync(snapshot, opening.Token).ConfigureAwait(false);
+                mySqlLease = _owner?.MySqlPool is { } privatePool
+                    ? await privatePool.RentAsync(opening.Token).ConfigureAwait(false)
+                    : await PgMySqlPoolRegistry.RentAsync(snapshot, opening.Token).ConfigureAwait(false);
                 session = mySqlLease.Session;
             }
             else session = await PgMySqlConnector.OpenAsync(snapshot.ConnectionString, opening.Token, _owner?.PasswordProvider).ConfigureAwait(false);
