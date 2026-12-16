@@ -36,7 +36,7 @@ public sealed class MySqlWireTests
     static byte[] Str(string value) { var bytes = Encoding.UTF8.GetBytes(value); return Len(bytes.Length).Concat(bytes).ToArray(); }
     static byte[] Row(params string?[] values) => values.SelectMany(value => value is null ? new byte[] { 0xFB } : Str(value)).ToArray();
     static byte[] Column(string name) => Str("def").Concat(Str("")).Concat(Str("t")).Concat(Str("t"))
-        .Concat(Str(name)).Concat(Str(name)).Concat(new byte[] { 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0, 0 }).ToArray();
+        .Concat(Str(name)).Concat(Str(name)).Concat(new byte[] { 0x0c, 33, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0 }).ToArray();
     static byte[] Ok(int affected, int insertId) => new byte[] { 0 }.Concat(Len(affected)).Concat(Len(insertId)).Concat(new byte[4]).ToArray();
     static byte[] Eof() => new byte[] { 0xFE, 0, 0, 2, 0 };
 
@@ -114,6 +114,9 @@ public sealed class MySqlWireTests
         Assert.Equal(new[] { "1", "a" }, result.Rows[0]);
         Assert.Equal(new[] { "2", null }, result.Rows[1]);
         Assert.Equal(new[] { "", "" }, result.Rows[2]);
+        Assert.Equal("id", result.ColumnDefinitions[0].Name);
+        Assert.Equal("t", result.ColumnDefinitions[0].Table);
+        Assert.Equal(0xFD, result.ColumnDefinitions[0].TypeCode);
     });
 
     [Fact]
@@ -163,6 +166,37 @@ public sealed class MySqlWireTests
         Assert.Equal(1062, error.Number);
         Assert.Equal("23000", error.SqlState);
         Assert.Equal("Duplicate entry", error.Message);
+    });
+
+    [Fact]
+    public Task MultiResultContinuationIsConsumedAndColumnMetadataIsParsed() => WithSession(async (stream, token) =>
+    {
+        await Handshake(stream, token);
+        var query = await ReadPacketAsync(stream, token);
+        Assert.Equal("CALL multi()", Encoding.UTF8.GetString(query, 1, query.Length - 1));
+        await WritePacketAsync(stream, 1, new byte[] { 0x00, 1, 0, 0x08, 0, 0, 0 }, token);
+        await WritePacketAsync(stream, 2, new byte[] { 1 }, token);
+        await WritePacketAsync(stream, 3, Column("answer"), token);
+        await WritePacketAsync(stream, 4, Eof(), token);
+        await WritePacketAsync(stream, 5, Row("42"), token);
+        await WritePacketAsync(stream, 6, new byte[] { 0xFE, 0, 0, 0, 0 }, token);
+        var next = await ReadPacketAsync(stream, token);
+        Assert.Equal("SELECT 2", Encoding.UTF8.GetString(next, 1, next.Length - 1));
+        await WritePacketAsync(stream, 1, Ok(0, 0), token);
+    }, async (session, token) =>
+    {
+        var results = await session.QueryManyAsync("CALL multi()", token);
+        Assert.Equal(2, results.Count);
+        Assert.Equal(1UL, results[0].AffectedRows);
+        Assert.True(results[0].MoreResults);
+        Assert.Empty(results[0].ColumnDefinitions);
+        Assert.Equal(new[] { "42" }, results[1].Rows[0]);
+        Assert.False(results[1].MoreResults);
+        Assert.Equal("answer", results[1].ColumnDefinitions[0].Name);
+        Assert.Equal("t", results[1].ColumnDefinitions[0].Table);
+        Assert.Equal(0xFD, results[1].ColumnDefinitions[0].TypeCode);
+        var followUp = await session.QueryAsync("SELECT 2", token);
+        Assert.Equal(0UL, followUp.AffectedRows);
     });
 
     [Fact]
