@@ -99,6 +99,14 @@ internal sealed class PgPhysicalSession : IDisposable
             throw new NotSupportedException("The PG physical session requires PostgreSql wire protocol.");
         var startupMessage = CreateStartupMessage(settings);
         var endpoints = settings.Endpoints();
+        var target = settings.TargetSessionAttributes;
+        var preferred = target switch
+        {
+            KingbaseTargetSessionAttributes.PreferPrimary => KingbaseTargetSessionAttributes.Primary,
+            KingbaseTargetSessionAttributes.PreferStandby => KingbaseTargetSessionAttributes.Standby,
+            _ => target
+        };
+        var passes = target is KingbaseTargetSessionAttributes.PreferPrimary or KingbaseTargetSessionAttributes.PreferStandby ? 2 : 1;
 
         var elapsed = Stopwatch.StartNew();
         var budget = (long)settings.Timeout * 1000;
@@ -110,8 +118,11 @@ internal sealed class PgPhysicalSession : IDisposable
         Exception? lastError = null;
         try
         {
-            foreach (var endpoint in endpoints)
+            for (var pass = 0; pass < passes; pass++)
             {
+                var required = pass == 0 ? preferred : KingbaseTargetSessionAttributes.Any;
+                foreach (var endpoint in endpoints)
+                {
                 CheckDeadline();
                 var endpointSettings = settings.ForEndpoint(endpoint.Host, endpoint.Port);
                 PgTransport? transport = null;
@@ -140,6 +151,9 @@ internal sealed class PgPhysicalSession : IDisposable
                         TimeSpan.FromSeconds(endpointSettings.CleanupTimeout));
                     var identity = await PgIdentityProbe.RunAsync(queries, endpointSettings.CompatibilityMode, linked.Token).ConfigureAwait(false);
                     CheckDeadline();
+                    if (required != KingbaseTargetSessionAttributes.Any)
+                        await RequireRoleAsync(queries, required, linked.Token).ConfigureAwait(false);
+                    CheckDeadline();
                     var catalog = await PgTypeCatalog.LoadAsync(queries, identity, linked.Token).ConfigureAwait(false);
                     CheckDeadline();
                     var resetState = prepareForPooling ? await PgSessionResetState.CaptureAsync(queries, identity, linked.Token).ConfigureAwait(false) : null;
@@ -158,6 +172,7 @@ internal sealed class PgPhysicalSession : IDisposable
                     lastError = error;
                 }
                 finally { password = ""; }
+                }
             }
             throw lastError ?? new InvalidOperationException("No Kingbase endpoints are configured.");
         }
@@ -174,6 +189,35 @@ internal sealed class PgPhysicalSession : IDisposable
             if (budget != 0 && (deadline.IsCancellationRequested || elapsed.ElapsedMilliseconds >= budget))
                 throw new TimeoutException("PG session initialization timed out.");
         }
+    }
+
+    static async Task RequireRoleAsync(PgQuerySession queries, KingbaseTargetSessionAttributes required, CancellationToken token)
+    {
+        var results = await queries.ExecuteAsync(
+            "SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')", token).ConfigureAwait(false);
+        if (results.Count != 1 || results[0].Columns.Count != 2 || results[0].Rows.Count != 1 || results[0].Rows[0].Count != 2)
+            throw new IOException("The Kingbase endpoint returned an invalid role probe result.");
+        var recovery = ReadRoleBool(results[0].Rows[0][0], "pg_is_in_recovery");
+        var readOnly = ReadRoleBool(results[0].Rows[0][1], "transaction_read_only");
+        var matches = required switch
+        {
+            KingbaseTargetSessionAttributes.Primary => !recovery,
+            KingbaseTargetSessionAttributes.Standby => recovery,
+            KingbaseTargetSessionAttributes.ReadWrite => !recovery && !readOnly,
+            KingbaseTargetSessionAttributes.ReadOnly => recovery || readOnly,
+            _ => true
+        };
+        if (!matches) throw new IOException($"The Kingbase endpoint does not satisfy Target Session Attributes={required}.");
+    }
+
+    static bool ReadRoleBool(string? value, string name)
+    {
+        if (value is null) throw new IOException($"The Kingbase endpoint returned an invalid {name} value.");
+        if (value.Equals("t", StringComparison.OrdinalIgnoreCase) || value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("on", StringComparison.OrdinalIgnoreCase) || value == "1") return true;
+        if (value.Equals("f", StringComparison.OrdinalIgnoreCase) || value.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("off", StringComparison.OrdinalIgnoreCase) || value == "0") return false;
+        throw new IOException($"The Kingbase endpoint returned an invalid {name} value.");
     }
 
     internal static byte[] CreateStartupMessage(KingbaseConnectionStringBuilder settings)

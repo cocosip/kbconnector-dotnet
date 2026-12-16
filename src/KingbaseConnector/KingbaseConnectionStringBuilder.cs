@@ -29,6 +29,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["Minimum Pool Size"] = 0,
         ["Maximum Pool Size"] = 100,
         ["Timeout"] = 15,
+        ["Target Session Attributes"] = KingbaseTargetSessionAttributes.Any,
         ["Command Timeout"] = 30,
         ["Max Auto Prepare"] = 0,
         ["Auto Prepare Min Usages"] = 5,
@@ -93,6 +94,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     public int MinPoolSize { get => (int)this["Minimum Pool Size"]; set => this["Minimum Pool Size"] = value; }
     public int MaxPoolSize { get => (int)this["Maximum Pool Size"]; set => this["Maximum Pool Size"] = value; }
     public int Timeout { get => (int)this["Timeout"]; set => this["Timeout"] = value; }
+    public KingbaseTargetSessionAttributes TargetSessionAttributes { get => (KingbaseTargetSessionAttributes)this["Target Session Attributes"]; set => this["Target Session Attributes"] = value; }
     public int CommandTimeout { get => (int)this["Command Timeout"]; set => this["Command Timeout"] = value; }
     public int MaxAutoPrepare { get => (int)this["Max Auto Prepare"]; set => this["Max Auto Prepare"] = value; }
     public int AutoPrepareMinUsages { get => (int)this["Auto Prepare Min Usages"]; set => this["Auto Prepare Min Usages"] = value; }
@@ -255,6 +257,18 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
             if (number < minimum || (keyword == "Port" && number > 65535) || (keyword == "Max Auto Prepare" && number > 64))
                 throw InvalidValue(keyword);
             return number;
+        }
+        if (keyword == "Target Session Attributes")
+        {
+            if (value is KingbaseTargetSessionAttributes attribute) return attribute;
+            if (value is string roleText)
+            {
+                var normalized = roleText.Replace("-", "").Replace(" ", "").Trim();
+                foreach (var name in Enum.GetNames(typeof(KingbaseTargetSessionAttributes)))
+                    if (name.Equals(normalized, StringComparison.OrdinalIgnoreCase))
+                        return Enum.Parse(typeof(KingbaseTargetSessionAttributes), name);
+            }
+            throw InvalidValue(keyword);
         }
         if (value.GetType() == defaultValue.GetType() && Enum.IsDefined(defaultValue.GetType(), value))
             return value;
