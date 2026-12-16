@@ -6,7 +6,7 @@ Last updated: 2026-12-16. This is the single current implementation and acceptan
 
 The current implementation increment is E168: a held native MySQL connection with `Keep Alive > 0` starts the same idle-probe loop used by PG-wire connections; the MySQL probe acquires command ownership, sends `SELECT 1` inside the command deadline, validates the single `1` result, and aborts/retires the session on failure. A loopback test verifies probe SQL, successful scalar validation and a following `SELECT 2` command on the same socket.
 
-Verified baseline at E168 (after commit): offline net8.0/net9.0/net10.0 each report 2,978 protocol + 563 unit cases passed (274 LIVE methods skipped by design); `./eng/verify.ps1 -ContinuousIntegration` exits 0. The latest full LIVE record is E162 net10.0 with TLS opt-in (`VerifyFull`): 764 passed, 0 failed, 0 skipped, covering PostgreSQL-derived four-mode PG-wire only. E168 changes only the MySQL deferred-live branch and a no-op PG branch; no real MySQL server endpoint is available.
+Verified baseline at E168 (after commit): offline net8.0/net9.0/net10.0 each report 2,978 protocol + 563 unit cases passed (274 LIVE methods skipped by design); `./eng/verify.ps1 -ContinuousIntegration` exits 0. The latest full LIVE record is E168 net10.0 with TLS opt-in (`VerifyFull`): 764 passed, 0 failed, 0 skipped, covering PostgreSQL-derived four-mode PG-wire only. E168's MySQL idle probe itself has loopback coverage only; no real MySQL server endpoint is available.
 
 "Implemented subset" means the named public/code path exists and has the stated evidence. It does not close the larger feature ID or accept every mode, type, platform or failure scenario.
 
@@ -44,7 +44,7 @@ Verified baseline at E168 (after commit): offline net8.0/net9.0/net10.0 each rep
 
 ### Verification baseline
 
-E168's regression record is 2,978 protocol + 563 unit cases on each of net8.0/net9.0/net10.0, and a LIVE net10.0 run of 764 cases (E162, zero failures/zero skips) over VerifyFull TLS with the TLS opt-in tests enabled. The E168 offline test adds `MySqlPublicKeepAliveTests`: loopback peer expects `SELECT 1` after `Keep Alive=1`, returns scalar 1, then receives `SELECT 2` on the same socket and EOF after close. Detailed per-increment evidence is in section 6; this summary replaces stale historical baselines.
+E168's regression record is 2,978 protocol + 563 unit cases on each of net8.0/net9.0/net10.0, and a LIVE net10.0 run of 764 cases (E168, zero failures/zero skips) over VerifyFull TLS with the TLS opt-in tests enabled. The E168 offline test adds `MySqlPublicKeepAliveTests`: loopback peer expects `SELECT 1` after `Keep Alive=1`, returns scalar 1, then receives `SELECT 2` on the same socket and EOF after close. Detailed per-increment evidence is in section 6; this summary replaces stale historical baselines.
 
 ### Whole-requirement closure inventory
 
@@ -2117,3 +2117,13 @@ When a unit is finished, update its row, package, phase, and section 1 counts in
 - LIVE: not run; no native MySQL server endpoint is available. Four-mode PostgreSQL-derived LIVE suite remains green (latest recorded run E162: 764 passed, zero failures, zero skips).
 - Failure/limits: no Minimum Pool Size retention test (no warmup implemented), no timer race/dispose/stress test, no Connection Lifetime-only background prune test, no keepalive/reset, no MySQL LIVE.
 - Follow-up: Min Pool Size warmup/retention tests, timer/race resilience, keepalive/reset and MySQL LIVE.
+
+### E168 - native MySQL Keep Alive idle SQL probe (2026-12-16)
+
+- Scope/state: C15/Q20/C21 progress. `OpenMySqlAsync` starts the existing idle-keepalive loop when `Keep Alive > 0`; `ProbeIdleAsync` routes MySQL connections to a new `ProbeMySqlIdleAsync`. The MySQL probe waits for/acquires command ownership through `BeginMySqlExecution` (which now waits for an in-flight idle probe), sends `SELECT 1` within the configured command timeout, validates the single `1` result and aborts/retires the session on any failure. PG-wire probe behavior is unchanged.
+- Source/artifact: `KingbaseConnection.cs`, `KingbaseConnection.MySql.cs`, `KingbaseConnection.KeepAlive.cs`; new `MySqlPublicKeepAliveTests.cs`.
+- Commands and results: offline `dotnet test KingbaseConnector.slnx -c Release -f <net8.0|net9.0|net10.0> --no-restore` reports 2,978 protocol + 563 unit cases passed per runtime (274 LIVE methods skipped by design); `./eng/verify.ps1 -ContinuousIntegration` exits 0; full LIVE net10.0 with TLS opt-in reports 764 passed, zero failures and zero skips (E168). Focused `MySqlPublicKeepAliveTests` 1/1 passed.
+- SIM: loopback peer performs MySQL handshake/OK, expects `SELECT 1` after `Keep Alive=1`, replies with a one-column scalar result `1`, then receives `SELECT 2` on the same socket and EOF after close. Client awaits the probe signal, executes `SELECT 2` and records scalar `2`.
+- LIVE: native MySQL idle probe was not live-tested; no native MySQL server endpoint is available. The four-mode PostgreSQL-derived LIVE suite was re-run after E168 and reports 764 passed, zero failures and zero skips.
+- Failure/limits: only one loopback happy-path probe; no probe failure/abort/timeout test, no probe-during-command race test, pooled MySQL sessions use reuse validation rather than connection-level KeepAlive, no reset support and no MySQL LIVE.
+- Follow-up: probe failure/timeout/race tests, pool KeepAlive/reset behavior and MySQL LIVE.
