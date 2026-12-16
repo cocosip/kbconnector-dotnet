@@ -15,6 +15,11 @@ public sealed partial class KingbaseConnection
     {
         lock (_sync)
         {
+            while (_idleProbe is not null && ReferenceEquals(_command, _idleProbe))
+            {
+                Monitor.Wait(_sync);
+                cancel.Token.ThrowIfCancellationRequested();
+            }
             ThrowIfDisposed();
             if (_state != ConnectionState.Open || _mySqlSession is null)
                 throw new InvalidOperationException("The Kingbase connection is not open.");

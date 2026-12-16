@@ -235,6 +235,7 @@ public sealed partial class KingbaseConnection : DbConnection
             if (claimedPending is not null && claimedEnlistment is not null)
                 AttachClaimedMySqlEnlisted(ambient!, claimedEnlistment, claimedPending);
             else if (System.Transactions.Transaction.Current is { } current) EnlistTransaction(current);
+            if (snapshot.KeepAlive > 0) StartIdleKeepAlive(snapshot.KeepAlive);
         }
         catch (Exception error)
         {
