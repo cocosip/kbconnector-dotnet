@@ -289,8 +289,7 @@ public sealed partial class KingbaseCommand : DbCommand
         lock (_sync) mysqlConnection = _connection;
         if (mysqlConnection is not null && mysqlConnection.IsMySqlConnection)
         {
-            if (operation != Operation.Execute)
-                throw new NotSupportedException("This command operation is not implemented for the native MySQL wire backend.");
+            if (operation != Operation.Execute) return await PrepareMySqlAsync(operation, caller).ConfigureAwait(false);
             return await ExecuteMySqlAsync(behavior, caller).ConfigureAwait(false);
         }
         if (_batch is null) caller.ThrowIfCancellationRequested();

@@ -97,6 +97,30 @@ public sealed partial class KingbaseCommand
         }
     }
 
+    Task<KingbaseDataReader?> PrepareMySqlAsync(Operation operation, CancellationToken caller)
+    {
+        lock (_sync)
+        {
+            caller.ThrowIfCancellationRequested();
+            EnsureEditable();
+            if (operation == Operation.Unprepare) return Task.FromResult<KingbaseDataReader?>(null);
+            if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
+            if (_type is not (CommandType.Text or CommandType.StoredProcedure))
+                throw new NotSupportedException("Only Text and StoredProcedure commands are implemented for the native MySQL wire backend.");
+            if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
+            var connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
+            if (connection.State != ConnectionState.Open)
+                throw new InvalidOperationException("The Kingbase connection is not open.");
+            if (operation == Operation.Prepare)
+            {
+                if (_type == CommandType.StoredProcedure)
+                    BuildMySqlProcedurePlan(_text, _parameters, out _, out _, out _, out _);
+                else _ = PgMySqlParameterBinder.Bind(_text, _parameters);
+            }
+        }
+        return Task.FromResult<KingbaseDataReader?>(null);
+    }
+
     static void BuildMySqlProcedurePlan(string name, KingbaseParameterCollection parameters, out string callSql,
         out List<string>? prelude, out string? outputQuery, out List<KingbaseParameter>? outputs)
     {
