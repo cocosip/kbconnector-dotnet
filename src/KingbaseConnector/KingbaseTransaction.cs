@@ -82,14 +82,17 @@ public sealed class KingbaseTransaction : DbTransaction
         if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(KingbaseTransaction));
         if (!_owner.OwnsTransaction(this)) throw new InvalidOperationException("The Kingbase transaction is no longer active.");
         if (savepointName is null) throw new ArgumentNullException(nameof(savepointName));
+        var mysql = _owner.IsMySqlConnection;
         if (savepointName.Length == 0 || savepointName.Length > 1024 * 1024 ||
-            PgFrontendMessages.CStringLength(savepointName) - 1 > SavepointNameByteLimit)
+            (mysql ? System.Text.Encoding.UTF8.GetByteCount(savepointName) : PgFrontendMessages.CStringLength(savepointName) - 1) > SavepointNameByteLimit)
             throw new ArgumentException("The savepoint name exceeds the session identifier limit or is empty.", nameof(savepointName));
         var sql = operation switch
         {
             KingbaseTransactionOperation.Save => "SAVEPOINT", KingbaseTransactionOperation.Release => "RELEASE SAVEPOINT", _ => "ROLLBACK TO SAVEPOINT"
         };
-        using var command = new KingbaseCommand(sql + " \"" + savepointName.Replace("\"", "\"\"") + "\"", _owner, this, operation, savepointName);
+        using var command = new KingbaseCommand(sql + (mysql
+            ? " `" + savepointName.Replace("`", "``") + "`"
+            : " \"" + savepointName.Replace("\"", "\"\"") + "\""), _owner, this, operation, savepointName);
         await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
     }
     async Task CompleteAsync(KingbaseTransactionOperation operation, CancellationToken token)

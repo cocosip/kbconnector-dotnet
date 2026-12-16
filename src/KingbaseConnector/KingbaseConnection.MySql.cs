@@ -11,7 +11,7 @@ public sealed partial class KingbaseConnection
     }
 
     internal (PgMySqlSession Session, long Generation) BeginMySqlExecution(KingbaseCommand command, CancellationTokenSource cancel,
-        KingbaseTransaction? transaction)
+        KingbaseTransaction? transaction, KingbaseTransactionOperation operation)
     {
         lock (_sync)
         {
@@ -19,8 +19,14 @@ public sealed partial class KingbaseConnection
             if (_state != ConnectionState.Open || _mySqlSession is null)
                 throw new InvalidOperationException("The Kingbase connection is not open.");
             if (_command is not null || _reader is not null) throw ActiveOperation();
-            if (transaction is not null || _transaction is not null)
-                throw new NotSupportedException("Transactions are not implemented for the native MySQL wire backend.");
+            if (operation == KingbaseTransactionOperation.Begin)
+            {
+                if (_transaction is not null) throw new InvalidOperationException("A transaction is already active on this Kingbase connection.");
+                _transaction = transaction;
+            }
+            else if ((transaction is not null && !ReferenceEquals(transaction, _transaction)) ||
+                (operation != KingbaseTransactionOperation.None && transaction is null))
+                throw new InvalidOperationException("The command transaction is not the active transaction on this connection.");
             _command = command;
             _operationCancel = cancel;
             return (_mySqlSession, _generation);
@@ -35,6 +41,15 @@ public sealed partial class KingbaseConnection
                 _command = null;
                 _operationCancel = null;
                 Monitor.PulseAll(_sync);
-            }
+        }
+    }
+
+    internal void CompleteMySqlTransaction(KingbaseCommand command, PgMySqlSession session, long generation,
+        KingbaseTransactionOperation operation)
+    {
+        if (operation is not (KingbaseTransactionOperation.Commit or KingbaseTransactionOperation.Rollback)) return;
+        lock (_sync)
+            if (ReferenceEquals(_command, command) && ReferenceEquals(_mySqlSession, session) && _generation == generation)
+                _transaction = null;
     }
 }

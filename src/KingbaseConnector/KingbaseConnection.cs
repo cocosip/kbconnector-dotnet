@@ -401,6 +401,7 @@ public sealed partial class KingbaseConnection : DbConnection
     {
         token.ThrowIfCancellationRequested();
         if (!Enum.IsDefined(typeof(IsolationLevel), isolationLevel)) throw new ArgumentOutOfRangeException(nameof(isolationLevel));
+        if (IsMySqlConnection) return await BeginMySqlTransactionAsync(isolationLevel, token, readOnly).ConfigureAwait(false);
         if (isolationLevel == IsolationLevel.Unspecified) isolationLevel = IsolationLevel.ReadCommitted;
         var isolation = isolationLevel switch
         {
@@ -420,6 +421,33 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         transaction.Start(isolation, readOnly == true);
         return transaction;
+    }
+    async Task<KingbaseTransaction> BeginMySqlTransactionAsync(IsolationLevel isolationLevel, CancellationToken token, bool? readOnly)
+    {
+        if (isolationLevel == IsolationLevel.Unspecified) isolationLevel = IsolationLevel.ReadCommitted;
+        var isolation = isolationLevel switch
+        {
+            IsolationLevel.ReadCommitted => "READ COMMITTED",
+            IsolationLevel.RepeatableRead => "REPEATABLE READ",
+            IsolationLevel.Serializable => "SERIALIZABLE",
+            _ => throw new NotSupportedException("The requested isolation level has no exact supported MySQL mapping.")
+        };
+        var transaction = new KingbaseTransaction(this, isolationLevel) { SavepointNameByteLimit = 64 };
+        try
+        {
+            using (var set = new KingbaseCommand("SET TRANSACTION ISOLATION LEVEL " + isolation, this))
+                await set.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            var start = "START TRANSACTION" + (readOnly switch { true => " READ ONLY", false => " READ WRITE", _ => "" });
+            using (var begin = new KingbaseCommand(start, this, transaction, KingbaseTransactionOperation.Begin))
+                await begin.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+            transaction.Start(isolation, readOnly == true);
+            return transaction;
+        }
+        catch
+        {
+            try { await transaction.CleanupAsync().ConfigureAwait(false); } catch { }
+            throw;
+        }
     }
     internal bool OwnsTransaction(KingbaseTransaction transaction) { lock (_sync) return ReferenceEquals(_transaction, transaction); }
     internal void CloseTransaction(KingbaseTransaction transaction) => CloseCore(disposing: false, expectedTransaction: transaction);

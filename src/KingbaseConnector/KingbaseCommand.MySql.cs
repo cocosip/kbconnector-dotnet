@@ -25,7 +25,6 @@ public sealed partial class KingbaseCommand
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type != CommandType.Text) throw new NotSupportedException("Only Text commands are implemented for the native MySQL wire backend.");
             if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
-            if (_transaction is not null) throw new NotSupportedException("Transactions are not implemented for the native MySQL wire backend.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             text = PgMySqlParameterBinder.Bind(_text, _parameters);
             timeout = _timeout ?? connection.DefaultCommandTimeout;
@@ -41,9 +40,10 @@ public sealed partial class KingbaseCommand
         var timer = timeout == 0 ? Task.CompletedTask : WatchDeadline((long)timeout * 1000, Stopwatch.StartNew(), deadline, stop.Token);
         try
         {
-            (session, generation) = connection.BeginMySqlExecution(this, cancel, null);
+            (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
             var results = await session.QueryManyAsync(text, linked.Token).ConfigureAwait(false);
             var adapted = PgMySqlResultAdapter.Adapt(results, behavior);
+            connection.CompleteMySqlTransaction(this, session, generation, _transactionOperation);
             return new KingbaseDataReader(adapted, PgTypeCatalog.MySqlText());
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
