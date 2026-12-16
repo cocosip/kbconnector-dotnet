@@ -26,14 +26,19 @@ public sealed partial class KingbaseCommand
             if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
             if (batchCommands is null)
             {
-                if (_type is not (CommandType.Text or CommandType.TableDirect))
-                    throw new NotSupportedException("Only Text and TableDirect commands are implemented.");
+                if (_type is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
+                    throw new NotSupportedException("Only Text, StoredProcedure and TableDirect commands are implemented.");
                 if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             }
             else if (batchCommands.Length == 0) throw new InvalidOperationException("The Kingbase batch has no commands.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             transaction = _transaction;
-            text = _type == CommandType.TableDirect ? TableSql(_text, _parameters) : _text;
+            text = _type switch
+            {
+                CommandType.StoredProcedure => RoutineSql(_text, _parameters, _procedureCall),
+                CommandType.TableDirect => TableSql(_text, _parameters),
+                _ => _text
+            };
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared; preparedGeneration = _preparedGeneration;
             cancel = new CancellationTokenSource(); _cancel = cancel; _executing = true;
@@ -52,7 +57,9 @@ public sealed partial class KingbaseCommand
             var queries = session.Queries;
             bool? conforming = queries.Parameters.TryGetValue("standard_conforming_strings", out var status)
                 ? status switch { "on" => true, "off" => false, _ => null } : null;
-            var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming);
+            var routine = _type == CommandType.StoredProcedure;
+            var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
+                routine ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
             var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                 preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                 prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));

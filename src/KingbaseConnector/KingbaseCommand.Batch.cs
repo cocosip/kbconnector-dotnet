@@ -28,12 +28,21 @@ public sealed partial class KingbaseCommand
                     throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
                 if (transaction is not null && !connection.OwnsTransaction(transaction))
                     throw new InvalidOperationException("The batch transaction is no longer active on this connection.");
-                if (command.CommandType != CommandType.Text) throw new NotSupportedException("Only Text batch commands are implemented.");
+                if (command.CommandType is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
+                    throw new NotSupportedException("Only Text, StoredProcedure and TableDirect batch commands are implemented.");
                 if (string.IsNullOrWhiteSpace(command.CommandText)) throw new InvalidOperationException("Kingbase batch CommandText is empty.");
                 queries.Parameters.TryGetValue("standard_conforming_strings", out var lexicalStatus);
                 bool? conforming = lexicalStatus switch { "on" => true, "off" => false, _ => null };
-                var bindings = PgParameterBindings.Create(command.CommandText, command.Parameters, session.Catalog,
-                    session.Identity.EffectiveMode, conforming);
+                var routine = command.CommandType == CommandType.StoredProcedure;
+                var commandText = command.CommandType switch
+                {
+                    CommandType.StoredProcedure => RoutineSql(command.CommandText, command.Parameters, false),
+                    CommandType.TableDirect => TableSql(command.CommandText, command.Parameters),
+                    _ => command.CommandText
+                };
+                var bindings = PgParameterBindings.Create(commandText, command.Parameters, session.Catalog,
+                    session.Identity.EffectiveMode, conforming,
+                    routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
                 largeObjectControl = bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
                 checkCancellation();
                 if (operation == Operation.Prepare)
@@ -72,6 +81,8 @@ public sealed partial class KingbaseCommand
                         prepared => { lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; } }).ConfigureAwait(false);
                     results = automatic.Results;
                 }
+                if (command.CommandType == CommandType.StoredProcedure && !schemaOnly)
+                    MapRoutineOutputs(results, session.Catalog, command.Parameters);
                 // Acknowledgment remains visible even if local result validation or the following deadline check fails.
                 if (!schemaOnly) command.ExecutionStatus = KingbaseBatchCommandStatus.Succeeded;
                 foreach (var result in results)

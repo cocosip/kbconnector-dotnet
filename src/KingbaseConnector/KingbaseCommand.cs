@@ -127,10 +127,34 @@ public sealed partial class KingbaseCommand : DbCommand
     public new Task<KingbaseDataReader> ExecuteReaderAsync(CommandBehavior behavior) => ExecuteCoreAsync(behavior, CancellationToken.None);
     public new Task<KingbaseDataReader> ExecuteReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => ExecuteCoreAsync(behavior, cancellationToken);
 
-    Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller) =>
-        (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess
+    Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
+    {
+        var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
+        // Mapping routine outputs needs the first result row before the caller consumes it; that slice stays buffered.
+        if (streaming && HasBufferedRoutineOutputs()) streaming = false;
+        return streaming
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
             : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
+    }
+
+    // ponytail: routine outputs buffer the whole result instead of capturing only the first row; split them if rows grow large.
+    bool HasBufferedRoutineOutputs()
+    {
+        lock (_sync)
+        {
+            if (_batch is null) return _type == CommandType.StoredProcedure && HasOutputParameters(_parameters);
+            foreach (var command in _batch.BatchCommands.Snapshot())
+                if (command.CommandType == CommandType.StoredProcedure && HasOutputParameters(command.Parameters)) return true;
+            return false;
+        }
+    }
+
+    internal static bool HasOutputParameters(KingbaseParameterCollection parameters)
+    {
+        foreach (KingbaseParameter parameter in parameters)
+            if (parameter.Direction is ParameterDirection.Output or ParameterDirection.InputOutput) return true;
+        return false;
+    }
 
     // A procedure cannot be selected, and the server says so at parse time before any row is produced, so one
     // CALL retry is safe. The chosen form stays until CommandText or CommandType changes.
@@ -185,7 +209,7 @@ public sealed partial class KingbaseCommand : DbCommand
 
     // A stored-procedure command is a PG-wire function call. The server resolves the overload from the bound
     // argument types, so the driver never guesses one from the catalog.
-    static string RoutineSql(string routine, KingbaseParameterCollection parameters, bool procedureCall)
+    internal static string RoutineSql(string routine, KingbaseParameterCollection parameters, bool procedureCall)
     {
         var name = routine.Trim();
         if (name.IndexOf('\0') >= 0) throw new ArgumentException("The routine name contains an invalid character.", nameof(routine));
@@ -207,7 +231,7 @@ public sealed partial class KingbaseCommand : DbCommand
     }
 
     // A table command reads the whole quoted table, optionally schema-qualified; it cannot carry parameter placeholders.
-    static string TableSql(string table, KingbaseParameterCollection parameters)
+    internal static string TableSql(string table, KingbaseParameterCollection parameters)
     {
         if (parameters.Count != 0) throw new NotSupportedException("CommandType.TableDirect does not accept parameters.");
         var name = table.Trim();
@@ -221,12 +245,11 @@ public sealed partial class KingbaseCommand : DbCommand
     }
 
     // Output and InputOutput parameters read the first returned row by column name, like an ADO.NET provider.
-    void MapRoutineOutputs(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog)
+    static void MapRoutineOutputs(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog, KingbaseParameterCollection parameters)
     {
         var outputs = new List<KingbaseParameter>();
-        lock (_sync)
-            foreach (KingbaseParameter parameter in _parameters)
-                if (parameter.Direction is ParameterDirection.Output or ParameterDirection.InputOutput) outputs.Add(parameter);
+        foreach (KingbaseParameter parameter in parameters)
+            if (parameter.Direction is ParameterDirection.Output or ParameterDirection.InputOutput) outputs.Add(parameter);
         if (outputs.Count == 0) return;
         if (results.Count == 0 || results[0].Rows.Count == 0)
             throw new InvalidOperationException("The routine returned no row to map output parameters from.");
@@ -425,7 +448,7 @@ public sealed partial class KingbaseCommand : DbCommand
             if (_transactionOperation == KingbaseTransactionOperation.None) CheckCancellation();
             ValidateResultSchema?.Invoke(results, session.Catalog);
             if (_type == CommandType.StoredProcedure && operation == Operation.Execute && !schemaOnly)
-                MapRoutineOutputs(results, session.Catalog);
+                MapRoutineOutputs(results, session.Catalog, _parameters);
             if ((behavior & CommandBehavior.KeyInfo) != 0)
             {
                 results = await EnrichMetadataAsync(connection, session, generation, results, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);

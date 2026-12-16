@@ -50,11 +50,20 @@ internal sealed partial class KingbaseReaderExecution
         if (command.RequiresPgMetadata && _session!.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
             throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
         if (_transaction is not null && !_connection.OwnsTransaction(_transaction)) throw new InvalidOperationException("The batch transaction is no longer active on this connection.");
-        if (command.CommandType != CommandType.Text) throw new NotSupportedException("Only Text batch commands are implemented.");
+        if (command.CommandType is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
+            throw new NotSupportedException("Only Text, StoredProcedure and TableDirect batch commands are implemented.");
         if (string.IsNullOrWhiteSpace(command.CommandText)) throw new InvalidOperationException("Kingbase batch CommandText is empty.");
         _queries.Parameters.TryGetValue("standard_conforming_strings", out var status);
         bool? conforming = status switch { "on" => true, "off" => false, _ => null };
-        var bindings = PgParameterBindings.Create(command.CommandText, command.Parameters, _session!.Catalog, _session.Identity.EffectiveMode, conforming);
+        var routine = command.CommandType == CommandType.StoredProcedure;
+        var commandText = command.CommandType switch
+        {
+            CommandType.StoredProcedure => KingbaseCommand.RoutineSql(command.CommandText, command.Parameters, false),
+            CommandType.TableDirect => KingbaseCommand.TableSql(command.CommandText, command.Parameters),
+            _ => command.CommandText
+        };
+        var bindings = PgParameterBindings.Create(commandText, command.Parameters, _session!.Catalog, _session.Identity.EffectiveMode, conforming,
+            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
         _bindings = bindings;
         var statement = command.Prepared;
         var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
