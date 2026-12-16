@@ -47,9 +47,25 @@ public sealed partial class KingbaseCommand
             return new KingbaseDataReader(adapted, PgTypeCatalog.MySqlText());
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-        { throw new TimeoutException("The native MySQL command timed out."); }
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw new TimeoutException("The native MySQL command timed out.");
+        }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw;
+        }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-        { throw new OperationCanceledException("The native MySQL command was cancelled.", caller); }
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw new OperationCanceledException("The native MySQL command was cancelled.", caller);
+        }
+        catch (IOException)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw;
+        }
         finally
         {
             stop.Cancel();

@@ -52,4 +52,31 @@ public sealed partial class KingbaseConnection
             if (ReferenceEquals(_command, command) && ReferenceEquals(_mySqlSession, session) && _generation == generation)
                 _transaction = null;
     }
+
+    internal void AbortMySqlExecution(KingbaseCommand command, PgMySqlSession session, long generation)
+    {
+        ConnectionState previous;
+        var changed = false;
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_mySqlSession, session) || _generation != generation) return;
+            previous = _state;
+            _state = ConnectionState.Broken;
+            _mySqlSession = null;
+            _transaction = null;
+            _command = null;
+            _operationCancel = null;
+            Monitor.PulseAll(_sync);
+            changed = true;
+        }
+        try { session.Dispose(); }
+        finally
+        {
+            if (changed)
+            {
+                Notify(previous, ConnectionState.Broken);
+                KingbaseConnectorEventSource.Log.ConnectionBroken(_id);
+            }
+        }
+    }
 }
