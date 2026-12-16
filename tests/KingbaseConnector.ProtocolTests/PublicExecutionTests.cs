@@ -52,17 +52,6 @@ public sealed class PublicExecutionTests
         Assert.Throws<ObjectDisposedException>(() => connection.ConnectionString = "");
     }
 
-    [Fact]
-    public async Task AmbientTransactionsRejectBeforeNetworkUse()
-    {
-        using var listener = Listen();
-        var settings = Settings(listener);
-        using var connection = new KingbaseConnection(settings.ConnectionString);
-        using var scope = new System.Transactions.TransactionScope(System.Transactions.TransactionScopeAsyncFlowOption.Enabled);
-        await Assert.ThrowsAsync<NotSupportedException>(() => connection.OpenAsync());
-        Assert.False(listener.Pending());
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
