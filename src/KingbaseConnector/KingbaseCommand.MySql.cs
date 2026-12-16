@@ -7,6 +7,10 @@ namespace KingbaseConnector;
 
 public sealed partial class KingbaseCommand
 {
+    uint _mySqlStatementId;
+    long _mySqlStatementGeneration;
+    PgMySqlSession? _mySqlStatementOwner;
+
     async Task<KingbaseDataReader> ExecuteMySqlAsync(CommandBehavior behavior, CancellationToken caller)
     {
         bool hasBatch;
@@ -100,28 +104,146 @@ public sealed partial class KingbaseCommand
         }
     }
 
-    Task<KingbaseDataReader?> PrepareMySqlAsync(Operation operation, CancellationToken caller)
+    async Task<KingbaseDataReader?> PrepareMySqlAsync(Operation operation, CancellationToken caller)
     {
+        if (operation == Operation.Unprepare) return await UnprepareMySqlAsync(caller).ConfigureAwait(false);
+        KingbaseConnection connection;
+        string? prepareSql = null;
+        int timeout;
+        CancellationTokenSource cancel;
+        uint oldStatementId = 0;
+        long oldGeneration = 0;
+        PgMySqlSession? oldOwner = null;
         lock (_sync)
         {
             caller.ThrowIfCancellationRequested();
             EnsureEditable();
-            if (operation == Operation.Unprepare) return Task.FromResult<KingbaseDataReader?>(null);
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type is not (CommandType.Text or CommandType.StoredProcedure))
                 throw new NotSupportedException("Only Text and StoredProcedure commands are implemented for the native MySQL wire backend.");
             if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
-            var connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
+            connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             if (connection.State != ConnectionState.Open)
                 throw new InvalidOperationException("The Kingbase connection is not open.");
-            if (operation == Operation.Prepare)
+            if (_type == CommandType.StoredProcedure)
             {
-                if (_type == CommandType.StoredProcedure)
-                    BuildMySqlProcedurePlan(_text, _parameters, out _, out _, out _, out _);
-                else _ = PgMySqlParameterBinder.Bind(_text, _parameters);
+                BuildMySqlProcedurePlan(_text, _parameters, out _, out _, out _, out _);
             }
+            else
+            {
+                _ = PgMySqlParameterBinder.Bind(_text, _parameters);
+                prepareSql = PgMySqlParameterBinder.PreparePlaceholders(_text, _parameters);
+            }
+            if (_mySqlStatementOwner is not null)
+            {
+                oldStatementId = _mySqlStatementId;
+                oldGeneration = _mySqlStatementGeneration;
+                oldOwner = _mySqlStatementOwner;
+                _mySqlStatementOwner = null;
+                _mySqlStatementId = 0;
+                _mySqlStatementGeneration = 0;
+            }
+            timeout = _timeout ?? connection.DefaultCommandTimeout;
+            cancel = new CancellationTokenSource();
+            _cancel = cancel;
+            _executing = true;
         }
-        return Task.FromResult<KingbaseDataReader?>(null);
+        if (prepareSql is null)
+        {
+            lock (_sync) if (ReferenceEquals(_cancel, cancel)) { _cancel = null; _executing = false; }
+            cancel.Dispose();
+            return null;
+        }
+        PgMySqlSession? session = null;
+        long generation = 0;
+        using var deadline = new CancellationTokenSource();
+        using var stop = new CancellationTokenSource();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, cancel.Token, deadline.Token);
+        var timer = timeout == 0 ? Task.CompletedTask : WatchDeadline((long)timeout * 1000, Stopwatch.StartNew(), deadline, stop.Token);
+        try
+        {
+            (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
+            if (oldStatementId != 0 && ReferenceEquals(oldOwner, session) && oldGeneration == generation)
+                await session.CloseStatementAsync(oldStatementId, linked.Token).ConfigureAwait(false);
+            var statementId = await session.PrepareStatementAsync(prepareSql, linked.Token).ConfigureAwait(false);
+            lock (_sync) if (!_disposed)
+            {
+                _mySqlStatementId = statementId;
+                _mySqlStatementOwner = session;
+                _mySqlStatementGeneration = generation;
+            }
+            return null;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw new TimeoutException("The native MySQL Prepare timed out.");
+        }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw;
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw new OperationCanceledException("The native MySQL Prepare was cancelled.", caller);
+        }
+        catch (IOException)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw;
+        }
+        catch (PgMySqlException error) { throw error.ToPublicException(); }
+        finally
+        {
+            stop.Cancel();
+            try { await timer.ConfigureAwait(false); } catch { }
+            if (session is not null) connection.EndMySqlExecution(this, session, generation);
+            lock (_sync) if (ReferenceEquals(_cancel, cancel)) { _cancel = null; _executing = false; }
+            cancel.Dispose();
+        }
+    }
+
+    async Task<KingbaseDataReader?> UnprepareMySqlAsync(CancellationToken caller)
+    {
+        KingbaseConnection? connection;
+        PgMySqlSession? owner;
+        uint statementId;
+        long generation;
+        lock (_sync)
+        {
+            caller.ThrowIfCancellationRequested();
+            EnsureEditable();
+            connection = _connection;
+            owner = _mySqlStatementOwner;
+            statementId = _mySqlStatementId;
+            generation = _mySqlStatementGeneration;
+            _mySqlStatementOwner = null;
+            _mySqlStatementId = 0;
+            _mySqlStatementGeneration = 0;
+        }
+        if (connection is null || owner is null || statementId == 0 || !connection.IsMySqlConnection ||
+            connection.State != ConnectionState.Open) return null;
+        var cancel = new CancellationTokenSource();
+        lock (_sync) { _cancel = cancel; _executing = true; }
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, cancel.Token);
+        PgMySqlSession? session = null;
+        long currentGeneration = 0;
+        try
+        {
+            (session, currentGeneration) = connection.BeginMySqlExecution(this, cancel, null, KingbaseTransactionOperation.None);
+            if (ReferenceEquals(session, owner) && currentGeneration == generation)
+                await session.CloseStatementAsync(statementId, linked.Token).ConfigureAwait(false);
+            return null;
+        }
+        catch (PgMySqlException error) { throw error.ToPublicException(); }
+        finally
+        {
+            if (session is not null) connection.EndMySqlExecution(this, session, currentGeneration);
+            lock (_sync) if (ReferenceEquals(_cancel, cancel)) { _cancel = null; _executing = false; }
+            cancel.Dispose();
+        }
     }
 
     static void BuildMySqlProcedurePlan(string name, KingbaseParameterCollection parameters, out string callSql,

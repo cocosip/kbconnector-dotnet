@@ -6,7 +6,11 @@ namespace KingbaseConnector.Protocol;
 /// <summary>Binds Kingbase parameters into a native MySQL text command using quoted MySQL literals.</summary>
 internal static class PgMySqlParameterBinder
 {
-    internal static string Bind(string sql, KingbaseParameterCollection parameters)
+    internal static string Bind(string sql, KingbaseParameterCollection parameters) => BindCore(sql, parameters, placeholders: false);
+
+    internal static string PreparePlaceholders(string sql, KingbaseParameterCollection parameters) => BindCore(sql, parameters, placeholders: true);
+
+    static string BindCore(string sql, KingbaseParameterCollection parameters, bool placeholders)
     {
         if (sql is null) throw new ArgumentNullException(nameof(sql));
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
@@ -69,7 +73,7 @@ internal static class PgMySqlParameterBinder
                     throw new InvalidOperationException("MySQL command has more '?' placeholders than parameters.");
                 var parameter = ordered[position++];
                 used.Add(parameter);
-                text.Append(Format(parameter.Value)); index++; continue;
+                text.Append(placeholders ? "?" : Format(parameter.Value)); index++; continue;
             }
             if (c == ':' && index + 1 < sql.Length && (char.IsLetter(sql[index + 1]) || sql[index + 1] == '_'))
             {
@@ -80,7 +84,7 @@ internal static class PgMySqlParameterBinder
                 if (!byName.TryGetValue(name, out var parameter))
                     throw new InvalidOperationException($"No MySQL parameter named '{name}' was supplied.");
                 used.Add(parameter);
-                text.Append(Format(parameter.Value)); index = end; continue;
+                text.Append(placeholders ? "?" : Format(parameter.Value)); index = end; continue;
             }
             text.Append(c); index++;
         }

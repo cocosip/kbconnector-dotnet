@@ -238,6 +238,38 @@ internal sealed class PgMySqlSession : IDisposable
     internal async Task<PgMySqlResult> QueryAsync(string sql, CancellationToken token = default) =>
         (await QueryManyAsync(sql, token).ConfigureAwait(false))[0];
 
+    internal async Task<uint> PrepareStatementAsync(string sql, CancellationToken token = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
+        if (sql is null) throw new ArgumentNullException(nameof(sql));
+        var encoded = Encoding.UTF8.GetBytes(sql);
+        var command = new byte[encoded.Length + 1];
+        command[0] = 0x16;
+        Buffer.BlockCopy(encoded, 0, command, 1, encoded.Length);
+        _packets.StartCommand();
+        await _packets.WriteAsync(command, token).ConfigureAwait(false);
+        var reply = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (reply.Length == 0) throw new IOException("Empty MySQL COM_STMT_PREPARE response.");
+        if (reply[0] == 0xFF) throw ParseError(reply, _capabilities);
+        if (reply[0] != 0 || reply.Length < 12) throw new IOException("Invalid MySQL COM_STMT_PREPARE response.");
+        var statementId = (uint)(reply[1] | (reply[2] << 8) | (reply[3] << 16) | (reply[4] << 24));
+        var columns = reply[5] | (reply[6] << 8);
+        var parameters = reply[7] | (reply[8] << 8);
+        for (var i = 0; i < parameters; i++) _ = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (parameters > 0) _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
+        for (var i = 0; i < columns; i++) _ = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (columns > 0) _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
+        return statementId;
+    }
+
+    internal async Task CloseStatementAsync(uint statementId, CancellationToken token = default)
+    {
+        if (_disposed) return;
+        _packets.StartCommand();
+        var payload = new byte[] { 0x19, (byte)statementId, (byte)(statementId >> 8), (byte)(statementId >> 16), (byte)(statementId >> 24) };
+        await _packets.WriteAsync(payload, token).ConfigureAwait(false);
+    }
+
     /// <summary>Executes COM_QUERY and consumes every result set, including multi-result status continuations.</summary>
     internal async Task<IReadOnlyList<PgMySqlResult>> QueryManyAsync(string sql, CancellationToken token = default)
     {
