@@ -30,7 +30,8 @@ internal static class PgMySqlTypeMap
             8 => IsUnsigned(column) ? typeof(ulong) : typeof(long),
             11 or 19 => typeof(TimeSpan), // TIME/TIME2
             13 => typeof(int), // YEAR
-            15 or 253 or 254 or 245 => typeof(string), // VARCHAR/VAR_STRING/STRING/JSON
+            245 => typeof(string), // JSON
+            15 or 253 or 254 => IsBinary(column) && !IsEnumOrSet(column) ? typeof(byte[]) : typeof(string),
             16 => typeof(ulong), // BIT text representation
             247 or 248 => typeof(string), // ENUM/SET names
             249 or 250 or 251 or 252 or 255 => typeof(byte[]), // BLOB family / GEOMETRY
@@ -54,7 +55,8 @@ internal static class PgMySqlTypeMap
             8 => IsUnsigned(column) ? KingbaseDbType.UnsignedBigint : KingbaseDbType.Bigint,
             11 or 19 => KingbaseDbType.Time,
             13 => KingbaseDbType.Integer,
-            15 or 253 => KingbaseDbType.Varchar,
+            15 or 253 => IsBinary(column) && !IsEnumOrSet(column) ? KingbaseDbType.Bytea : KingbaseDbType.Varchar,
+            254 => IsBinary(column) && !IsEnumOrSet(column) ? KingbaseDbType.Bytea : KingbaseDbType.Char,
             245 => KingbaseDbType.Json,
             16 => KingbaseDbType.Bit,
             247 or 248 => KingbaseDbType.Text,

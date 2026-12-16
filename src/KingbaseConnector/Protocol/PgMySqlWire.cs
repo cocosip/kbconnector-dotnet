@@ -82,18 +82,27 @@ internal sealed class PgMySqlPackets
 internal sealed class PgMySqlResult
 {
     internal PgMySqlResult(IReadOnlyList<string> columns, IReadOnlyList<string?[]> rows, ulong affectedRows, ulong lastInsertId,
-        IReadOnlyList<PgMySqlColumn>? definitions = null, ushort warnings = 0, bool moreResults = false)
+        IReadOnlyList<PgMySqlColumn>? definitions = null, ushort warnings = 0, bool moreResults = false,
+        IReadOnlyList<byte[]?[]>? rawRows = null)
     {
-        Columns = columns; Rows = rows; AffectedRows = affectedRows; LastInsertId = lastInsertId;
+        Columns = columns; Rows = rows; RawRows = rawRows ?? Array.Empty<byte[]?[]>(); AffectedRows = affectedRows; LastInsertId = lastInsertId;
         ColumnDefinitions = definitions ?? Array.Empty<PgMySqlColumn>(); Warnings = warnings; MoreResults = moreResults;
     }
     internal IReadOnlyList<string> Columns { get; }
     internal IReadOnlyList<string?[]> Rows { get; }
+    internal IReadOnlyList<byte[]?[]> RawRows { get; }
     internal ulong AffectedRows { get; }
     internal ulong LastInsertId { get; }
     internal IReadOnlyList<PgMySqlColumn> ColumnDefinitions { get; }
     internal ushort Warnings { get; }
     internal bool MoreResults { get; }
+
+    internal object? GetValue(int rowIndex, int columnIndex)
+    {
+        if ((uint)rowIndex >= (uint)Rows.Count) throw new ArgumentOutOfRangeException(nameof(rowIndex));
+        if ((uint)columnIndex >= (uint)Columns.Count) throw new ArgumentOutOfRangeException(nameof(columnIndex));
+        return PgMySqlValueConverter.Convert(ColumnDefinitions[columnIndex], RawRows[rowIndex][columnIndex]);
+    }
 }
 
 internal sealed class PgMySqlColumn
@@ -283,6 +292,7 @@ internal sealed class PgMySqlSession : IDisposable
         }
         _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
         var rows = new List<string?[]>();
+        var rawRows = new List<byte[]?[]>();
         ushort warnings = 0;
         var more = false;
         while (true)
@@ -292,12 +302,18 @@ internal sealed class PgMySqlSession : IDisposable
             if (packet[0] == 0xFF) throw ParseError(packet, _capabilities);
             if (IsTerminator(packet)) { (warnings, more) = ParseEof(packet); break; }
             var row = new string?[columnCount];
+            var rawRow = new byte[]?[columnCount];
             var position = 0;
-            for (var i = 0; i < columnCount; i++) row[i] = ReadLenEncString(packet, ref position);
+            for (var i = 0; i < columnCount; i++)
+            {
+                rawRow[i] = ReadLenEncBytes(packet, ref position);
+                row[i] = rawRow[i] is null ? null : Encoding.UTF8.GetString(rawRow[i]!);
+            }
             if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
             rows.Add(row);
+            rawRows.Add(rawRow);
         }
-        return new PgMySqlResult(columns, rows, 0, 0, definitions, warnings, more);
+        return new PgMySqlResult(columns, rows, 0, 0, definitions, warnings, more, rawRows);
     }
 
     internal Task QuitAsync(CancellationToken token = default)
@@ -391,11 +407,18 @@ internal sealed class PgMySqlSession : IDisposable
 
     static string? ReadLenEncString(byte[] packet, ref int offset)
     {
+        var bytes = ReadLenEncBytes(packet, ref offset);
+        return bytes is null ? null : Encoding.UTF8.GetString(bytes);
+    }
+
+    static byte[]? ReadLenEncBytes(byte[] packet, ref int offset)
+    {
         if (offset >= packet.Length) throw new IOException("Truncated MySQL length-encoded string.");
         if (packet[offset] == 0xFB) { offset++; return null; }
         var length = ReadLenEncInt(packet, ref offset);
         if (length < 0 || length > packet.Length - offset) throw new IOException("Truncated MySQL length-encoded string.");
-        var value = Encoding.UTF8.GetString(packet, offset, length);
+        var value = new byte[length];
+        Buffer.BlockCopy(packet, offset, value, 0, length);
         offset += length;
         return value;
     }
