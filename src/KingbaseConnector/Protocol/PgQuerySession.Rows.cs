@@ -48,6 +48,7 @@ internal sealed partial class PgQuerySession
         bool _row;
         bool _description;
         bool _empty;
+        bool _prefetched;
         internal PgTextResult Header { get; private set; } = new(Array.Empty<PgColumnDescription>(), Array.Empty<IReadOnlyList<string?>>(), null);
         internal bool IsSynchronized { get; private set; }
         internal long RowSequence { get; private set; }
@@ -77,7 +78,7 @@ internal sealed partial class PgQuerySession
                             Header = new PgTextResult(ParseDescription(message.Payload), Array.Empty<IReadOnlyList<string?>>(), null);
                             _description = true; _phase = 3; Snapshot(); validate?.Invoke(); owner.ThrowIfDisposed(); return;
                         case (byte)'n' when _phase == 2 && message.Payload.Length == 0:
-                            _phase = 3; await ReadRowCoreAsync(token).ConfigureAwait(false); return;
+                            _phase = 3; _prefetched = await ReadRowCoreAsync(token).ConfigureAwait(false); return;
                         default: throw InvalidExchange();
                     }
                 }
@@ -88,7 +89,11 @@ internal sealed partial class PgQuerySession
         internal async Task<bool> ReadRowAsync(CancellationToken token)
         {
             token.ThrowIfCancellationRequested(); Enter();
-            try { return await GuardAsync(() => ReadRowCoreAsync(token)).ConfigureAwait(false); }
+            try
+            {
+                if (_prefetched) { _prefetched = false; return true; }
+                return await GuardAsync(() => ReadRowCoreAsync(token)).ConfigureAwait(false);
+            }
             finally { Volatile.Write(ref _call, 0); }
         }
         internal async Task<int> SelectColumnAsync(int ordinal, CancellationToken token)
@@ -150,12 +155,25 @@ internal sealed partial class PgQuerySession
                 if (_error is not null && message.Code != (byte)'Z') throw InvalidExchange();
                 switch (message.Code)
                 {
+                    case (byte)'T' when _phase == 3 && !_description && !_row:
+                        // SQL Server-mode CALL reports NoData first, then the execution-time row shape.
+                        Header = new PgTextResult(ParseDescription(message.Payload), Array.Empty<IReadOnlyList<string?>>(), null);
+                        _description = true; Snapshot(); validate?.Invoke(); owner.ThrowIfDisposed();
+                        break;
                     case (byte)'C' when _phase == 3 && !_empty:
                         var offset = 0; var tag = PgBinary.ReadCString(message.Payload, ref offset);
                         if (tag.Length == 0 || offset != message.Payload.Length) throw InvalidExchange();
                         if (tag is "DISCARD ALL" or "DEALLOCATE ALL") owner.InvalidatePreparedStatements();
                         else if (tag == "DEALLOCATE") owner.InvalidatePreparedStatements(forget: false);
                         _phase = 4; Snapshot(tag); break;
+                    case (byte)'C' when _phase == 4:
+                        {
+                            // A compound CALL sends the procedure's command completion and then its own CALL completion.
+                            var trailerOffset = 0;
+                            var trailerTag = PgBinary.ReadCString(message.Payload, ref trailerOffset);
+                            if (trailerTag.Length == 0 || trailerOffset != message.Payload.Length) throw InvalidExchange();
+                            break;
+                        }
                     case (byte)'I' when _phase == 3 && !_description && message.Payload.Length == 0:
                         _empty = true; _phase = 4; break;
                     case (byte)'E': SetError(message.Payload); break;

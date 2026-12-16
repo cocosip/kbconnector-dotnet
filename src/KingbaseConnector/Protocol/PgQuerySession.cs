@@ -231,6 +231,7 @@ internal sealed partial class PgQuerySession : IDisposable
             var payloadBytes = 0;
             var totalRows = 0;
             var emptyQuery = false;
+            var rowDescriptionSeen = false;
             var extendedPhase = exchange == PgQueryExchange.PreparedExecution ? 1 : 0;
             for (var frame = 0; frame < MaxFrames; frame++)
             {
@@ -272,8 +273,12 @@ internal sealed partial class PgQuerySession : IDisposable
                         extendedPhase = 3;
                         break;
                     case (byte)'T':
-                        if (control || (extended && extendedPhase != 2)) throw InvalidExchange();
+                        // A procedure call can report NoData before its execution-time row shape, and can return several rowsets.
+                        if (control || (extended && extendedPhase is not (2 or 3 or 4)) ||
+                            (extended && extendedPhase == 3 && (columns is not null || describe)) ||
+                            (extended && extendedPhase == 4 && (!rowDescriptionSeen || describe))) throw InvalidExchange();
                         if (emptyQuery || columns is not null || results.Count == MaxResults) throw InvalidExchange();
+                        rowDescriptionSeen = true;
                         columns = ParseDescription(message.Payload);
                         rows = new List<IReadOnlyList<string?>>();
                         _parameters.TryGetValue("DateStyle", out dateStyle);
@@ -298,7 +303,17 @@ internal sealed partial class PgQuerySession : IDisposable
                         totalRows++;
                         break;
                     case (byte)'C':
-                        if (control || describe || (extended && extendedPhase != 3)) throw InvalidExchange();
+                        if (control || describe) throw InvalidExchange();
+                        // SQL Server-mode CALL sends the procedure's rowsets and then a trailing CALL completion.
+                        if (extended && extendedPhase == 4)
+                        {
+                            if (!rowDescriptionSeen || columns is not null || rows is not null || emptyQuery || results.Count == 0) throw InvalidExchange();
+                            var trailer = 0;
+                            var trailerTag = PgBinary.ReadCString(message.Payload, ref trailer);
+                            if (trailerTag.Length == 0 || trailer != message.Payload.Length) throw InvalidExchange();
+                            break;
+                        }
+                        if (extended && extendedPhase != 3) throw InvalidExchange();
                         if (emptyQuery || results.Count == MaxResults) throw InvalidExchange();
                         var offset = 0;
                         var tag = PgBinary.ReadCString(message.Payload, ref offset);
@@ -454,4 +469,3 @@ internal sealed partial class PgQuerySession : IDisposable
         }
     }
 }
-
