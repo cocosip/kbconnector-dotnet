@@ -53,34 +53,48 @@ internal sealed partial class KingbaseReaderExecution
         if (command.CommandType is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
             throw new NotSupportedException("Only Text, StoredProcedure and TableDirect batch commands are implemented.");
         if (string.IsNullOrWhiteSpace(command.CommandText)) throw new InvalidOperationException("Kingbase batch CommandText is empty.");
-        _queries.Parameters.TryGetValue("standard_conforming_strings", out var status);
-        bool? conforming = status switch { "on" => true, "off" => false, _ => null };
         var routine = command.CommandType == CommandType.StoredProcedure;
-        var commandText = command.CommandType switch
+        var retried = false;
+        while (true)
         {
-            CommandType.StoredProcedure => KingbaseCommand.RoutineSql(command.CommandText, command.Parameters, false),
-            CommandType.TableDirect => KingbaseCommand.TableSql(command.CommandText, command.Parameters),
-            _ => command.CommandText
-        };
-        var bindings = PgParameterBindings.Create(commandText, command.Parameters, _session!.Catalog, _session.Identity.EffectiveMode, conforming,
-            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
-        _bindings = bindings;
-        var statement = command.Prepared;
-        var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
-            command.PreparedGeneration == _generation && statement.Sql == bindings.Sql && statement.LexicalStatus == status &&
-            statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
-        if (!usePrepared) command.Prepared = null;
-        // Each batch item carries its own described shape, so KeyInfo is resolved per statement rather than once.
-        _metadata = null;
-        if ((_behavior & CommandBehavior.KeyInfo) != 0)
-        {
-            var discovery = await _queries.DescribeAsync(bindings.Sql, _session.Catalog,
-                bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, _caller).ConfigureAwait(false);
-            _metadata = await KingbaseCommand.EnrichMetadataCoreAsync(_session, discovery, bindings.Sql, token).ConfigureAwait(false);
+            _queries.Parameters.TryGetValue("standard_conforming_strings", out var status);
+            bool? conforming = status switch { "on" => true, "off" => false, _ => null };
+            var commandText = command.CommandType switch
+            {
+                CommandType.StoredProcedure => KingbaseCommand.RoutineSql(command.CommandText, command.Parameters, command.ProcedureCall),
+                CommandType.TableDirect => KingbaseCommand.TableSql(command.CommandText, command.Parameters),
+                _ => command.CommandText
+            };
+            var bindings = PgParameterBindings.Create(commandText, command.Parameters, _session!.Catalog, _session.Identity.EffectiveMode, conforming,
+                routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
+            _bindings = bindings;
+            var statement = command.Prepared;
+            var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
+                command.PreparedGeneration == _generation && statement.Sql == bindings.Sql && statement.LexicalStatus == status &&
+                statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
+            if (!usePrepared) command.Prepared = null;
+            // Each batch item carries its own described shape, so KeyInfo is resolved per statement rather than once.
+            _metadata = null;
+            try
+            {
+                if ((_behavior & CommandBehavior.KeyInfo) != 0)
+                {
+                    var discovery = await _queries.DescribeAsync(bindings.Sql, _session.Catalog,
+                        bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, _caller).ConfigureAwait(false);
+                    _metadata = await KingbaseCommand.EnrichMetadataCoreAsync(_session, discovery, bindings.Sql, token).ConfigureAwait(false);
+                }
+                _rows = await _queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, token, ValidateSession, usePrepared ? statement : null,
+                    prepared => { lock (_command.SyncRoot) if (Volatile.Read(ref _finished) == 0) { command.Prepared = prepared; command.PreparedGeneration = _generation; } },
+                    CheckStatementDeadline, _caller).ConfigureAwait(false);
+                break;
+            }
+            catch (PgQueryException error) when (!retried && routine && !command.ProcedureCall && error.ServerError.SqlState == "42809")
+            {
+                command.ProcedureCall = true;
+                command.Prepared = null;
+                retried = true;
+            }
         }
-        _rows = await _queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, token, ValidateSession, usePrepared ? statement : null,
-            prepared => { lock (_command.SyncRoot) if (Volatile.Read(ref _finished) == 0) { command.Prepared = prepared; command.PreparedGeneration = _generation; } },
-            CheckStatementDeadline, _caller).ConfigureAwait(false);
         if (_metadata is not null) PgColumnMetadata.VerifyStable(_metadata, [DecorateHeader(_rows.Header)]);
         if (_rows.IsSynchronized) AcknowledgeCurrent();
         await ValidateHeaderAsync().ConfigureAwait(false);

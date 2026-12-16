@@ -31,56 +31,77 @@ public sealed partial class KingbaseCommand
                 if (command.CommandType is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
                     throw new NotSupportedException("Only Text, StoredProcedure and TableDirect batch commands are implemented.");
                 if (string.IsNullOrWhiteSpace(command.CommandText)) throw new InvalidOperationException("Kingbase batch CommandText is empty.");
-                queries.Parameters.TryGetValue("standard_conforming_strings", out var lexicalStatus);
-                bool? conforming = lexicalStatus switch { "on" => true, "off" => false, _ => null };
-                var routine = command.CommandType == CommandType.StoredProcedure;
-                var commandText = command.CommandType switch
-                {
-                    CommandType.StoredProcedure => RoutineSql(command.CommandText, command.Parameters, false),
-                    CommandType.TableDirect => TableSql(command.CommandText, command.Parameters),
-                    _ => command.CommandText
-                };
-                var bindings = PgParameterBindings.Create(commandText, command.Parameters, session.Catalog,
-                    session.Identity.EffectiveMode, conforming,
-                    routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
-                largeObjectControl = bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
-                checkCancellation();
-                if (operation == Operation.Prepare)
-                {
-                    command.Prepared = null;
-                    var prepared = await queries.PrepareAsync(bindings.Sql, session.Catalog,
-                        bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, checkMode).ConfigureAwait(false);
-                    connection.ObserveTransaction(this, session, generation, KingbaseTransactionOperation.None, true,
-                        queries.TransactionStatus, false);
-                    checkMode(); checkCancellation();
-                    lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; }
-                    continue;
-                }
-                var statement = command.Prepared;
+                string? lexicalStatus = null;
+                PgParameterBindings bindings = null!;
+                IReadOnlyList<PgTextResult> results = Array.Empty<PgTextResult>();
                 IReadOnlyList<PgTextResult>? metadataBefore = null;
-                if ((behavior & CommandBehavior.KeyInfo) != 0)
+                var preparedItem = false;
+                var retried = false;
+                while (true)
                 {
-                    var discovery = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
-                    metadataBefore = await EnrichMetadataAsync(connection, session, generation, discovery, bindings.Sql, token, checkMode).ConfigureAwait(false);
+                    queries.Parameters.TryGetValue("standard_conforming_strings", out lexicalStatus);
+                    bool? conforming = lexicalStatus switch { "on" => true, "off" => false, _ => null };
+                    var routine = command.CommandType == CommandType.StoredProcedure;
+                    var commandText = command.CommandType switch
+                    {
+                        CommandType.StoredProcedure => RoutineSql(command.CommandText, command.Parameters, command.ProcedureCall),
+                        CommandType.TableDirect => TableSql(command.CommandText, command.Parameters),
+                        _ => command.CommandText
+                    };
+                    bindings = PgParameterBindings.Create(commandText, command.Parameters, session.Catalog,
+                        session.Identity.EffectiveMode, conforming,
+                        routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
+                    largeObjectControl = bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
                     checkCancellation();
+                    if (operation == Operation.Prepare)
+                    {
+                        command.Prepared = null;
+                        var prepared = await queries.PrepareAsync(bindings.Sql, session.Catalog,
+                            bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, checkMode).ConfigureAwait(false);
+                        connection.ObserveTransaction(this, session, generation, KingbaseTransactionOperation.None, true,
+                            queries.TransactionStatus, false);
+                        checkMode(); checkCancellation();
+                        lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; }
+                        preparedItem = true;
+                        break;
+                    }
+                    try
+                    {
+                        var statement = command.Prepared;
+                        metadataBefore = null;
+                        if ((behavior & CommandBehavior.KeyInfo) != 0)
+                        {
+                            var discovery = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
+                            metadataBefore = await EnrichMetadataAsync(connection, session, generation, discovery, bindings.Sql, token, checkMode).ConfigureAwait(false);
+                            checkCancellation();
+                        }
+                        var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, queries) &&
+                            command.PreparedGeneration == generation && statement.Sql == bindings.Sql && statement.LexicalStatus == lexicalStatus &&
+                            statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
+                        originalStarted = true;
+                        writes = queries.ExecutionWriteAttempts;
+                        if (schemaOnly)
+                            results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
+                        else if (usePrepared)
+                            results = await queries.ExecutePreparedAsync(statement!, session.Catalog, bindings.Parameters, token).ConfigureAwait(false);
+                        else
+                        {
+                            command.Prepared = null;
+                            var automatic = await queries.ExecuteAutoPreparedAsync(bindings.Sql, session.Catalog, bindings.Parameters, token, checkMode,
+                                prepared => { lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; } }).ConfigureAwait(false);
+                            results = automatic.Results;
+                        }
+                        break;
+                    }
+                    catch (PgQueryException error) when (!retried && operation == Operation.Execute && routine && !command.ProcedureCall &&
+                        error.ServerError.SqlState == "42809")
+                    {
+                        command.ProcedureCall = true;
+                        command.Prepared = null;
+                        retried = true;
+                    }
                 }
-                var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, queries) &&
-                    command.PreparedGeneration == generation && statement.Sql == bindings.Sql && statement.LexicalStatus == lexicalStatus &&
-                    statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
-                IReadOnlyList<PgTextResult> results;
-                originalStarted = true;
-                writes = queries.ExecutionWriteAttempts;
-                if (schemaOnly)
-                    results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
-                else if (usePrepared)
-                    results = await queries.ExecutePreparedAsync(statement!, session.Catalog, bindings.Parameters, token).ConfigureAwait(false);
-                else
-                {
-                    command.Prepared = null;
-                    var automatic = await queries.ExecuteAutoPreparedAsync(bindings.Sql, session.Catalog, bindings.Parameters, token, checkMode,
-                        prepared => { lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; } }).ConfigureAwait(false);
-                    results = automatic.Results;
-                }
+                if (preparedItem) continue;
                 if (command.CommandType == CommandType.StoredProcedure && !schemaOnly)
                     MapRoutineOutputs(results, session.Catalog, command.Parameters);
                 // Acknowledgment remains visible even if local result validation or the following deadline check fails.

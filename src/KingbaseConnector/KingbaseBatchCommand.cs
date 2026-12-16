@@ -19,6 +19,7 @@ public sealed class KingbaseBatchCommand
     internal KingbaseBatchCommandCollection? Owner { get; set; }
     internal PgPreparedStatement? Prepared { get; set; }
     internal long PreparedGeneration { get; set; }
+    internal bool ProcedureCall { get; set; }
     internal bool RequiresPgMetadata { get; set; }
     internal int Affected = -1;
     public KingbaseBatchCommand() { }
@@ -30,7 +31,7 @@ public sealed class KingbaseBatchCommand
         string CommandText
     {
         get => _text;
-        set => Edit(() => { if (_text != (value ?? "")) Prepared = null; _text = value ?? ""; });
+        set => Edit(() => { if (_text != (value ?? "")) { Prepared = null; ProcedureCall = false; } _text = value ?? ""; });
     }
     public
 #if NET6_0_OR_GREATER
@@ -39,7 +40,7 @@ public sealed class KingbaseBatchCommand
         CommandType CommandType
     {
         get => _type;
-        set => Edit(() => { if (!Enum.IsDefined(typeof(CommandType), value)) throw new ArgumentOutOfRangeException(nameof(value)); if (_type != value) Prepared = null; _type = value; });
+        set => Edit(() => { if (!Enum.IsDefined(typeof(CommandType), value)) throw new ArgumentOutOfRangeException(nameof(value)); if (_type != value) { Prepared = null; ProcedureCall = false; } _type = value; });
     }
     public
 #if NET6_0_OR_GREATER
