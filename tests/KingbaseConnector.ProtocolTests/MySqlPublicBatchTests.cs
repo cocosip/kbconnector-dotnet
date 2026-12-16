@@ -106,4 +106,56 @@ public sealed class MySqlPublicBatchTests
         await connection.CloseAsync();
         await peer;
     }
+
+    [Fact]
+    public async Task BatchServerFailureMarksFailedItemAndKeepsConnectionUsable()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+            var update = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("UPDATE t SET x=1", Encoding.UTF8.GetString(update, 1, update.Length - 1));
+            await WritePacketAsync(stream, 1, Ok(2), guard.Token);
+            var insert = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("INSERT bad", Encoding.UTF8.GetString(insert, 1, insert.Length - 1));
+            var error = new byte[] { 0xFF, 0x26, 0x04, (byte)'#' }
+                .Concat(Encoding.ASCII.GetBytes("23000Duplicate entry")).ToArray();
+            await WritePacketAsync(stream, 1, error, guard.Token);
+            var select = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("SELECT 1", Encoding.UTF8.GetString(select, 1, select.Length - 1));
+            await WritePacketAsync(stream, 1, new byte[] { 1 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("v", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Eof(), guard.Token);
+            await WritePacketAsync(stream, 4, Row("1"), guard.Token);
+            await WritePacketAsync(stream, 5, Eof(), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        using var connection = new KingbaseConnection(
+            $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;Pooling=false");
+        await connection.OpenAsync(guard.Token);
+        using var batch = connection.CreateBatch();
+        batch.BatchCommands.Add(new KingbaseBatchCommand("UPDATE t SET x=1"));
+        batch.BatchCommands.Add(new KingbaseBatchCommand("INSERT bad"));
+        var error = await Assert.ThrowsAsync<KingbaseException>(() => batch.ExecuteReaderAsync(guard.Token));
+        Assert.Equal("23000", error.SqlState);
+        Assert.Equal("Duplicate entry", error.MessageText);
+        Assert.Equal(1, batch.FailedCommandIndex);
+        Assert.Equal(2, batch.BatchCommands[0].Affected);
+        Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[0].ExecutionStatus);
+        Assert.Equal(-1, batch.BatchCommands[1].Affected);
+        Assert.Equal(KingbaseBatchCommandStatus.Failed, batch.BatchCommands[1].ExecutionStatus);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        using var next = connection.CreateCommand();
+        next.CommandText = "SELECT 1";
+        Assert.Equal(1, Convert.ToInt32(await next.ExecuteScalarAsync(guard.Token)));
+        await connection.CloseAsync();
+        await peer;
+    }
 }
