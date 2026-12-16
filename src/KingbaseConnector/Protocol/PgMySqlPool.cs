@@ -8,6 +8,8 @@ internal sealed class PgMySqlPool
     {
         internal readonly long Generation = generation;
         internal readonly PgMySqlSession Session = session;
+        internal readonly long Created = Stopwatch.GetTimestamp();
+        internal long IdleSince = Stopwatch.GetTimestamp();
     }
 
     internal sealed class Lease(PgMySqlPool pool, Entry entry)
@@ -22,6 +24,8 @@ internal sealed class PgMySqlPool
     readonly SemaphoreSlim _slots;
     readonly Stack<Entry> _idle = new();
     readonly int _timeout;
+    readonly int _idleLifetime;
+    readonly int _lifetime;
     readonly string _configuration;
     readonly KingbasePasswordProvider? _passwordProvider;
     long _generation;
@@ -33,6 +37,8 @@ internal sealed class PgMySqlPool
         _passwordProvider = passwordProvider;
         _slots = new SemaphoreSlim(settings.MaxPoolSize, settings.MaxPoolSize);
         _timeout = settings.Timeout;
+        _idleLifetime = settings.ConnectionIdleLifetime;
+        _lifetime = settings.ConnectionLifetime;
     }
 
     internal async Task<Lease> RentAsync(CancellationToken caller)
@@ -50,7 +56,13 @@ internal sealed class PgMySqlPool
                 lock (_sync)
                 {
                     if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlPool));
-                    if (_idle.Count > 0) entry = _idle.Pop();
+                    while (_idle.Count > 0)
+                    {
+                        var candidate = _idle.Pop();
+                        if (Expired(candidate)) { candidate.Session.Dispose(); continue; }
+                        entry = candidate;
+                        break;
+                    }
                 }
                 if (entry is not null)
                 {
@@ -103,7 +115,11 @@ internal sealed class PgMySqlPool
         lock (_sync)
         {
             if (_disposed || !canReset || entry.Generation != _generation || !entry.Session.IsUsable) dispose = true;
-            else _idle.Push(entry);
+            else
+            {
+                entry.IdleSince = Stopwatch.GetTimestamp();
+                _idle.Push(entry);
+            }
         }
         if (dispose) entry.Session.Dispose();
         _slots.Release();
@@ -126,6 +142,13 @@ internal sealed class PgMySqlPool
     {
         lock (_sync) _disposed = true;
         Clear();
+    }
+
+    bool Expired(Entry entry)
+    {
+        var now = Stopwatch.GetTimestamp();
+        if (_idleLifetime > 0 && (double)(now - entry.IdleSince) / Stopwatch.Frequency >= _idleLifetime) return true;
+        return _lifetime > 0 && (double)(now - entry.Created) / Stopwatch.Frequency >= _lifetime;
     }
 }
 
