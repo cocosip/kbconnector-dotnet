@@ -116,6 +116,8 @@ public sealed class KeepAliveLiveTests
             var pair = option.Split('=', 2);
             builder[pair[0]] = pair[1];
         }
+        // Keep this test's pool key private from other parallel LIVE tests using the same profile.
+        builder.ApplicationName = "kb_keepalive_" + Guid.NewGuid().ToString("N");
         return builder.ConnectionString;
     }
 
