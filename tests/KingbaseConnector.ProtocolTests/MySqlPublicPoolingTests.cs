@@ -240,4 +240,27 @@ public sealed class MySqlPublicPoolingTests
         }
         await peer;
     }
+
+    [Fact]
+    public async Task BackgroundPruningDisposesExpiredIdleSessionBeyondMinimumPoolSize()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var connectionString = ConnectionString(port, idleLifetime: 1) + ";Connection Pruning Interval=1;Minimum Pool Size=0";
+        using var connection = new KingbaseConnection(connectionString);
+        await connection.OpenAsync(guard.Token);
+        await connection.CloseAsync();
+        await peer;
+        KingbaseConnection.ClearPool(connection);
+    }
 }
