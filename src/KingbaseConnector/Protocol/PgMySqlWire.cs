@@ -157,6 +157,7 @@ internal sealed class PgMySqlSession : IDisposable
     { _stream = stream; _packets = packets; _ownsStream = ownsStream; _capabilities = capabilities; _tls = tls; _trust = trust; _serverVersion = serverVersion; }
 
     internal string ServerVersion => _serverVersion;
+    internal bool IsUsable => !_disposed;
 
     internal static async Task<PgMySqlSession> OpenAsync(Stream stream, string username, string database, string password,
         bool ownsStream = false, CancellationToken token = default, KingbaseSslMode sslMode = KingbaseSslMode.Disable,

@@ -56,6 +56,7 @@ public sealed partial class KingbaseConnection
     internal void AbortMySqlExecution(KingbaseCommand command, PgMySqlSession session, long generation)
     {
         ConnectionState previous;
+        PgMySqlPool.Lease? lease;
         var changed = false;
         lock (_sync)
         {
@@ -63,13 +64,18 @@ public sealed partial class KingbaseConnection
             previous = _state;
             _state = ConnectionState.Broken;
             _mySqlSession = null;
+            lease = _mySqlLease; _mySqlLease = null; _mySqlPoolDirty = false;
             _transaction = null;
             _command = null;
             _operationCancel = null;
             Monitor.PulseAll(_sync);
             changed = true;
         }
-        try { session.Dispose(); }
+        try
+        {
+            session.Dispose();
+            lease?.ReturnAsync(canReset: false).GetAwaiter().GetResult();
+        }
         finally
         {
             if (changed)

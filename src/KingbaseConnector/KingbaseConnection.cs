@@ -15,6 +15,8 @@ public sealed partial class KingbaseConnection : DbConnection
     KingbaseConnectionStringBuilder _settings = new();
     PgPhysicalSession? _session;
     PgMySqlSession? _mySqlSession;
+    PgMySqlPool.Lease? _mySqlLease;
+    bool _mySqlPoolDirty;
     PgSessionPool.Lease? _lease;
     TaskCompletionSource<object?>? _closing;
     CancellationTokenSource? _opening;
@@ -40,9 +42,10 @@ public sealed partial class KingbaseConnection : DbConnection
             pool = connection._lease?.Pool ?? connection._owner?.Pool;
             settings = new KingbaseConnectionStringBuilder(connection._settings.ConnectionString);
         }
+        if (settings.WireProtocol == KingbaseWireProtocol.MySql) { PgMySqlPoolRegistry.Clear(settings); return; }
         if (pool is not null) pool.Clear(); else PgPoolRegistry.Clear(settings);
     }
-    public static void ClearAllPools() => PgPoolRegistry.ClearAll();
+    public static void ClearAllPools() { PgPoolRegistry.ClearAll(); PgMySqlPoolRegistry.ClearAll(); }
     internal KingbaseConnection(string connectionString, KingbaseDataSource owner)
     {
         _settings = new KingbaseConnectionStringBuilder(connectionString);
@@ -187,23 +190,30 @@ public sealed partial class KingbaseConnection : DbConnection
             if (_state != ConnectionState.Closed) throw new InvalidOperationException("The Kingbase connection is not closed.");
             snapshot = new KingbaseConnectionStringBuilder(_settings.ConnectionString);
             snapshot.Validate();
-            if (snapshot.Pooling) throw new NotSupportedException("Connection pooling is not implemented for the native MySQL wire backend.");
             if (_owner is not null) throw new NotSupportedException("KingbaseDataSource is not implemented for the native MySQL wire backend.");
             _opening = opening;
             _generation++;
             _state = ConnectionState.Connecting;
         }
         PgMySqlSession? session = null;
+        PgMySqlPool.Lease? mySqlLease = null;
         try
         {
             Notify(ConnectionState.Closed, ConnectionState.Connecting);
-            session = await PgMySqlConnector.OpenAsync(snapshot.ConnectionString, opening.Token, _owner?.PasswordProvider).ConfigureAwait(false);
+            if (snapshot.Pooling)
+            {
+                mySqlLease = await PgMySqlPoolRegistry.RentAsync(snapshot, opening.Token).ConfigureAwait(false);
+                session = mySqlLease.Session;
+            }
+            else session = await PgMySqlConnector.OpenAsync(snapshot.ConnectionString, opening.Token, _owner?.PasswordProvider).ConfigureAwait(false);
             lock (_sync)
             {
                 opening.Token.ThrowIfCancellationRequested();
                 if (!ReferenceEquals(_opening, opening) || _state != ConnectionState.Connecting)
                     throw new OperationCanceledException("Kingbase opening was closed.", opening.Token);
                 _mySqlSession = session;
+                _mySqlLease = mySqlLease; mySqlLease = null;
+                _mySqlPoolDirty = false;
                 session = null;
                 _state = ConnectionState.Open;
                 _opened = true;
@@ -219,7 +229,11 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         finally
         {
-            session?.Dispose();
+            if (session is not null)
+            {
+                if (mySqlLease is not null) await mySqlLease.ReturnAsync(canReset: false).ConfigureAwait(false);
+                else session.Dispose();
+            }
             lock (_sync) { if (ReferenceEquals(_opening, opening)) _opening = null; }
         }
     }
@@ -234,6 +248,8 @@ public sealed partial class KingbaseConnection : DbConnection
     {
         PgPhysicalSession? physical;
         PgMySqlSession? mySql;
+        PgMySqlPool.Lease? mySqlLease;
+        bool mySqlPoolDirty;
         PgSessionPool.Lease? lease;
         CancellationTokenSource? opening;
         CancellationTokenSource? operationCancel;
@@ -269,6 +285,8 @@ public sealed partial class KingbaseConnection : DbConnection
             previous = _state;
             physical = _session; _session = null;
             mySql = _mySqlSession; _mySqlSession = null;
+            mySqlLease = _mySqlLease; _mySqlLease = null;
+            mySqlPoolDirty = _mySqlPoolDirty; _mySqlPoolDirty = false;
             if (physical is { IsUsable: true }) { physical.Queries.NotificationHandler = null; physical.Queries.NoticeHandler = null; }
             _callbackFailure = null;
             lease = _lease; _lease = null;
@@ -312,7 +330,8 @@ public sealed partial class KingbaseConnection : DbConnection
             {
                 if (lease is not null) await lease.ReturnAsync(reusable).ConfigureAwait(false);
                 else physical?.Dispose();
-                mySql?.Dispose();
+                if (mySqlLease is not null) await mySqlLease.ReturnAsync(reusable && !mySqlPoolDirty && mySql?.IsUsable == true).ConfigureAwait(false);
+                else mySql?.Dispose();
             }
             catch (Exception error) { failure ??= error; }
             lock (_sync) { if (ReferenceEquals(_closing, completion)) _closing = null; }
@@ -368,6 +387,7 @@ public sealed partial class KingbaseConnection : DbConnection
                 var settings = new KingbaseConnectionStringBuilder(_settings.ConnectionString) { Database = databaseName };
                 settings.Validate();
                 _settings = settings;
+                _mySqlPoolDirty = true;
             }
         }
     }

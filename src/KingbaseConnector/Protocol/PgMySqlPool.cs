@@ -1,0 +1,152 @@
+using System.Diagnostics;
+namespace KingbaseConnector.Protocol;
+
+/// <summary>Small native MySQL session pool: bounded concurrent leases, reuse validation and clear semantics.</summary>
+internal sealed class PgMySqlPool
+{
+    internal sealed class Entry(long generation, PgMySqlSession session)
+    {
+        internal readonly long Generation = generation;
+        internal readonly PgMySqlSession Session = session;
+    }
+
+    internal sealed class Lease(PgMySqlPool pool, Entry entry)
+    {
+        int _returned;
+        internal PgMySqlSession Session => Volatile.Read(ref _returned) == 0 ? entry.Session : throw new ObjectDisposedException(nameof(Lease));
+        internal Task ReturnAsync(bool canReset) => Interlocked.Exchange(ref _returned, 1) == 0 ? pool.ReturnAsync(entry, canReset) : Task.CompletedTask;
+    }
+
+    readonly object _sync = new();
+    readonly SemaphoreSlim _slots;
+    readonly Stack<Entry> _idle = new();
+    readonly int _timeout;
+    readonly string _configuration;
+    long _generation;
+
+    internal PgMySqlPool(KingbaseConnectionStringBuilder settings)
+    {
+        _configuration = settings.ConnectionString;
+        _slots = new SemaphoreSlim(settings.MaxPoolSize, settings.MaxPoolSize);
+        _timeout = settings.Timeout;
+    }
+
+    internal async Task<Lease> RentAsync(CancellationToken caller)
+    {
+        var timeout = _timeout <= 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(_timeout);
+        if (!await _slots.WaitAsync(timeout, caller).ConfigureAwait(false))
+            throw new TimeoutException("The Kingbase pool wait timed out.");
+        var slotHeld = true;
+        try
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                Entry? entry = null;
+                lock (_sync)
+                {
+                    if (_idle.Count > 0) entry = _idle.Pop();
+                }
+                if (entry is not null)
+                {
+                    try { await ValidateAsync(entry.Session, caller).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (caller.IsCancellationRequested) { entry.Session.Dispose(); throw; }
+                    catch { entry.Session.Dispose(); continue; }
+                    slotHeld = false;
+                    return new Lease(this, entry);
+                }
+                var remaining = _timeout <= 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(_timeout) - elapsed.Elapsed;
+                if (_timeout > 0 && remaining <= TimeSpan.Zero) throw new TimeoutException("The Kingbase pooled opening timed out.");
+                using var openDeadline = new CancellationTokenSource(remaining);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, openDeadline.Token);
+                PgMySqlSession session;
+                try { session = await PgMySqlConnector.OpenAsync(_configuration, linked.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (openDeadline.IsCancellationRequested && !caller.IsCancellationRequested)
+                { throw new TimeoutException("The Kingbase pooled opening timed out."); }
+                if (_timeout > 0 && elapsed.Elapsed >= TimeSpan.FromSeconds(_timeout))
+                {
+                    session.Dispose();
+                    throw new TimeoutException("The Kingbase pooled opening timed out.");
+                }
+                lock (_sync)
+                {
+                    entry = new Entry(_generation, session);
+                }
+                slotHeld = false;
+                return new Lease(this, entry);
+            }
+        }
+        finally
+        {
+            if (slotHeld) _slots.Release();
+        }
+    }
+
+    static async Task ValidateAsync(PgMySqlSession session, CancellationToken token)
+    {
+        if (!session.IsUsable) throw new IOException("The idle MySQL session is no longer usable.");
+        var results = await session.QueryManyAsync("SELECT 1", token).ConfigureAwait(false);
+        if (results.Count != 1 || results[0].Columns.Count != 1 || results[0].RawRows.Count == 0 ||
+            results[0].RawRows[0].Length != 1 || results[0].RawRows[0][0] is not { Length: 1 } value || value[0] != (byte)'1')
+            throw new IOException("Invalid idle MySQL session validation.");
+    }
+
+    async Task ReturnAsync(Entry entry, bool canReset)
+    {
+        var dispose = false;
+        lock (_sync)
+        {
+            if (!canReset || entry.Generation != _generation || !entry.Session.IsUsable) dispose = true;
+            else _idle.Push(entry);
+        }
+        if (dispose) entry.Session.Dispose();
+        _slots.Release();
+        await Task.CompletedTask;
+    }
+
+    internal void Clear()
+    {
+        List<Entry> idle;
+        lock (_sync)
+        {
+            _generation++;
+            idle = new List<Entry>(_idle);
+            _idle.Clear();
+        }
+        foreach (var entry in idle) entry.Session.Dispose();
+    }
+}
+
+internal static class PgMySqlPoolRegistry
+{
+    static readonly object Sync = new();
+    static readonly Dictionary<string, PgMySqlPool> Pools = new(StringComparer.Ordinal);
+
+    internal static Task<PgMySqlPool.Lease> RentAsync(KingbaseConnectionStringBuilder settings, CancellationToken token)
+    {
+        lock (Sync)
+        {
+            var key = settings.GetPoolKey();
+            if (!Pools.TryGetValue(key, out var pool))
+            {
+                pool = new PgMySqlPool(settings);
+                Pools.Add(key, pool);
+            }
+            return pool.RentAsync(token);
+        }
+    }
+
+    internal static void Clear(KingbaseConnectionStringBuilder settings)
+    {
+        PgMySqlPool? pool;
+        lock (Sync) Pools.TryGetValue(settings.GetPoolKey(), out pool);
+        pool?.Clear();
+    }
+
+    internal static void ClearAll()
+    {
+        PgMySqlPool[] pools;
+        lock (Sync) pools = Pools.Values.ToArray();
+        foreach (var pool in pools) pool.Clear();
+    }
+}
