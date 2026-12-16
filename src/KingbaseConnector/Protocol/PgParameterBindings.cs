@@ -158,10 +158,11 @@ internal sealed class PgParameterBindings
         var native = provider is KingbaseDbType.UnsignedInteger or KingbaseDbType.UnsignedBigint or KingbaseDbType.VarcharByte or
             KingbaseDbType.CharByte or KingbaseDbType.NChar or KingbaseDbType.NVarchar or KingbaseDbType.SqlServerBit or
             KingbaseDbType.Binary or KingbaseDbType.VarBinary or KingbaseDbType.SqlServerMoney or KingbaseDbType.SqlServerUniqueIdentifier;
+        var network = provider is KingbaseDbType.Inet or KingbaseDbType.Cidr or KingbaseDbType.MacAddr or KingbaseDbType.MacAddr8;
         if (provider == KingbaseDbType.SqlServerBit) name = "bit";
         // A catalogued row that still carries the placeholder text codec has no proven native contract.
         return catalog.ByName.TryGetValue((native ? "sys." : "pg_catalog.") + name, out var type) &&
-            type.CodecName != PgTextCodecs.PlaceholderText
+            (type.CodecName != PgTextCodecs.PlaceholderText || network)
             ? type
             : throw KingbaseParameterTypes.Unsupported();
     }

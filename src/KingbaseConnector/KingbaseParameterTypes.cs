@@ -20,6 +20,8 @@ internal static class KingbaseParameterTypes
         KingbaseTimeTz => KingbaseDbType.TimeTz,
         KingbaseTimestamp => KingbaseDbType.Timestamp,
         KingbaseInterval or TimeSpan => KingbaseDbType.Interval,
+        KingbaseInet => KingbaseDbType.Inet,
+        KingbaseMacAddress mac => mac.IsEightByte ? KingbaseDbType.MacAddr8 : KingbaseDbType.MacAddr,
         KingbaseTimestampTz or DateTimeOffset => KingbaseDbType.TimestampTz,
         DateTime date when date.Kind == DateTimeKind.Unspecified => KingbaseDbType.Timestamp,
         DateTime date when date.Kind == DateTimeKind.Utc => KingbaseDbType.TimestampTz,
@@ -51,6 +53,8 @@ internal static class KingbaseParameterTypes
         KingbaseDbType.Blob => "blob", KingbaseDbType.Clob => "clob", KingbaseDbType.NClob => "nclob",
         KingbaseDbType.Binary => "binary", KingbaseDbType.VarBinary => "varbinary", KingbaseDbType.Money => "money", KingbaseDbType.SqlServerMoney => "money",
         KingbaseDbType.SqlServerUniqueIdentifier => "uniqueidentifier",
+        KingbaseDbType.Inet => "inet", KingbaseDbType.Cidr => "cidr",
+        KingbaseDbType.MacAddr => "macaddr", KingbaseDbType.MacAddr8 => "macaddr8",
         KingbaseDbType.SignedTinyint => "tinyint", KingbaseDbType.UnsignedTinyint => "tinyint_unsigned",
         KingbaseDbType.UnsignedInteger => "uint4", KingbaseDbType.UnsignedBigint => "uint8", KingbaseDbType.Int128 => "int16",
         KingbaseDbType.VarcharByte => "varcharbyte", KingbaseDbType.CharByte => "bpcharbyte", KingbaseDbType.NChar => "nchar",
@@ -70,6 +74,7 @@ internal static class KingbaseParameterTypes
         KingbaseDbType.Double => DbType.Double, KingbaseDbType.Numeric => DbType.Decimal, KingbaseDbType.Bytea => DbType.Binary,
         KingbaseDbType.Binary or KingbaseDbType.VarBinary => DbType.Binary,
         KingbaseDbType.Money or KingbaseDbType.SqlServerMoney => DbType.Decimal,
+        KingbaseDbType.Inet or KingbaseDbType.Cidr or KingbaseDbType.MacAddr or KingbaseDbType.MacAddr8 => DbType.String,
         KingbaseDbType.Uuid or KingbaseDbType.SqlServerUniqueIdentifier => DbType.Guid,
         KingbaseDbType.Char => DbType.StringFixedLength, KingbaseDbType.Date => DbType.Date,
         KingbaseDbType.Time or KingbaseDbType.TimeTz => DbType.Time,
@@ -106,7 +111,8 @@ internal static class KingbaseParameterTypes
     internal static bool Compatible(DbType constraint, KingbaseDbType selected) => constraint switch
     {
         DbType.String => selected is KingbaseDbType.Text or KingbaseDbType.Varchar or KingbaseDbType.Char or KingbaseDbType.Json or KingbaseDbType.Jsonb or KingbaseDbType.Xml or
-            KingbaseDbType.VarcharByte or KingbaseDbType.CharByte or KingbaseDbType.NChar or KingbaseDbType.NVarchar or KingbaseDbType.Clob or KingbaseDbType.NClob,
+            KingbaseDbType.VarcharByte or KingbaseDbType.CharByte or KingbaseDbType.NChar or KingbaseDbType.NVarchar or KingbaseDbType.Clob or KingbaseDbType.NClob or
+            KingbaseDbType.Inet or KingbaseDbType.Cidr or KingbaseDbType.MacAddr or KingbaseDbType.MacAddr8,
         DbType.Binary => selected is KingbaseDbType.Bytea or KingbaseDbType.Blob or KingbaseDbType.Binary or KingbaseDbType.VarBinary,
         DbType.StringFixedLength => selected is KingbaseDbType.Char or KingbaseDbType.CharByte or KingbaseDbType.NChar,
         DbType.SByte => selected is KingbaseDbType.SignedTinyint or KingbaseDbType.Smallint,

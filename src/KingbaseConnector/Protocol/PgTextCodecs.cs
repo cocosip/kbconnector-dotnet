@@ -215,6 +215,22 @@ internal sealed class PgTextCodecs
 #endif
             _ => throw new InvalidCastException("PG DATE input requires an exact calendar date value.")
         };
+        if (value is KingbaseInet inet)
+        {
+            var type = _catalog.ByOid[oid];
+            if (type.Namespace != "pg_catalog" || type.Name is not ("inet" or "cidr"))
+                throw new InvalidCastException("KingbaseInet input requires an inet or cidr parameter type.");
+            ValidateText(inet.Text);
+            return inet.Text;
+        }
+        if (value is KingbaseMacAddress mac)
+        {
+            var type = _catalog.ByOid[oid];
+            if (type.Namespace != "pg_catalog" || type.Name is not ("macaddr" or "macaddr8"))
+                throw new InvalidCastException("KingbaseMacAddress input requires a macaddr or macaddr8 parameter type.");
+            ValidateText(mac.Text);
+            return mac.Text;
+        }
         if (value.GetType() != clrType) throw new InvalidCastException("PG scalar input requires its exact mapped CLR type.");
         var text = name switch
         {
