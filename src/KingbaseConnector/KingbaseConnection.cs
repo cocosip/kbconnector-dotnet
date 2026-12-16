@@ -210,11 +210,11 @@ public sealed partial class KingbaseConnection : DbConnection
             }
             Notify(ConnectionState.Connecting, ConnectionState.Open);
         }
-        catch (Exception)
+        catch (Exception error)
         {
             try { await CloseCoreAsync(disposing: false, failedOpening: opening).ConfigureAwait(false); } catch { }
             cancellationToken.ThrowIfCancellationRequested();
-            throw;
+            throw error is PgMySqlException mysql ? mysql.ToPublicException() : error;
         }
         finally
         {

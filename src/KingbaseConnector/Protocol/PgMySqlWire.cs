@@ -130,6 +130,14 @@ internal sealed class PgMySqlException : Exception
     { Number = number; SqlState = sqlState; }
     internal int Number { get; }
     internal string SqlState { get; }
+    internal KingbaseException ToPublicException()
+    {
+        var state = SqlState.Length == 5 ? SqlState : "HY000";
+        return new KingbaseException(new PgServerError(new Dictionary<byte, string>
+        {
+            [(byte)'C'] = state, [(byte)'M'] = Message, [(byte)'S'] = "ERROR", [(byte)'V'] = "ERROR"
+        }));
+    }
 }
 
 /// <summary>Minimal native MySQL wire session: handshake/auth and COM_QUERY text results over an already opened stream.</summary>

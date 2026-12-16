@@ -66,6 +66,10 @@ public sealed partial class KingbaseCommand
             if (session is not null) connection.AbortMySqlExecution(this, session, generation);
             throw;
         }
+        catch (PgMySqlException error)
+        {
+            throw error.ToPublicException();
+        }
         finally
         {
             stop.Cancel();
