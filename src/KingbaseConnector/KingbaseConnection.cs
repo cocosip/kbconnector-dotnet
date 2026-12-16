@@ -95,10 +95,20 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         PgPhysicalSession? physical = null;
         PgSessionPool.Lease? lease = null;
+        SystemTransactionEnlistment? claimedEnlistment = null;
+        PendingEnlisted? claimedPending = null;
+        System.Transactions.Transaction? ambient = System.Transactions.Transaction.Current;
         try
         {
             Notify(ConnectionState.Closed, ConnectionState.Connecting);
-            if (snapshot.Pooling)
+            if (ambient is not null)
+                claimedEnlistment = TryClaimPendingEnlisted(this, ambient, snapshot.GetPoolKey(), out claimedPending);
+            if (claimedPending is not null)
+            {
+                physical = claimedPending.Session;
+                lease = claimedPending.Lease;
+            }
+            else if (snapshot.Pooling)
             {
                 lease = await (_owner?.Pool is { } pool ? pool.RentAsync(opening.Token) : PgPoolRegistry.RentAsync(snapshot, opening.Token)).ConfigureAwait(false);
                 physical = lease.Session;
@@ -107,10 +117,12 @@ public sealed partial class KingbaseConnection : DbConnection
             if (!physical.Queries.Parameters.TryGetValue("client_encoding", out var encoding) || encoding != "UTF8")
                 throw new NotSupportedException("The Kingbase session no longer reports UTF8 encoding.");
             if (_owner is null) Publish(); else _owner.PublishOpen(Publish);
+            if (claimedPending is not null && claimedEnlistment is not null)
+                AttachClaimedEnlisted(ambient!, claimedEnlistment, claimedPending);
             Notify(ConnectionState.Connecting, ConnectionState.Open);
             KingbaseConnectorEventSource.Log.ConnectionOpened(_id, _session!.Identity.EffectiveMode.ToString(), _lease is not null);
             // An ambient TransactionScope owns one local transaction from Open until the scope completes.
-            if (System.Transactions.Transaction.Current is { } ambient) EnlistTransaction(ambient);
+            if (claimedEnlistment is null && System.Transactions.Transaction.Current is { } current) EnlistTransaction(current);
             if (snapshot.KeepAlive > 0) StartIdleKeepAlive(snapshot.KeepAlive);
 
             void Publish()
@@ -130,6 +142,11 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         catch (Exception error)
         {
+            if (claimedPending is not null && claimedEnlistment is not null && physical is not null &&
+                claimedEnlistment.TryRestore(claimedPending))
+            {
+                physical = null; lease = null; claimedPending = null; claimedEnlistment = null;
+            }
             try { await CloseCoreAsync(disposing: false, failedOpening: opening).ConfigureAwait(false); } catch { }
             cancellationToken.ThrowIfCancellationRequested();
             _owner?.EnsureAvailable();

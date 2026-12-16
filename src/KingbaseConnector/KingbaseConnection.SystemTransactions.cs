@@ -1,4 +1,5 @@
 using System.Data;
+using System.Runtime.CompilerServices;
 using System.Transactions;
 using KingbaseConnector.Protocol;
 using DataIsolation = System.Data.IsolationLevel;
@@ -75,8 +76,9 @@ public sealed partial class KingbaseConnection
         if (_systemEnlistment is not { } enlistment || _systemTransaction?.TransactionInformation.Status != TransactionStatus.Active ||
             _transaction is null || _session is not { IsUsable: true } || _command is not null || _reader is not null || _reloading)
             return false;
-        var candidate = new PendingEnlisted(_session, _lease);
+        var candidate = new PendingEnlisted(_session, _lease, _settings.GetPoolKey(), _transaction.IsolationLevel);
         if (!enlistment.TryDetach(candidate)) return false;
+        PendingEnlistments.GetValue(_systemTransaction!, _ => new DetachedEnlistments()).Add(enlistment);
         pending = candidate;
         _session = null; _lease = null; _transaction = null;
         _systemTransaction = null; _systemEnlistment = null;
@@ -153,23 +155,69 @@ public sealed partial class KingbaseConnection
         if (pending is not null) ReleasePending(pending, false);
     }
 
+    static SystemTransactionEnlistment? TryClaimPendingEnlisted(KingbaseConnection connection, Transaction transaction, string key, out PendingEnlisted? pending)
+    {
+        pending = null;
+        return PendingEnlistments.TryGetValue(transaction, out var list) ? list.Claim(connection, key, out pending) : null;
+    }
+
+    void AttachClaimedEnlisted(Transaction transaction, SystemTransactionEnlistment enlistment, PendingEnlisted pending)
+    {
+        var local = new KingbaseTransaction(this, pending.Isolation);
+        local.Start(pending.Isolation switch
+        {
+            DataIsolation.RepeatableRead => "REPEATABLE READ",
+            DataIsolation.Serializable => "SERIALIZABLE",
+            _ => "READ COMMITTED"
+        }, false);
+        lock (_sync)
+        {
+            _transaction = local;
+            _systemTransaction = transaction;
+            _systemEnlistment = enlistment;
+        }
+    }
+
+    static readonly ConditionalWeakTable<Transaction, DetachedEnlistments> PendingEnlistments = new();
+
+    sealed class DetachedEnlistments
+    {
+        readonly List<SystemTransactionEnlistment> _items = new();
+        internal void Add(SystemTransactionEnlistment enlistment)
+        {
+            lock (_items) if (!_items.Contains(enlistment)) _items.Add(enlistment);
+        }
+        internal SystemTransactionEnlistment? Claim(KingbaseConnection connection, string key, out PendingEnlisted? pending)
+        {
+            pending = null;
+            lock (_items)
+            {
+                foreach (var enlistment in _items)
+                    if (enlistment.TryClaim(connection, key, out pending)) return enlistment;
+            }
+            return null;
+        }
+    }
+
     static void ReleasePending(PendingEnlisted pending, bool reusable)
     {
         if (pending.Lease is not null) pending.Lease.ReturnAsync(reusable && pending.Session.IsUsable).GetAwaiter().GetResult();
         else pending.Session.Dispose();
     }
 
-    sealed class PendingEnlisted(PgPhysicalSession session, PgSessionPool.Lease? lease)
+    sealed class PendingEnlisted(PgPhysicalSession session, PgSessionPool.Lease? lease, string key, DataIsolation isolation)
     {
         internal PgPhysicalSession Session { get; } = session;
         internal PgSessionPool.Lease? Lease { get; } = lease;
+        internal string Key { get; } = key;
+        internal DataIsolation Isolation { get; } = isolation;
     }
 
     sealed class SystemTransactionEnlistment(KingbaseConnection connection) : ISinglePhaseNotification
     {
         // 0 attached, 1 detached (a closed connection left its physical transaction pending), 2 taken, 3 failed
         readonly object _gate = new();
-        readonly KingbaseConnection _connection = connection;
+        KingbaseConnection _connection = connection;
         int _state;
         PendingEnlisted? _pending;
 
@@ -180,6 +228,29 @@ public sealed partial class KingbaseConnection
                 if (_state != 0) return false;
                 _state = 1;
                 _pending = pending;
+                return true;
+            }
+        }
+        internal bool TryClaim(KingbaseConnection connection, string key, out PendingEnlisted? pending)
+        {
+            lock (_gate)
+            {
+                pending = null;
+                if (_state != 1 || _pending is null || !string.Equals(_pending.Key, key, StringComparison.Ordinal)) return false;
+                pending = _pending;
+                _pending = null;
+                _connection = connection;
+                _state = 0;
+                return true;
+            }
+        }
+        internal bool TryRestore(PendingEnlisted pending)
+        {
+            lock (_gate)
+            {
+                if (_state != 0 || _pending is not null) return false;
+                _pending = pending;
+                _state = 1;
                 return true;
             }
         }
