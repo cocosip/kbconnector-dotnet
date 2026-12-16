@@ -100,11 +100,39 @@ public sealed class StoredProcedureTests
     }
 
     [Fact]
-    public async Task TableDirectRemainsUnsupported()
+    public async Task TableDirectQuotesItsNameAndReturnsTheTableRows()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            var frames = await ReadExtended(stream, guard.Token);
+            Assert.Contains("SELECT * FROM \"pg_temp\".\"Items\"\"x\"\0", Encoding.UTF8.GetString(frames[0]), StringComparison.Ordinal);
+            await stream.WriteAsync(Value("42"), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("pg_temp.Items\"x", connection) { CommandType = CommandType.TableDirect };
+        Assert.Equal(42, await command.ExecuteScalarAsync(guard.Token));
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task TableDirectRejectsParametersAndNamesWithMoreThanTwoParts()
     {
         using var connection = new KingbaseConnection("Host=localhost;Database=test;Username=test");
-        using var command = new KingbaseCommand("any_table", connection) { CommandType = CommandType.TableDirect };
-        await Assert.ThrowsAsync<NotSupportedException>(() => command.ExecuteNonQueryAsync());
+        using var parameter = new KingbaseCommand("pg_temp.items", connection) { CommandType = CommandType.TableDirect };
+        parameter.Parameters.AddWithValue("p", 1);
+        await Assert.ThrowsAsync<NotSupportedException>(() => parameter.ExecuteScalarAsync());
+        foreach (var name in new[] { "a.b.c", ".items", "pg_temp.", "pg_temp . items" })
+        {
+            using var invalid = new KingbaseCommand(name, connection) { CommandType = CommandType.TableDirect };
+            await Assert.ThrowsAsync<ArgumentException>(() => invalid.ExecuteScalarAsync());
+        }
+        using var empty = new KingbaseCommand("", connection) { CommandType = CommandType.TableDirect };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => empty.ExecuteScalarAsync());
     }
 
     [Fact]

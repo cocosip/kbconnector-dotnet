@@ -168,9 +168,12 @@ public sealed class PublicExecutionTests
         using var canceled = new CancellationTokenSource(); canceled.Cancel();
         var e = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.ExecuteScalarAsync(canceled.Token));
         Assert.Equal(canceled.Token, e.CancellationToken);
-        command.CommandType = CommandType.TableDirect;
+        // A text command still rejects output directions locally, before any request reaches the wire.
+        command.CommandText = "SELECT :out_value";
+        command.Parameters.Add(new KingbaseParameter { ParameterName = "out_value", Direction = ParameterDirection.Output });
         await Assert.ThrowsAsync<NotSupportedException>(() => command.ExecuteScalarAsync(guard.Token));
-        command.CommandType = CommandType.Text;
+        command.Parameters.Clear();
+        command.CommandText = "SELECT 1";
         Assert.Equal(ConnectionState.Open, connection.State);
         Assert.Equal(1, await command.ExecuteScalarAsync(guard.Token));
         connection.Close(); await peer.WaitAsync(guard.Token);
