@@ -1,5 +1,6 @@
 using System.Data;
 using System.Diagnostics;
+using System.Globalization;
 using KingbaseConnector.Protocol;
 
 namespace KingbaseConnector;
@@ -10,6 +11,9 @@ public sealed partial class KingbaseCommand
     {
         KingbaseConnection connection;
         string text;
+        List<string>? procedurePrelude = null;
+        string? procedureOutputQuery = null;
+        List<KingbaseParameter>? procedureOutputs = null;
         int timeout;
         CancellationTokenSource cancel;
         lock (_sync)
@@ -23,12 +27,12 @@ public sealed partial class KingbaseCommand
                 throw new NotSupportedException("This CommandBehavior is not implemented for the native MySQL wire backend.");
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type is not (CommandType.Text or CommandType.StoredProcedure))
-                throw new NotSupportedException("Only Text and input-only StoredProcedure commands are implemented for the native MySQL wire backend.");
+                throw new NotSupportedException("Only Text and StoredProcedure commands are implemented for the native MySQL wire backend.");
             if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
-            text = _type == CommandType.StoredProcedure
-                ? MySqlProcedureCall(_text, _parameters)
-                : PgMySqlParameterBinder.Bind(_text, _parameters);
+            if (_type == CommandType.StoredProcedure)
+                BuildMySqlProcedurePlan(_text, _parameters, out text, out procedurePrelude, out procedureOutputQuery, out procedureOutputs);
+            else text = PgMySqlParameterBinder.Bind(_text, _parameters);
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             cancel = new CancellationTokenSource();
             _cancel = cancel;
@@ -43,7 +47,17 @@ public sealed partial class KingbaseCommand
         try
         {
             (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
-            var results = await session.QueryManyAsync(text, linked.Token).ConfigureAwait(false);
+            IReadOnlyList<PgMySqlResult> results;
+            if (procedureOutputs is not null)
+            {
+                if (procedurePrelude is not null)
+                    foreach (var setup in procedurePrelude)
+                        _ = await session.QueryManyAsync(setup, linked.Token).ConfigureAwait(false);
+                results = await session.QueryManyAsync(text, linked.Token).ConfigureAwait(false);
+                var outputResults = await session.QueryManyAsync(procedureOutputQuery!, linked.Token).ConfigureAwait(false);
+                MapMySqlProcedureOutputs(outputResults, procedureOutputs);
+            }
+            else results = await session.QueryManyAsync(text, linked.Token).ConfigureAwait(false);
             var adapted = PgMySqlResultAdapter.Adapt(results, behavior);
             connection.CompleteMySqlTransaction(this, session, generation, _transactionOperation);
             return new KingbaseDataReader(adapted, PgTypeCatalog.MySqlText(), behavior,
@@ -83,16 +97,67 @@ public sealed partial class KingbaseCommand
         }
     }
 
-    static string MySqlProcedureCall(string name, KingbaseParameterCollection parameters)
+    static void BuildMySqlProcedurePlan(string name, KingbaseParameterCollection parameters, out string callSql,
+        out List<string>? prelude, out string? outputQuery, out List<KingbaseParameter>? outputs)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new InvalidOperationException("Kingbase CommandText is empty.");
         var arguments = new List<string>();
+        var outputVariables = new List<string>();
+        var outputAliases = new List<string>();
+        prelude = null;
+        outputs = null;
+        outputQuery = null;
+        var index = 0;
         foreach (KingbaseParameter parameter in parameters)
         {
-            if (parameter.Direction != ParameterDirection.Input)
-                throw new NotSupportedException("MySQL stored procedure output, input-output and return-value parameters are not implemented.");
-            arguments.Add(PgMySqlParameterBinder.Format(parameter.Value));
+            var variable = "@kb_param_" + index.ToString(CultureInfo.InvariantCulture);
+            switch (parameter.Direction)
+            {
+                case ParameterDirection.Input:
+                    arguments.Add(PgMySqlParameterBinder.Format(parameter.Value));
+                    break;
+                case ParameterDirection.InputOutput:
+                    (prelude ??= new List<string>()).Add("SET " + variable + " = " + PgMySqlParameterBinder.Format(parameter.Value));
+                    arguments.Add(variable);
+                    outputs ??= new List<KingbaseParameter>();
+                    outputs.Add(parameter);
+                    outputVariables.Add(variable);
+                    outputAliases.Add(MySQLOutputAlias(parameter, index));
+                    break;
+                case ParameterDirection.Output:
+                    arguments.Add(variable);
+                    outputs ??= new List<KingbaseParameter>();
+                    outputs.Add(parameter);
+                    outputVariables.Add(variable);
+                    outputAliases.Add(MySQLOutputAlias(parameter, index));
+                    break;
+                default:
+                    throw new NotSupportedException("MySQL ReturnValue parameters are not implemented.");
+            }
+            index++;
         }
-        return "CALL " + name.Trim() + "(" + string.Join(", ", arguments) + ")";
+        callSql = "CALL " + name.Trim() + "(" + string.Join(", ", arguments) + ")";
+        if (outputs is not null)
+        {
+            var select = new List<string>(outputVariables.Count);
+            for (var i = 0; i < outputVariables.Count; i++) select.Add(outputVariables[i] + " AS " + outputAliases[i]);
+            outputQuery = "SELECT " + string.Join(", ", select);
+        }
+    }
+
+    static string MySQLOutputAlias(KingbaseParameter parameter, int index)
+    {
+        var name = (parameter.ParameterName ?? "").TrimStart('@', ':');
+        if (name.Length == 0) name = "p" + index.ToString(CultureInfo.InvariantCulture);
+        return "`" + name.Replace("`", "``") + "`";
+    }
+
+    static void MapMySqlProcedureOutputs(IReadOnlyList<PgMySqlResult> results, IReadOnlyList<KingbaseParameter> outputs)
+    {
+        if (results.Count == 0 || results[0].Columns.Count != outputs.Count || results[0].RawRows.Count == 0)
+            throw new InvalidOperationException("The MySQL procedure did not return a row for its output parameters.");
+        var result = results[0];
+        for (var i = 0; i < outputs.Count; i++)
+            outputs[i].Value = result.GetValue(0, i) ?? DBNull.Value;
     }
 }
