@@ -197,6 +197,51 @@ public sealed class PgPhysicalSessionTests
         Assert.False(listener.Pending());
     }
 
+    [Fact]
+    public async Task MultiHostOpenFallsThroughARefusedEndpointToTheNextOne()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var closed = new TcpListener(IPAddress.Loopback, 0); closed.Start();
+        var unusedPort = ((IPEndPoint)closed.LocalEndpoint).Port; closed.Stop();
+        var settings = Settings(listener);
+        settings.Timeout = 5;
+        settings.Host = "127.0.0.1,127.0.0.1";
+        settings["Port"] = unusedPort + "," + ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = ServeSuccessAsync(listener, guard.Token, true, false);
+        using var session = await PgPhysicalSession.OpenAsync(settings.ConnectionString, guard.Token);
+        var results = await session.Queries.ExecuteAsync("SELECT application-text", guard.Token);
+        Assert.Equal("ready", Assert.Single(Assert.Single(results).Rows)[0]);
+        session.Dispose();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task MultiHostPasswordProviderSeesEachEndpointBeingTried()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var closed = new TcpListener(IPAddress.Loopback, 0); closed.Start();
+        var unusedPort = ((IPEndPoint)closed.LocalEndpoint).Port; closed.Stop();
+        var settings = Settings(listener);
+        settings.Remove("Password");
+        settings.Timeout = 5;
+        settings.Host = "127.0.0.1,127.0.0.1";
+        var listenerPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        settings["Port"] = unusedPort + "," + listenerPort;
+        var seen = new List<(string Host, int Port)>();
+        var peer = ServeSuccessAsync(listener, guard.Token, true, false);
+        using var session = await PgPhysicalSession.OpenAsync(settings.ConnectionString, guard.Token, passwordProvider: (context, _) =>
+        {
+            seen.Add((context.Host, context.Port));
+            return Task.FromResult("private-password");
+        });
+        Assert.Equal(new[] { ("127.0.0.1", unusedPort), ("127.0.0.1", listenerPort) }, seen);
+        await session.Queries.ExecuteAsync("SELECT application-text", guard.Token);
+        session.Dispose();
+        await peer.WaitAsync(guard.Token);
+    }
+
     static async Task ServeSuccessAsync(TcpListener listener, CancellationToken token, bool mode, bool optional)
     {
         using var client = await listener.AcceptTcpClientAsync(token);

@@ -5,6 +5,33 @@ namespace KingbaseConnector.UnitTests;
 public class ConnectionStringBuilderTests
 {
     [Fact]
+    public void MultipleHostsAcceptOneSharedPortOrAnAlignedPortList()
+    {
+        var shared = new KingbaseConnectionStringBuilder("Host=one,two;Port=5433;Database=d;Username=u");
+        shared.Validate();
+        Assert.Equal(new[] { ("one", 5433), ("two", 5433) }, shared.Endpoints());
+        Assert.Equal(5433, shared.Port);
+
+        var aligned = new KingbaseConnectionStringBuilder("Host=one, two;Port=5432, 5433;Database=d;Username=u");
+        aligned.Validate();
+        Assert.Equal(new[] { ("one", 5432), ("two", 5433) }, aligned.Endpoints());
+        Assert.Equal(5432, aligned.Port);
+        var copy = new KingbaseConnectionStringBuilder(aligned.ConnectionString);
+        Assert.Equal(aligned.Endpoints(), copy.Endpoints());
+        copy.Validate();
+    }
+
+    [Fact]
+    public void InvalidHostAndPortListsAreRejected()
+    {
+        Assert.Throws<ArgumentException>(() => new KingbaseConnectionStringBuilder("Host=one,,two;Database=d;Username=u").Validate());
+        Assert.Throws<ArgumentException>(() => new KingbaseConnectionStringBuilder("Host=one,two;Port=5432,5433,5434;Database=d;Username=u").Validate());
+        Assert.Throws<ArgumentException>(() => new KingbaseConnectionStringBuilder("Host=one,two;Port=5432,70000;Database=d;Username=u"));
+        Assert.Throws<ArgumentException>(() => new KingbaseConnectionStringBuilder("Host=one,two;Port=0,5433;Database=d;Username=u"));
+        Assert.Throws<ArgumentException>(() => new KingbaseConnectionStringBuilder("Host=one, ;Database=d;Username=u").Validate());
+    }
+
+    [Fact]
     public void AutomaticPreparationSettingsNormalizeAliasesAndPoolIdentity()
     {
         var defaults = new KingbaseConnectionStringBuilder();
