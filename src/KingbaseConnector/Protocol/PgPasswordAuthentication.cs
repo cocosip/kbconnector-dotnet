@@ -8,7 +8,7 @@ internal sealed class PgPasswordAuthentication : IDisposable
     enum State { Initial, AwaitingOk, ScramContinue, ScramFinal, ScramOk, Complete, Failed }
     State _state;
     readonly string? _clientNonce;
-    PgScramSha256? _scram;
+    IPgScram? _scram;
     internal PgPasswordAuthentication(string? clientNonce = null) => _clientNonce = clientNonce;
 
     internal bool IsComplete => _state == State.Complete;
@@ -52,8 +52,8 @@ internal sealed class PgPasswordAuthentication : IDisposable
                     response = Md5Response(username, password, message.Payload);
                     break;
                 case 10:
-                    PgScramSha256.ValidateOffer(message.Payload);
-                    _scram = new PgScramSha256(username, _clientNonce);
+                    var mechanism = PgScramSha256.SelectMechanism(message.Payload);
+                    _scram = mechanism == "SCRAM-SHA-256" ? new PgScramSha256(username, _clientNonce) : new PgScramSm3(username, _clientNonce);
                     var initial = _scram.InitialResponse();
                     _state = State.ScramContinue; return initial;
                 default:

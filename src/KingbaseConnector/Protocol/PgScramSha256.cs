@@ -5,7 +5,7 @@ using System.Text;
 namespace KingbaseConnector.Protocol;
 
 /// <summary>One SCRAM-SHA-256 transcript; its caller owns authentication sequencing and wire disposal.</summary>
-internal sealed class PgScramSha256 : IDisposable
+internal sealed class PgScramSha256 : IPgScram
 {
     const int MaxPayload = 16 * 1024;
     readonly string _nonce;
@@ -26,7 +26,7 @@ internal sealed class PgScramSha256 : IDisposable
         _firstBare = "n=" + username.Replace("=", "=3D").Replace(",", "=2C") + ",r=" + nonce;
     }
 
-    internal static void ValidateOffer(byte[] payload)
+    internal static string SelectMechanism(byte[] payload)
     {
         if (payload.Length < 6 || payload.Length > MaxPayload) throw InvalidExchange();
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -44,10 +44,12 @@ internal sealed class PgScramSha256 : IDisposable
             offset++;
         }
         if (names.Count == 0 || offset != payload.Length - 1 || payload[offset] != 0) throw InvalidExchange();
-        if (!names.Contains("SCRAM-SHA-256")) throw new NotSupportedException("Unsupported PG SASL authentication mechanism.");
+        if (names.Contains("SCRAM-SHA-256")) return "SCRAM-SHA-256";
+        if (names.Contains("SCRAM-SM3")) return "SCRAM-SM3";
+        throw new NotSupportedException("Unsupported PG SASL authentication mechanism.");
     }
 
-    internal byte[] InitialResponse()
+    public byte[] InitialResponse()
     {
         var first = Encode("n,," + _firstBare);
         var mechanism = Encoding.ASCII.GetBytes("SCRAM-SHA-256\0");
@@ -64,7 +66,7 @@ internal sealed class PgScramSha256 : IDisposable
         finally { Clear(first); }
     }
 
-    internal byte[] Continue(byte[] payload, string password, CancellationToken token)
+    public byte[] Continue(byte[] payload, string password, CancellationToken token)
     {
         var text = Decode(payload);
         var attributes = Attributes(text);
@@ -101,7 +103,7 @@ internal sealed class PgScramSha256 : IDisposable
         }
     }
 
-    internal void Verify(byte[] payload)
+    public void Verify(byte[] payload)
     {
         byte[]? actual = null;
         try
