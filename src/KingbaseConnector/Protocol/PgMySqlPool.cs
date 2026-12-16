@@ -26,6 +26,9 @@ internal sealed class PgMySqlPool
     readonly int _timeout;
     readonly int _idleLifetime;
     readonly int _lifetime;
+    readonly int _minimum;
+    readonly int _pruningInterval;
+    readonly System.Threading.Timer? _timer;
     readonly string _configuration;
     readonly KingbasePasswordProvider? _passwordProvider;
     long _generation;
@@ -39,6 +42,15 @@ internal sealed class PgMySqlPool
         _timeout = settings.Timeout;
         _idleLifetime = settings.ConnectionIdleLifetime;
         _lifetime = settings.ConnectionLifetime;
+        _minimum = settings.MinPoolSize;
+        _pruningInterval = settings.ConnectionPruningInterval;
+        var cadence = _idleLifetime > 0 && (_pruningInterval <= 0 || _idleLifetime < _pruningInterval)
+            ? _idleLifetime : _pruningInterval;
+        if (cadence > 0)
+            _timer = new System.Threading.Timer(static state =>
+            {
+                if (((WeakReference<PgMySqlPool>)state!).TryGetTarget(out var pool)) pool.Prune();
+            }, new WeakReference<PgMySqlPool>(this), TimeSpan.FromSeconds(cadence), TimeSpan.FromSeconds(cadence));
     }
 
     internal async Task<Lease> RentAsync(CancellationToken caller)
@@ -142,6 +154,30 @@ internal sealed class PgMySqlPool
     {
         lock (_sync) _disposed = true;
         Clear();
+        _timer?.Dispose();
+    }
+
+    void Prune()
+    {
+        List<Entry>? expired = null;
+        List<Entry> toDispose;
+        lock (_sync)
+        {
+            if (_disposed || _idle.Count == 0) return;
+            var entries = _idle.ToArray();
+            var keep = new List<Entry>(entries.Length);
+            foreach (var entry in entries)
+            {
+                if (keep.Count < _minimum) keep.Add(entry);
+                else if (Expired(entry)) (expired ??= new List<Entry>()).Add(entry);
+                else keep.Add(entry);
+            }
+            if (expired is null || expired.Count == 0) return;
+            toDispose = expired;
+            _idle.Clear();
+            for (var i = keep.Count - 1; i >= 0; i--) _idle.Push(keep[i]);
+        }
+        foreach (var entry in toDispose) entry.Session.Dispose();
     }
 
     bool Expired(Entry entry)
