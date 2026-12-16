@@ -63,6 +63,25 @@ public sealed class KeepAliveLiveTests
             Assert.Equal(1, await Scalar(replacement, "SELECT 1", token));
         });
 
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task KeepAliveProbesAHeldIdleConnection(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            var held = Pooled(settings, 1, "Pooling=false");
+            await using var connection = new KingbaseConnection(held);
+            await connection.OpenAsync(token);
+            var pid = Convert.ToInt64(await Scalar(connection, "SELECT pg_catalog.pg_backend_pid()", token));
+            await Task.Delay(TimeSpan.FromSeconds(3.2), token);
+            var idleSeconds = await IdleSeconds(settings, pid, token);
+            Assert.True(idleSeconds < 2.4, $"Held connection was idle {idleSeconds:F1}s; keepalive did not probe.");
+            Assert.Equal(1, await Scalar(connection, "SELECT 1", token));
+            Assert.Equal(ConnectionState.Open, connection.State);
+        });
+
     // The observer connection never pools, so it cannot disturb the pool under test.
     static async Task<double> IdleSeconds(KingbaseConnectionStringBuilder settings, long pid, CancellationToken token)
     {
