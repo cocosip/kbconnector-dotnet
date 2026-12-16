@@ -81,11 +81,26 @@ public sealed class MySqlPublicConnectionTests
     }
 
     [Fact]
-    public async Task PublicConnectionRejectsPoolingAndRemainsClosed()
+    public async Task PublicConnectionAcceptsNativeMySqlPooling()
     {
-        using var connection = new KingbaseConnection(ConnectionString(1, pooling: true));
-        await Assert.ThrowsAsync<NotSupportedException>(() => connection.OpenAsync());
-        Assert.Equal(ConnectionState.Closed, connection.State);
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, new byte[] { 0, 0, 0, 0, 0, 0, 0 }, guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        using var connection = new KingbaseConnection(ConnectionString(port, pooling: true));
+        await connection.OpenAsync(guard.Token);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        await connection.CloseAsync();
+        KingbaseConnection.ClearPool(connection);
+        await peer;
     }
 
     [Fact]
