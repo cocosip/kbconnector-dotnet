@@ -21,7 +21,19 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     public KingbaseCommandBuilder(KingbaseDataAdapter? adapter) => DataAdapter = adapter;
 
     /// <summary>Fills the command's parameters from the declared arguments of a routine, in ordinal order.</summary>
-    public static void DeriveParameters(KingbaseCommand command)
+    public static void DeriveParameters(KingbaseCommand command) => DeriveParametersCore(command, null);
+
+    /// <summary>Fills the command's parameters from the one overload matching the supplied call-argument type names.</summary>
+    public static void DeriveParameters(KingbaseCommand command, params string[] argumentTypes)
+    {
+        if (command is null) throw new ArgumentNullException(nameof(command));
+        if (argumentTypes is null) throw new ArgumentNullException(nameof(argumentTypes));
+        foreach (var type in argumentTypes)
+            if (string.IsNullOrWhiteSpace(type)) throw new ArgumentException("Argument type names must not be empty.", nameof(argumentTypes));
+        DeriveParametersCore(command, argumentTypes);
+    }
+
+    static void DeriveParametersCore(KingbaseCommand command, string[]? argumentTypes)
     {
         if (command is null) throw new ArgumentNullException(nameof(command));
         var connection = command.Connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
@@ -47,12 +59,21 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         var schemas = found.Rows.Cast<DataRow>().Select(row => (string)row["ROUTINE_SCHEMA"]).Distinct().ToArray();
         if (schemas.Length > 1)
             throw new InvalidOperationException($"The routine '{routine}' exists in several schemas; qualify it with a schema name.");
-        // Overloads cannot be resolved before the argument values exist, so the caller declares those parameters.
-        if (found.Rows.Count > 1)
-            throw new NotSupportedException("Deriving parameters for an overloaded routine is unsupported; declare them explicitly.");
-        var specific = (string)found.Rows[0]["SPECIFIC_NAME"];
+        if (argumentTypes is null)
+        {
+            if (found.Rows.Count > 1)
+                throw new NotSupportedException("Deriving parameters for an overloaded routine is unsupported; supply explicit call-argument type names.");
+            var specific = (string)found.Rows[0]["SPECIFIC_NAME"];
+            command.CommandType = CommandType.StoredProcedure;
+            Populate(command, connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specific, null]));
+            return;
+        }
+        var selected = FindMatchingOverload(found, argumentTypes,
+            specificName => connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specificName, null]), out _);
+        if (selected is null)
+            throw new InvalidOperationException($"No overload of routine '{routine}' matches the supplied argument types.");
         command.CommandType = CommandType.StoredProcedure;
-        Populate(command, connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specific, null]));
+        Populate(command, selected);
     }
 
     internal static void Populate(KingbaseCommand command, DataTable table)
@@ -77,6 +98,57 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
             command.Parameters.Add(parameter);
         }
     }
+
+    internal static DataTable? FindMatchingOverload(DataTable found, string[] argumentTypes,
+        Func<string, DataTable> parametersFor, out string? specific)
+    {
+        DataTable? selected = null;
+        specific = null;
+        foreach (var row in found.Rows.Cast<DataRow>())
+        {
+            var candidate = (string)row["SPECIFIC_NAME"];
+            var parameters = parametersFor(candidate);
+            if (!CallArgumentsMatch(parameters, argumentTypes)) continue;
+            if (selected is not null)
+                throw new InvalidOperationException("More than one routine overload matches the supplied argument types.");
+            selected = parameters;
+            specific = candidate;
+        }
+        return selected;
+    }
+
+    static bool CallArgumentsMatch(DataTable parameters, string[] argumentTypes)
+    {
+        var callArguments = parameters.Rows.Cast<DataRow>()
+            .OrderBy(row => Convert.ToInt32(row["ORDINAL_POSITION"], CultureInfo.InvariantCulture))
+            .Where(row => row["PARAMETER_MODE"] as string is not ("OUT" or "TABLE"))
+            .ToArray();
+        if (callArguments.Length != argumentTypes.Length) return false;
+        for (var index = 0; index < callArguments.Length; index++)
+            if (!TypeNameMatches(callArguments[index]["UDT_NAME"] as string, argumentTypes[index])) return false;
+        return true;
+    }
+
+    static bool TypeNameMatches(string? actual, string expected) =>
+        actual is not null && NormalizeTypeName(actual) == NormalizeTypeName(expected);
+
+    static string NormalizeTypeName(string name) => name.Trim().Trim('"').ToLowerInvariant() switch
+    {
+        "integer" or "int" or "int4" => "int4",
+        "smallint" or "int2" => "int2",
+        "bigint" or "int8" => "int8",
+        "boolean" or "bool" => "bool",
+        "real" or "float4" => "float4",
+        "double precision" or "float8" => "float8",
+        "decimal" or "numeric" => "numeric",
+        "character varying" or "varchar" => "varchar",
+        "character" or "char" or "bpchar" => "bpchar",
+        "timestamp without time zone" or "timestamp" => "timestamp",
+        "timestamp with time zone" or "timestamptz" => "timestamptz",
+        "time without time zone" or "time" => "time",
+        "time with time zone" or "timetz" => "timetz",
+        var other => other
+    };
 
     static string Strip(string identifier) =>
         identifier.Length >= 2 && identifier[0] == '"' && identifier[identifier.Length - 1] == '"'
