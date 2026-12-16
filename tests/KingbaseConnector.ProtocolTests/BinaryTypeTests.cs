@@ -56,11 +56,15 @@ public sealed class BinaryTypeTests
     }
 
     [Fact]
-    public async Task TextParameterEncodingIsRefusedForBinaryTypes()
+    public async Task TextParameterEncodingUsesTheServerHexPrefix()
     {
         var catalog = await Load(KingbaseCompatibilityMode.SqlServer, "varbinary", "sqlserver_varbinaryin", "sqlserver_varbinaryout", 'U');
-        Assert.Throws<NotSupportedException>(() =>
-            new PgTextCodecs(catalog).Encode(catalog.ByName["sys.varbinary"].Oid, new byte[] { 1, 2 }));
+        var codecs = new PgTextCodecs(catalog);
+        var oid = catalog.ByName["sys.varbinary"].Oid;
+        Assert.Equal("0x0102", codecs.Encode(oid, new byte[] { 1, 2 }));
+        Assert.Equal("0x", codecs.Encode(oid, Array.Empty<byte>()));
+        Assert.Equal("0x00ff", codecs.Encode(oid, new byte[] { 0x00, 0xFF }));
+        Assert.Throws<InvalidCastException>(() => codecs.Encode(oid, "0x0102"));
     }
 
     [Theory]
@@ -68,14 +72,14 @@ public sealed class BinaryTypeTests
     [InlineData(KingbaseCompatibilityMode.MySql, KingbaseDbType.VarBinary)]
     [InlineData(KingbaseCompatibilityMode.SqlServer, KingbaseDbType.Binary)]
     [InlineData(KingbaseCompatibilityMode.SqlServer, KingbaseDbType.VarBinary)]
-    public async Task BinarySelectorsResolveButParameterWritesAreRejected(KingbaseCompatibilityMode mode, KingbaseDbType selector)
+    public async Task BinarySelectorsResolveAndBindHexTextParameters(KingbaseCompatibilityMode mode, KingbaseDbType selector)
     {
         var catalog = await LoadAll(mode);
         var values = new KingbaseParameterCollection { new KingbaseParameter("p", new byte[] { 1 }) { KingbaseDbType = selector } };
-        // The server takes literal bytes for these types, and its Bind rejects the binary parameter format,
-        // so a scalar write is refused instead of silently storing the ASCII of the value.
-        var error = Assert.Throws<NotSupportedException>(() => PgParameterBindings.Create("SELECT :p", values, catalog, mode, true));
-        Assert.Contains("text parameter format", error.Message, StringComparison.Ordinal);
+        var binding = PgParameterBindings.Create("SELECT :p", values, catalog, mode, true);
+        var parameter = Assert.Single(binding.Parameters);
+        Assert.Equal(catalog.ByName[selector == KingbaseDbType.Binary ? "sys.binary" : "sys.varbinary"].Oid, parameter.TypeOid);
+        Assert.Equal(new byte[] { 1 }, Assert.IsType<byte[]>(parameter.Value));
     }
 
     [Fact]

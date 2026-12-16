@@ -35,19 +35,26 @@ public sealed class BinaryTypeLiveTests
     [LiveTheory(true)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task ScalarWritesAreRejectedInsteadOfStoringText(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    public Task ScalarWritesRoundTripRawBytesThroughHexText(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
     {
         await using var connection = await Open(settings, token);
-        await Execute(connection, "CREATE TEMPORARY TABLE kb_binary_write" + Columns, token);
-        await using var insert = new KingbaseCommand("INSERT INTO kb_binary_write(v) VALUES(:v)", connection);
-        insert.Parameters.Add(new KingbaseParameter("v", new byte[] { 0x00, 0xFF }) { KingbaseDbType = KingbaseDbType.VarBinary });
-        // The server accepts literal bytes as text and rejects the PG binary Bind format, so the driver refuses
-        // the write rather than storing the ASCII of the bytes.
-        var error = await Assert.ThrowsAsync<NotSupportedException>(() => insert.ExecuteNonQueryAsync(token));
-        Assert.Contains("text parameter format", error.Message, StringComparison.Ordinal);
-        Assert.Equal(ConnectionState.Open, connection.State);
-        await using var count = new KingbaseCommand("SELECT count(*) FROM kb_binary_write", connection);
-        Assert.Equal(0L, Convert.ToInt64(await count.ExecuteScalarAsync(token), System.Globalization.CultureInfo.InvariantCulture));
+        await Execute(connection, "CREATE TEMPORARY TABLE kb_binary_write(v varbinary(16), n varbinary(16))", token);
+        await using (var insert = new KingbaseCommand("INSERT INTO kb_binary_write(v, n) VALUES(:v, :n)", connection))
+        {
+            insert.Parameters.Add(new KingbaseParameter("v", new byte[] { 0x00, 0xFF }) { KingbaseDbType = KingbaseDbType.VarBinary });
+            insert.Parameters.Add(new KingbaseParameter("n", DBNull.Value) { KingbaseDbType = KingbaseDbType.VarBinary });
+            Assert.Equal(1, await insert.ExecuteNonQueryAsync(token));
+        }
+        await using (var empty = new KingbaseCommand("INSERT INTO kb_binary_write(v) VALUES(:v)", connection))
+        {
+            empty.Parameters.Add(new KingbaseParameter("v", Array.Empty<byte>()) { KingbaseDbType = KingbaseDbType.VarBinary });
+            Assert.Equal(1, await empty.ExecuteNonQueryAsync(token));
+        }
+        await using var reader = await new KingbaseCommand("SELECT v, n FROM kb_binary_write", connection).ExecuteReaderAsync(token);
+        var rows = new List<(string Value, bool Null)>();
+        while (await reader.ReadAsync(token)) rows.Add((BitConverter.ToString((byte[])reader.GetValue(0)), reader.IsDBNull(1)));
+        Assert.Equal(new[] { "", "00-FF" }, rows.Select(row => row.Value).OrderBy(value => value, StringComparer.Ordinal));
+        Assert.All(rows, row => Assert.True(row.Null));
     });
 
     [LiveTheory(true)]
