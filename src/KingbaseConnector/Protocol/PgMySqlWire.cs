@@ -81,12 +81,38 @@ internal sealed class PgMySqlPackets
 
 internal sealed class PgMySqlResult
 {
-    internal PgMySqlResult(IReadOnlyList<string> columns, IReadOnlyList<string?[]> rows, ulong affectedRows, ulong lastInsertId)
-    { Columns = columns; Rows = rows; AffectedRows = affectedRows; LastInsertId = lastInsertId; }
+    internal PgMySqlResult(IReadOnlyList<string> columns, IReadOnlyList<string?[]> rows, ulong affectedRows, ulong lastInsertId,
+        IReadOnlyList<PgMySqlColumn>? definitions = null, ushort warnings = 0, bool moreResults = false)
+    {
+        Columns = columns; Rows = rows; AffectedRows = affectedRows; LastInsertId = lastInsertId;
+        ColumnDefinitions = definitions ?? Array.Empty<PgMySqlColumn>(); Warnings = warnings; MoreResults = moreResults;
+    }
     internal IReadOnlyList<string> Columns { get; }
     internal IReadOnlyList<string?[]> Rows { get; }
     internal ulong AffectedRows { get; }
     internal ulong LastInsertId { get; }
+    internal IReadOnlyList<PgMySqlColumn> ColumnDefinitions { get; }
+    internal ushort Warnings { get; }
+    internal bool MoreResults { get; }
+}
+
+internal sealed class PgMySqlColumn
+{
+    internal PgMySqlColumn(string name, string schema, string table, string originalName, byte characterSet,
+        uint length, byte typeCode, ushort flags, byte decimals)
+    {
+        Name = name; Schema = schema; Table = table; OriginalName = originalName; CharacterSet = characterSet;
+        Length = length; TypeCode = typeCode; Flags = flags; Decimals = decimals;
+    }
+    internal string Name { get; }
+    internal string Schema { get; }
+    internal string Table { get; }
+    internal string OriginalName { get; }
+    internal byte CharacterSet { get; }
+    internal uint Length { get; }
+    internal byte TypeCode { get; }
+    internal ushort Flags { get; }
+    internal byte Decimals { get; }
 }
 
 internal sealed class PgMySqlException : Exception
@@ -187,7 +213,11 @@ internal sealed class PgMySqlSession : IDisposable
         }
     }
 
-    internal async Task<PgMySqlResult> QueryAsync(string sql, CancellationToken token = default)
+    internal async Task<PgMySqlResult> QueryAsync(string sql, CancellationToken token = default) =>
+        (await QueryManyAsync(sql, token).ConfigureAwait(false))[0];
+
+    /// <summary>Executes COM_QUERY and consumes every result set, including multi-result status continuations.</summary>
+    internal async Task<IReadOnlyList<PgMySqlResult>> QueryManyAsync(string sql, CancellationToken token = default)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
         if (sql is null) throw new ArgumentNullException(nameof(sql));
@@ -199,37 +229,75 @@ internal sealed class PgMySqlSession : IDisposable
         await _packets.WriteAsync(command, token).ConfigureAwait(false);
         var first = await _packets.ReadAsync(token).ConfigureAwait(false);
         if (first.Length == 0) throw new IOException("Empty MySQL query response.");
-        if (first[0] == 0xFF) throw ParseError(first, _capabilities);
-        if (first[0] == 0x00) return ParseOk(first, Array.Empty<string>(), Array.Empty<string?[]>());
+        var results = new List<PgMySqlResult>();
+        while (true)
+        {
+            if (first[0] == 0xFF) throw ParseError(first, _capabilities);
+            if (first[0] == 0x00)
+            {
+                var ok = ParseOk(first, Array.Empty<string>(), Array.Empty<string?[]>());
+                results.Add(ok);
+                if (!ok.MoreResults) break;
+            }
+            else
+            {
+                var result = await ReadResultSetAsync(first, token).ConfigureAwait(false);
+                results.Add(result);
+                if (!result.MoreResults) break;
+            }
+            first = await _packets.ReadAsync(token).ConfigureAwait(false);
+            if (first.Length == 0) throw new IOException("Empty MySQL query response.");
+        }
+        return results;
+    }
+
+    async Task<PgMySqlResult> ReadResultSetAsync(byte[] first, CancellationToken token)
+    {
         var offset = 0;
         var columnCount = ReadLenEncInt(first, ref offset);
         if (columnCount <= 0 || columnCount > 4096 || offset != first.Length) throw new IOException("Invalid MySQL result column count.");
         var columns = new string[columnCount];
+        var definitions = new PgMySqlColumn[columnCount];
         for (var i = 0; i < columnCount; i++)
         {
             var definition = await _packets.ReadAsync(token).ConfigureAwait(false);
             var position = 0;
-            _ = ReadLenEncString(definition, ref position); // catalog
-            _ = ReadLenEncString(definition, ref position); // schema
-            _ = ReadLenEncString(definition, ref position); // table
+            _ = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column catalog cannot be NULL.");
+            var schema = ReadLenEncString(definition, ref position) ?? "";
+            var table = ReadLenEncString(definition, ref position) ?? "";
             _ = ReadLenEncString(definition, ref position); // org_table
-            columns[i] = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column name cannot be NULL.");
+            var name = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column name cannot be NULL.");
+            var orgName = ReadLenEncString(definition, ref position) ?? name;
+            var fixedLength = ReadLenEncInt(definition, ref position);
+            if (fixedLength < 12 || definition.Length - position < 12) throw new IOException("Truncated MySQL column definition.");
+            var charset = definition[position];
+            var length = (uint)(definition[position + 2] | (definition[position + 3] << 8) |
+                (definition[position + 4] << 16) | (definition[position + 5] << 24));
+            var typeCode = definition[position + 6];
+            var flags = (ushort)(definition[position + 7] | (definition[position + 8] << 8));
+            var decimals = definition[position + 9];
+            position += 12;
+            if (position != definition.Length) throw new IOException("Trailing MySQL column definition bytes.");
+            columns[i] = name;
+            definitions[i] = new PgMySqlColumn(name, schema, table, orgName, charset, length, typeCode, flags, decimals);
         }
-        await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
+        _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
         var rows = new List<string?[]>();
+        ushort warnings = 0;
+        var more = false;
         while (true)
         {
             var packet = await _packets.ReadAsync(token).ConfigureAwait(false);
             if (packet.Length == 0) throw new IOException("Empty MySQL row packet.");
             if (packet[0] == 0xFF) throw ParseError(packet, _capabilities);
-            if (IsTerminator(packet)) break;
+            if (IsTerminator(packet)) { (warnings, more) = ParseEof(packet); break; }
             var row = new string?[columnCount];
             var position = 0;
             for (var i = 0; i < columnCount; i++) row[i] = ReadLenEncString(packet, ref position);
             if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
             rows.Add(row);
         }
-        return new PgMySqlResult(columns, rows, 0, 0);
+        return new PgMySqlResult(columns, rows, 0, 0, definitions, warnings, more);
     }
 
     internal Task QuitAsync(CancellationToken token = default)
@@ -239,10 +307,11 @@ internal sealed class PgMySqlSession : IDisposable
         return _packets.WriteAsync(new byte[] { 0x01 }, token);
     }
 
-    async Task ExpectSetTerminatorAsync(CancellationToken token)
+    async Task<byte[]> ExpectSetTerminatorAsync(CancellationToken token)
     {
         var packet = await _packets.ReadAsync(token).ConfigureAwait(false);
         if (packet.Length == 0 || !IsTerminator(packet)) throw new IOException("Missing MySQL result-set terminator.");
+        return packet;
     }
 
     static bool IsTerminator(byte[] packet) => packet[0] == 0xFE && packet.Length < 9;
@@ -252,7 +321,23 @@ internal sealed class PgMySqlSession : IDisposable
         var position = 1;
         var affected = ReadLenEncIntOrZero(packet, ref position);
         var insertId = ReadLenEncIntOrZero(packet, ref position);
-        return new PgMySqlResult(columns, rows, affected, insertId);
+        ushort warnings = 0;
+        var more = false;
+        if (packet.Length - position >= 2)
+        {
+            var status = (ushort)(packet[position] | (packet[position + 1] << 8));
+            more = (status & 0x0008) != 0;
+            if (packet.Length - position >= 4) warnings = (ushort)(packet[position + 2] | (packet[position + 3] << 8));
+        }
+        return new PgMySqlResult(columns, rows, affected, insertId, null, warnings, more);
+    }
+
+    static (ushort Warnings, bool MoreResults) ParseEof(byte[] packet)
+    {
+        if (packet.Length < 5) return (0, false);
+        var warnings = (ushort)(packet[1] | (packet[2] << 8));
+        var status = (ushort)(packet[3] | (packet[4] << 8));
+        return (warnings, (status & 0x0008) != 0);
     }
 
     static PgMySqlException ParseError(byte[] packet, uint capabilities)
