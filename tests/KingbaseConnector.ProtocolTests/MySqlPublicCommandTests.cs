@@ -34,6 +34,7 @@ public sealed class MySqlPublicCommandTests
         .Concat(Str(name)).Concat(Str(name)).Concat(new byte[] { 0x0c, 33, 0, 0, 0, 0, 0, type, 0, 0, 0, 0, 0 }).ToArray();
     static byte[] Ok(int affected) => new byte[] { 0 }.Concat(new byte[] { (byte)affected, 0, 0, 0, 0, 0 }).ToArray();
     static byte[] Eof() => new byte[] { 0xFE, 0, 0, 2, 0 };
+    static byte[] EofMore() => new byte[] { 0xFE, 0, 0, 0x0A, 0 };
 
     static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken token)
     {
@@ -195,6 +196,104 @@ public sealed class MySqlPublicCommandTests
         select.CommandText = "SELECT 1";
         Assert.Equal(1, Convert.ToInt32(await select.ExecuteScalarAsync(guard.Token)));
         await connection.CloseAsync();
+        await peer;
+    }
+
+    [Fact]
+    public async Task MultipleResultsAdvanceWithNextResultAndSingleResultStopsAfterFirst()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        async Task WriteTwoResultsAsync(Stream stream)
+        {
+            await WritePacketAsync(stream, 1, new byte[] { 1 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("a", 3), guard.Token);
+            await WritePacketAsync(stream, 3, EofMore(), guard.Token);
+            await WritePacketAsync(stream, 4, Row("1"), guard.Token);
+            await WritePacketAsync(stream, 5, EofMore(), guard.Token);
+            await WritePacketAsync(stream, 6, new byte[] { 1 }, guard.Token);
+            await WritePacketAsync(stream, 7, Column("a", 3), guard.Token);
+            await WritePacketAsync(stream, 8, Eof(), guard.Token);
+            await WritePacketAsync(stream, 9, Row("2"), guard.Token);
+            await WritePacketAsync(stream, 10, Eof(), guard.Token);
+        }
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+            var firstQuery = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("CALL two()", Encoding.UTF8.GetString(firstQuery, 1, firstQuery.Length - 1));
+            await WriteTwoResultsAsync(stream);
+            var secondQuery = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal("CALL two()", Encoding.UTF8.GetString(secondQuery, 1, secondQuery.Length - 1));
+            await WriteTwoResultsAsync(stream);
+        }, guard.Token);
+        using var connection = new KingbaseConnection(
+            $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;Pooling=false");
+        await connection.OpenAsync(guard.Token);
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "CALL two()";
+            using var reader = await command.ExecuteReaderAsync(guard.Token);
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(1, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+            Assert.True(await reader.NextResultAsync(guard.Token));
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(2, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+            Assert.False(await reader.NextResultAsync(guard.Token));
+        }
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "CALL two()";
+            using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleResult, guard.Token);
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(1, reader.GetInt32(0));
+            Assert.False(await reader.NextResultAsync(guard.Token));
+        }
+        await connection.CloseAsync();
+        await peer;
+    }
+
+    [Fact]
+    public async Task CloseConnectionBehaviorClosesOnReaderDispose()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+            _ = await ReadPacketAsync(stream, guard.Token);
+            await WritePacketAsync(stream, 1, new byte[] { 1 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("v", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Eof(), guard.Token);
+            await WritePacketAsync(stream, 4, Row("1"), guard.Token);
+            await WritePacketAsync(stream, 5, Eof(), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        using var connection = new KingbaseConnection(
+            $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;Pooling=false");
+        await connection.OpenAsync(guard.Token);
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT 1";
+            using (var reader = await command.ExecuteReaderAsync(CommandBehavior.CloseConnection, guard.Token))
+            {
+                Assert.True(await reader.ReadAsync(guard.Token));
+                Assert.Equal(1, reader.GetInt32(0));
+            }
+        }
+        Assert.Equal(ConnectionState.Closed, connection.State);
         await peer;
     }
 }
