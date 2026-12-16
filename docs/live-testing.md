@@ -15,6 +15,14 @@ variables from a private external configuration:
 | KINGBASE_TEST_MYSQL | MySql |
 | KINGBASE_TEST_SQLSERVER | SqlServer |
 
+The TLS acceptance cases are a separate opt-in. Set `KINGBASE_TEST_TLS=1` and point
+`KINGBASE_TEST_TLS_CA` at a private CA certificate file (PEM). They still require
+`KINGBASE_TEST_LIVE=1` and the four mode strings; the tests replace each string's SSL
+policy with `Require` and then `VerifyFull` plus that CA file, assert the session is
+encrypted through `pg_catalog.pg_stat_ssl`, and assert an unrelated freshly generated
+root is rejected. Without `KINGBASE_TEST_TLS=1` they skip visibly. The rest of the
+suite uses the SSL policy already present in the mode strings.
+
 All four bootstrap cases use the PostgreSql wire protocol. A MySql compatibility
 mode pass does not establish native MySQL protocol support. Set the transport
 and TLS policy explicitly in each private connection string; there is no TLS
