@@ -9,6 +9,9 @@ public sealed partial class KingbaseCommand
 {
     async Task<KingbaseDataReader> ExecuteMySqlAsync(CommandBehavior behavior, CancellationToken caller)
     {
+        bool hasBatch;
+        lock (_sync) hasBatch = _batch is not null;
+        if (hasBatch) return await ExecuteMySqlBatchAsync(behavior, caller).ConfigureAwait(false);
         KingbaseConnection connection;
         string text;
         List<string>? procedurePrelude = null;
