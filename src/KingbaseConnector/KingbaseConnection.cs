@@ -323,6 +323,7 @@ public sealed partial class KingbaseConnection : DbConnection
     }
     public override void ChangeDatabase(string databaseName)
     {
+        if (IsMySqlConnection) { ChangeMySqlDatabaseAsync(databaseName, CancellationToken.None).GetAwaiter().GetResult(); return; }
         lock (_sync)
         {
             OpenSession();
@@ -337,6 +338,38 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         Close();
         Open();
+    }
+#if !NETSTANDARD2_0
+    public override Task ChangeDatabaseAsync(string databaseName, CancellationToken cancellationToken = default) =>
+        IsMySqlConnection ? ChangeMySqlDatabaseAsync(databaseName, cancellationToken) : base.ChangeDatabaseAsync(databaseName, cancellationToken);
+#endif
+    async Task ChangeMySqlDatabaseAsync(string databaseName, CancellationToken token)
+    {
+        if (databaseName is null) throw new ArgumentNullException(nameof(databaseName));
+        if (databaseName.Length == 0 || databaseName.Length > 64 || databaseName.IndexOf('\0') >= 0)
+            throw new ArgumentException("The MySQL database name must contain 1 to 64 characters without NUL.", nameof(databaseName));
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (_state != ConnectionState.Open || _mySqlSession is null)
+                throw new InvalidOperationException("The Kingbase connection is not open.");
+            if (_owner is not null) throw new InvalidOperationException("A DataSource connection has immutable configuration; create another source.");
+            if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
+            if (_transaction is not null) throw new InvalidOperationException("Cannot change databases while a transaction is active.");
+        }
+        token.ThrowIfCancellationRequested();
+        var quoted = "`" + databaseName.Replace("`", "``") + "`";
+        using (var command = new KingbaseCommand("USE " + quoted, this))
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        lock (_sync)
+        {
+            if (_state == ConnectionState.Open && _mySqlSession is not null)
+            {
+                var settings = new KingbaseConnectionStringBuilder(_settings.ConnectionString) { Database = databaseName };
+                settings.Validate();
+                _settings = settings;
+            }
+        }
     }
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => BeginLocalTransactionAsync(isolationLevel, CancellationToken.None).GetAwaiter().GetResult();
     /// <summary>Re-reads the server type catalog, for example after a type was dropped and recreated.</summary>
