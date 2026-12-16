@@ -1,5 +1,9 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using KingbaseConnector.Protocol;
 
@@ -11,9 +15,9 @@ public sealed class MySqlWireTests
     static readonly byte[] Seed = Encoding.ASCII.GetBytes("12345678901234567890");
     const uint Caps = PgMySqlHandshake.LongPassword | PgMySqlHandshake.ConnectWithDb |
         PgMySqlHandshake.Protocol41 | PgMySqlHandshake.Transactions |
-        PgMySqlHandshake.SecureConnection | PgMySqlHandshake.PluginAuth;
+        PgMySqlHandshake.SecureConnection | PgMySqlHandshake.PluginAuth | PgMySqlHandshake.ClientSsl;
 
-    static byte[] Greeting()
+    static byte[] Greeting(string plugin = PgMySqlHandshake.NativePassword)
     {
         var b = new List<byte> { 10 };
         b.AddRange(Encoding.ASCII.GetBytes("8.0.0-test\0"));
@@ -24,7 +28,7 @@ public sealed class MySqlWireTests
         b.Add(unchecked((byte)(Caps >> 16))); b.Add(unchecked((byte)(Caps >> 24)));
         b.Add(21); b.AddRange(new byte[10]);
         b.AddRange(Seed.AsSpan(8).ToArray()); b.Add(0);
-        b.AddRange(Encoding.ASCII.GetBytes(PgMySqlHandshake.NativePassword)); b.Add(0);
+        b.AddRange(Encoding.ASCII.GetBytes(plugin)); b.Add(0);
         return b.ToArray();
     }
 
@@ -160,4 +164,60 @@ public sealed class MySqlWireTests
         Assert.Equal("23000", error.SqlState);
         Assert.Equal("Duplicate entry", error.Message);
     });
+
+    [Fact]
+    public async Task TlsUpgradeAndFullCachingSha2AuthSucceed()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var certificate = Certificate();
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await WritePacketAsync(stream, 0, Greeting(PgMySqlHandshake.CachingSha2Password), guard.Token);
+            var request = await ReadPacketAsync(stream, guard.Token);
+            Assert.Equal(32, request.Length);
+            Assert.NotEqual(0U, BitConverter.ToUInt32(request, 0) & PgMySqlHandshake.ClientSsl);
+            using var ssl = new SslStream(stream, false);
+            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            { ServerCertificate = certificate, EnabledSslProtocols = SslProtocols.None }, guard.Token);
+            var response = await ReadPacketAsync(ssl, guard.Token);
+            Assert.EndsWith(PgMySqlHandshake.CachingSha2Password + "\0", Encoding.UTF8.GetString(response));
+            await WritePacketAsync(ssl, 3, new byte[] { 0x01, 0x04 }, guard.Token);
+            var clear = await ReadPacketAsync(ssl, guard.Token);
+            Assert.Equal("secret\0", Encoding.UTF8.GetString(clear));
+            await WritePacketAsync(ssl, 5, Ok(0, 0), guard.Token);
+        }, guard.Token);
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port, guard.Token);
+        using var clientStream = tcp.GetStream();
+        using var session = await PgMySqlSession.OpenAsync(clientStream, "user", "appdb", "secret",
+            ownsStream: false, guard.Token, KingbaseSslMode.Require, "localhost");
+        await peer;
+        Assert.NotNull(session);
+    }
+
+    static X509Certificate2 Certificate()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("localhost");
+        request.CertificateExtensions.Add(san.Build());
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        var pkcs12 = generated.Export(X509ContentType.Pfx);
+        try
+        {
+#if NET9_0_OR_GREATER
+            return X509CertificateLoader.LoadPkcs12(pkcs12, null, X509KeyStorageFlags.UserKeySet);
+#else
+            return new X509Certificate2(pkcs12, (string?)null, X509KeyStorageFlags.UserKeySet);
+#endif
+        }
+        finally { Array.Clear(pkcs12, 0, pkcs12.Length); }
+    }
 }
