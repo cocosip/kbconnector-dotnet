@@ -80,6 +80,38 @@ public sealed class LargeObjectBehaviorTests
     }
 
     [Fact]
+    public async Task SpanAndMemoryOverloadsWriteAndReadInBoundedChunks()
+    {
+        var data = Enumerable.Range(0, 65539).Select(i => (byte)(i % 251)).ToArray();
+        await Run(async (connection, transaction, token) =>
+        {
+            using var handle = await new KingbaseLargeObjectManager(connection).OpenReadWriteAsync(123, token);
+            await handle.WriteAsync(data.AsMemory(), token);
+            Assert.Equal(data.Length, handle.Position);
+            handle.Write(new byte[] { 0x0a, 0x0b }.AsSpan());
+            var output = new byte[70004];
+            var memory = output.AsMemory(2, 70000);
+            Assert.Equal(3, await handle.ReadAsync(memory, token));
+            Assert.Equal(new byte[] { 7, 8, 9 }, output.Skip(2).Take(3).ToArray());
+            var span = output.AsSpan(5, 4);
+            Assert.Equal(3, handle.Read(span));
+            Assert.Equal(new byte[] { 7, 8, 9 }, span.Slice(0, 3).ToArray());
+            Assert.Equal(0, handle.Read(Span<byte>.Empty));
+            await handle.WriteAsync(ReadOnlyMemory<byte>.Empty, token);
+        }, async (stream, token) =>
+        {
+            await Function(stream, "lo_open", ["123", "393216"], Reply("1", "int4"), token);
+            await Function(stream, "lowrite", ["1", "\\x" + Convert.ToHexString(data.AsSpan(0, 65536)).ToLowerInvariant()], Reply("60000", "int4"), token);
+            await Function(stream, "lowrite", ["1", "\\x" + Convert.ToHexString(data.AsSpan(60000)).ToLowerInvariant()], Reply("5539", "int4"), token);
+            await Function(stream, "lo_tell64", ["1"], Reply(data.Length.ToString(), "int8"), token);
+            await Function(stream, "lowrite", ["1", "\\x0a0b"], Reply("2", "int4"), token);
+            await Function(stream, "loread", ["1", "65536"], Reply("\\x070809", "bytea"), token);
+            await Function(stream, "loread", ["1", "4"], Reply("\\x070809", "bytea"), token);
+            await Function(stream, "lo_close", ["1"], Reply("0", "int4"), token);
+        });
+    }
+
+    [Fact]
     public async Task LocalArgumentAndPreCancellationFailuresLeaveTheDescriptorUsableWithoutIo()
     {
         await Run(async (connection, transaction, token) =>

@@ -45,6 +45,61 @@ public sealed class KingbaseLargeObjectStream : Stream
             return 0;
         }, cancellationToken);
     }
+#if !NETSTANDARD2_0
+    public override int Read(Span<byte> buffer)
+    {
+        CheckAccess(FileAccess.Read);
+        if (buffer.Length == 0) return Read(Array.Empty<byte>(), 0, 0);
+        var chunk = new byte[Math.Min(buffer.Length, ChunkSize)];
+        var count = Read(chunk, 0, chunk.Length);
+        chunk.AsSpan(0, count).CopyTo(buffer);
+        return count;
+    }
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        CheckAccess(FileAccess.Read);
+        return await OperationAsync(async operation =>
+        {
+            if (buffer.Length == 0) return 0;
+            var count = Math.Min(buffer.Length, ChunkSize);
+            var bytes = await operation.ScalarAsync<byte[]>("SELECT pg_catalog.loread(:p0,:p1)::pg_catalog.bytea", _handle.Descriptor, count).ConfigureAwait(false);
+            if (bytes.Length > count) throw operation.InvalidResult();
+            bytes.AsSpan().CopyTo(buffer.Span);
+            return bytes.Length;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        CheckAccess(FileAccess.Write);
+        while (buffer.Length > 0)
+        {
+            var size = Math.Min(buffer.Length, ChunkSize);
+            var chunk = new byte[size];
+            buffer.Slice(0, size).CopyTo(chunk);
+            Write(chunk, 0, size);
+            buffer = buffer.Slice(size);
+        }
+    }
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        CheckAccess(FileAccess.Write);
+        await OperationAsync(async operation =>
+        {
+            var remaining = buffer;
+            while (remaining.Length > 0)
+            {
+                var size = Math.Min(remaining.Length, ChunkSize);
+                var bytes = remaining.Slice(0, size).ToArray();
+                int written;
+                try { written = await operation.ScalarAsync<int>("SELECT pg_catalog.lowrite(:p0,:p1)::pg_catalog.int4", _handle.Descriptor, bytes).ConfigureAwait(false); }
+                finally { Array.Clear(bytes, 0, bytes.Length); }
+                if (written <= 0 || written > size) throw operation.InvalidResult();
+                remaining = remaining.Slice(written);
+            }
+            return 0;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+#endif
     public override long Seek(long offset, SeekOrigin origin) => SeekAsync(offset, origin).GetAwaiter().GetResult();
     public Task<long> SeekAsync(long offset, SeekOrigin origin, CancellationToken cancellationToken = default)
     {
