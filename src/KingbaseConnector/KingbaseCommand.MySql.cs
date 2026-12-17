@@ -30,16 +30,21 @@ public sealed partial class KingbaseCommand
             const CommandBehavior known = CommandBehavior.SingleResult | CommandBehavior.SingleRow |
                 CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess | CommandBehavior.CloseConnection;
             if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
-            if ((behavior & (CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess)) != 0)
+            if ((behavior & (CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess)) != 0)
                 throw new NotSupportedException("This CommandBehavior is not implemented for the native MySQL wire backend.");
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type is not (CommandType.Text or CommandType.StoredProcedure))
                 throw new NotSupportedException("Only Text and StoredProcedure commands are implemented for the native MySQL wire backend.");
             if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
+            var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;
+            if (schemaOnly && _type != CommandType.Text)
+                throw new NotSupportedException("Native MySQL SchemaOnly is implemented for Text commands only.");
             if (_type == CommandType.StoredProcedure)
                 BuildMySqlProcedurePlan(_text, _parameters, out text, out procedurePrelude, out procedureOutputQuery, out procedureOutputs);
-            else text = PgMySqlParameterBinder.Bind(_text, _parameters);
+            else text = schemaOnly
+                ? PgMySqlParameterBinder.PreparePlaceholders(_text, _parameters)
+                : PgMySqlParameterBinder.Bind(_text, _parameters);
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             cancel = new CancellationTokenSource();
             _cancel = cancel;
@@ -55,6 +60,14 @@ public sealed partial class KingbaseCommand
         {
             (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
             IReadOnlyList<PgMySqlResult> results;
+            if ((behavior & CommandBehavior.SchemaOnly) != 0)
+            {
+                var prepared = await session.PrepareStatementAsync(text, linked.Token).ConfigureAwait(false);
+                await session.CloseStatementAsync(prepared.StatementId, linked.Token).ConfigureAwait(false);
+                var described = PgMySqlResultAdapter.AdaptSchemaOnly(prepared.Columns, behavior);
+                return new KingbaseDataReader(described, PgTypeCatalog.MySqlText(), behavior,
+                    _ => { if ((behavior & CommandBehavior.CloseConnection) != 0) connection.Close(); });
+            }
             if (procedureOutputs is not null)
             {
                 if (procedurePrelude is not null)
@@ -165,10 +178,10 @@ public sealed partial class KingbaseCommand
             (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
             if (oldStatementId != 0 && ReferenceEquals(oldOwner, session) && oldGeneration == generation)
                 await session.CloseStatementAsync(oldStatementId, linked.Token).ConfigureAwait(false);
-            var statementId = await session.PrepareStatementAsync(prepareSql, linked.Token).ConfigureAwait(false);
+            var prepared = await session.PrepareStatementAsync(prepareSql, linked.Token).ConfigureAwait(false);
             lock (_sync) if (!_disposed)
             {
-                _mySqlStatementId = statementId;
+                _mySqlStatementId = prepared.StatementId;
                 _mySqlStatementOwner = session;
                 _mySqlStatementGeneration = generation;
             }

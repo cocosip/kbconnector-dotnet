@@ -140,6 +140,14 @@ internal sealed class PgMySqlException : Exception
     }
 }
 
+internal sealed class PgMySqlPreparedStatement
+{
+    internal PgMySqlPreparedStatement(uint statementId, IReadOnlyList<PgMySqlColumn> columns)
+    { StatementId = statementId; Columns = columns; }
+    internal uint StatementId { get; }
+    internal IReadOnlyList<PgMySqlColumn> Columns { get; }
+}
+
 /// <summary>Minimal native MySQL wire session: handshake/auth and COM_QUERY text results over an already opened stream.</summary>
 internal sealed class PgMySqlSession : IDisposable
 {
@@ -253,7 +261,7 @@ internal sealed class PgMySqlSession : IDisposable
         if (reply[0] != 0x00) throw new IOException("Invalid MySQL reset response.");
     }
 
-    internal async Task<uint> PrepareStatementAsync(string sql, CancellationToken token = default)
+    internal async Task<PgMySqlPreparedStatement> PrepareStatementAsync(string sql, CancellationToken token = default)
     {
         if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
         if (sql is null) throw new ArgumentNullException(nameof(sql));
@@ -272,9 +280,11 @@ internal sealed class PgMySqlSession : IDisposable
         var parameters = reply[7] | (reply[8] << 8);
         for (var i = 0; i < parameters; i++) _ = await _packets.ReadAsync(token).ConfigureAwait(false);
         if (parameters > 0) _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
-        for (var i = 0; i < columns; i++) _ = await _packets.ReadAsync(token).ConfigureAwait(false);
+        var definitions = new PgMySqlColumn[columns];
+        for (var i = 0; i < columns; i++)
+            definitions[i] = ParseColumnDefinition(await _packets.ReadAsync(token).ConfigureAwait(false));
         if (columns > 0) _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
-        return statementId;
+        return new PgMySqlPreparedStatement(statementId, definitions);
     }
 
     internal async Task CloseStatementAsync(uint statementId, CancellationToken token = default)
@@ -329,26 +339,8 @@ internal sealed class PgMySqlSession : IDisposable
         var definitions = new PgMySqlColumn[columnCount];
         for (var i = 0; i < columnCount; i++)
         {
-            var definition = await _packets.ReadAsync(token).ConfigureAwait(false);
-            var position = 0;
-            _ = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column catalog cannot be NULL.");
-            var schema = ReadLenEncString(definition, ref position) ?? "";
-            var table = ReadLenEncString(definition, ref position) ?? "";
-            _ = ReadLenEncString(definition, ref position); // org_table
-            var name = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column name cannot be NULL.");
-            var orgName = ReadLenEncString(definition, ref position) ?? name;
-            var fixedLength = ReadLenEncInt(definition, ref position);
-            if (fixedLength < 12 || definition.Length - position < 12) throw new IOException("Truncated MySQL column definition.");
-            var charset = definition[position];
-            var length = (uint)(definition[position + 2] | (definition[position + 3] << 8) |
-                (definition[position + 4] << 16) | (definition[position + 5] << 24));
-            var typeCode = definition[position + 6];
-            var flags = (ushort)(definition[position + 7] | (definition[position + 8] << 8));
-            var decimals = definition[position + 9];
-            position += 12;
-            if (position != definition.Length) throw new IOException("Trailing MySQL column definition bytes.");
-            columns[i] = name;
-            definitions[i] = new PgMySqlColumn(name, schema, table, orgName, charset, length, typeCode, flags, decimals);
+            definitions[i] = ParseColumnDefinition(await _packets.ReadAsync(token).ConfigureAwait(false));
+            columns[i] = definitions[i].Name;
         }
         _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
         var rows = new List<string?[]>();
@@ -374,6 +366,28 @@ internal sealed class PgMySqlSession : IDisposable
             rawRows.Add(rawRow);
         }
         return new PgMySqlResult(columns, rows, 0, 0, definitions, warnings, more, rawRows);
+    }
+
+    static PgMySqlColumn ParseColumnDefinition(byte[] definition)
+    {
+        var position = 0;
+        _ = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column catalog cannot be NULL.");
+        var schema = ReadLenEncString(definition, ref position) ?? "";
+        var table = ReadLenEncString(definition, ref position) ?? "";
+        _ = ReadLenEncString(definition, ref position); // org_table
+        var name = ReadLenEncString(definition, ref position) ?? throw new IOException("MySQL column name cannot be NULL.");
+        var orgName = ReadLenEncString(definition, ref position) ?? name;
+        var fixedLength = ReadLenEncInt(definition, ref position);
+        if (fixedLength < 12 || definition.Length - position < 12) throw new IOException("Truncated MySQL column definition.");
+        var charset = definition[position];
+        var length = (uint)(definition[position + 2] | (definition[position + 3] << 8) |
+            (definition[position + 4] << 16) | (definition[position + 5] << 24));
+        var typeCode = definition[position + 6];
+        var flags = (ushort)(definition[position + 7] | (definition[position + 8] << 8));
+        var decimals = definition[position + 9];
+        position += 12;
+        if (position != definition.Length) throw new IOException("Trailing MySQL column definition bytes.");
+        return new PgMySqlColumn(name, schema, table, orgName, charset, length, typeCode, flags, decimals);
     }
 
     internal Task QuitAsync(CancellationToken token = default)

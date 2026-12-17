@@ -59,6 +59,15 @@ internal static class PgMySqlResultAdapter
         return adapted;
     }
 
+    internal static IReadOnlyList<PgTextResult> AdaptSchemaOnly(IReadOnlyList<PgMySqlColumn> columns, CommandBehavior behavior)
+    {
+        if (columns is null) throw new ArgumentNullException(nameof(columns));
+        if (columns.Count == 0) return Array.Empty<PgTextResult>();
+        var names = new string[columns.Count];
+        for (var i = 0; i < names.Length; i++) names[i] = columns[i].Name;
+        return Adapt(new[] { new PgMySqlResult(names, Array.Empty<string?[]>(), 0, 0, columns) }, behavior);
+    }
+
     static PgTypeDescription TypeFor(PgTypeCatalog catalog, PgMySqlColumn column)
     {
         var clr = PgMySqlTypeMap.GetClrType(column);
