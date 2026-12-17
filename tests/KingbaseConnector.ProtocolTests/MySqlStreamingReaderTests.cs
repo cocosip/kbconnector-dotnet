@@ -759,4 +759,87 @@ public sealed class MySqlStreamingReaderTests
         await connection.CloseAsync();
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task RowPacketWithWrongSequenceThrowsAndBreaksTheConnection()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var query = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(query);
+            var seq = await SendHeaderAsync(stream, 1, ("s", 253));
+            await WriteRawPacketHeaderAsync(stream, 2, seq + 1, guard.Token);
+            await stream.WriteAsync(new byte[] { 1, (byte)'x' }, guard.Token);
+            await stream.FlushAsync(guard.Token);
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-bad-sequence")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT s FROM t";
+        var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await Assert.ThrowsAsync<IOException>(() => reader.ReadAsync(guard.Token));
+        Assert.Equal(ConnectionState.Broken, connection.State);
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task ConcurrentSequentialReadersDecodeIndependentRowStreams()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        const int clients = 4;
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var handlers = new List<Task>();
+        var accepting = Task.Run(async () =>
+        {
+            for (var i = 0; i < clients; i++)
+            {
+                var socket = await listener.AcceptTcpClientAsync(guard.Token);
+                handlers.Add(Task.Run(async () =>
+                {
+                    using (socket)
+                    using (var stream = socket.GetStream())
+                    {
+                        await AuthenticateAsync(stream, guard.Token);
+                        while (true)
+                        {
+                            var query = await TryReadPacketAsync(stream, guard.Token);
+                            if (query is null) break;
+                            if (query[0] == 0x1F) { await WritePacketAsync(stream, 1, Ok(), guard.Token); continue; }
+                            Assert.Equal(0x03, query[0]);
+                            Assert.Equal("SELECT id FROM t", Encoding.UTF8.GetString(query, 1, query.Length - 1));
+                            var seq = await SendHeaderAsync(stream, 1, ("id", 3));
+                            for (var row = 1; row <= 5; row++) await WritePacketAsync(stream, seq++, Row(row.ToString()), guard.Token);
+                            await WritePacketAsync(stream, seq++, Eof(), guard.Token);
+                        }
+                    }
+                }, guard.Token));
+            }
+        }, guard.Token);
+        var peer = Task.Run(async () => { await accepting; await Task.WhenAll(handlers); }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-concurrent")).Build();
+        var work = Enumerable.Range(0, clients).Select(async _ =>
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+            for (var iteration = 0; iteration < 5; iteration++)
+            {
+                using var command = connection.CreateCommand();
+                command.CommandText = "SELECT id FROM t";
+                await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+                var sum = 0;
+                while (await reader.ReadAsync(guard.Token)) sum += reader.GetInt32(0);
+                Assert.Equal(15, sum);
+                await reader.CloseAsync();
+            }
+            await connection.CloseAsync();
+        });
+        await Task.WhenAll(work).WaitAsync(guard.Token);
+        await peer.WaitAsync(guard.Token);
+    }
 }
