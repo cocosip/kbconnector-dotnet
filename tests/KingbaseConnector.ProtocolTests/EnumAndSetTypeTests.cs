@@ -183,6 +183,31 @@ public sealed class EnumAndSetTypeTests
         }
     }
 
+    [Fact]
+    public async Task DomainsUseResolvedCodecsForTypedGetters()
+    {
+        var int8 = Types.Single(type => type.Name == "int8");
+        var interval = new PgTypeDescription(First + 20, PgNamespace, "interval", 16, 'b', 'T', 0, 0, 0, -1);
+        var date = new PgTypeDescription(First + 21, PgNamespace, "date", 4, 'b', 'D', 0, 0, 0, -1);
+        var time = new PgTypeDescription(First + 22, PgNamespace, "time", 8, 'b', 'D', 0, 0, 0, -1);
+        var myInterval = new PgTypeDescription(First + 23, SchemaNamespace, "my_interval", 16, 'd', 'T', interval.Oid, 0, 0, -1, "public");
+        var myDate = new PgTypeDescription(First + 24, SchemaNamespace, "my_date", 4, 'd', 'D', date.Oid, 0, 0, -1, "public");
+        var myTime = new PgTypeDescription(First + 25, SchemaNamespace, "my_time", 8, 'd', 'D', time.Oid, 0, 0, -1, "public");
+        var myBig = new PgTypeDescription(First + 26, SchemaNamespace, "my_big", 8, 'd', 'N', int8.Oid, 0, 0, -1, "public");
+        var catalog = await LoadWithLabels(new Dictionary<string, string?>(), interval, date, time, myInterval, myDate, myTime, myBig);
+        using var reader = new KingbaseDataReader(
+            [new PgTextResult(
+                [new("interval", 0, 0, myInterval.Oid, 16, -1), new("time", 0, 0, myTime.Oid, 8, -1),
+                 new("date", 0, 0, myDate.Oid, 4, -1), new("big", 0, 0, myBig.Oid, 8, -1)],
+                [new string?[] { "1 day 02:03:04", "12:34:56.123456", "2024-02-29", "42" }], "SELECT 1",
+                dateStyle: "ISO, MDY", intervalStyle: "postgres")], catalog);
+        Assert.True(reader.Read());
+        Assert.Equal(TimeSpan.Parse("1.02:03:04", CultureInfo.InvariantCulture), reader.GetFieldValue<TimeSpan>(0));
+        Assert.Equal(TimeOnly.FromTimeSpan(TimeSpan.Parse("12:34:56.123456", CultureInfo.InvariantCulture)), reader.GetFieldValue<TimeOnly>(1));
+        Assert.Equal(new DateOnly(2024, 2, 29), reader.GetFieldValue<DateOnly>(2));
+        Assert.Equal(42u, reader.GetFieldValue<uint>(3));
+    }
+
     [Theory]
     [InlineData("routine_type_enum", 'N', 0, 0)]
     [InlineData("routine_type_enum", 'E', 23, 0)]

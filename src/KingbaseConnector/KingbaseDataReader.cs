@@ -129,20 +129,21 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     {
         var type = _catalog.ByOid[Column(ordinal).TypeOid];
         if (_streaming is not null) return _streaming.TypedValueAsync<T>(ordinal, _codecs, type, CancellationToken.None).GetAwaiter().GetResult();
-        return ConvertFieldValue<T>(type, provider => provider ? GetProviderSpecificValue(ordinal) : GetValue(ordinal));
+        return ConvertFieldValue<T>(type, provider => provider ? GetProviderSpecificValue(ordinal) : GetValue(ordinal), _codecs.ResolveName(type.Oid));
     }
-    internal static T ConvertFieldValue<T>(PgTypeDescription type, Func<bool, object> value)
+    internal static T ConvertFieldValue<T>(PgTypeDescription type, Func<bool, object> value, string? resolvedCodec = null)
     {
-        if (typeof(T) == typeof(uint) && type.CodecName == "int8") return (T)(object)checked((uint)(long)value(false));
-        if (typeof(T) == typeof(ulong) && type.CodecName == "int16") return (T)(object)(ulong)(BigInteger)value(false);
+        var codec = resolvedCodec ?? type.CodecName;
+        if (typeof(T) == typeof(uint) && codec == "int8") return (T)(object)checked((uint)(long)value(false));
+        if (typeof(T) == typeof(ulong) && codec == "int16") return (T)(object)(ulong)(BigInteger)value(false);
         if (typeof(T) == typeof(DateTimeOffset)) return (T)(object)((KingbaseTimestampTz)value(true)).ToDateTimeOffset();
-        if (typeof(T) == typeof(TimeSpan) && type.Name == "interval") return (T)(object)((KingbaseInterval)value(false)).ToTimeSpan();
+        if (typeof(T) == typeof(TimeSpan) && codec == "interval") return (T)(object)((KingbaseInterval)value(false)).ToTimeSpan();
 #if NET6_0_OR_GREATER
-        if (typeof(T) == typeof(DateOnly)) return (T)(object)(type.CodecName == "mysql_date"
+        if (typeof(T) == typeof(DateOnly)) return (T)(object)(codec == "mysql_date"
             ? DateOnly.FromDateTime(((KingbaseMySqlDate)value(true)).ToDateTime()) : ((KingbaseDate)value(true)).ToDateOnly());
         if (typeof(T) == typeof(TimeOnly))
         {
-            if (type.Name != "time")
+            if (codec is not ("time" or "sqlserver_time" or "mysql_time"))
                 throw new InvalidCastException("TimeOnly access requires a TIME column.");
             var time = (TimeSpan)value(false);
             if (time.Ticks < 0 || time.Ticks >= TimeSpan.TicksPerDay) throw new OverflowException("This TIME duration cannot be represented by TimeOnly.");

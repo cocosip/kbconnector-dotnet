@@ -206,7 +206,8 @@ internal sealed partial class KingbaseReaderExecution
     internal Task<T> TypedValueAsync<T>(int ordinal, PgTextCodecs codecs, PgTypeDescription type, CancellationToken token) => RunAsync(async call =>
     {
         await MaterializeAsync(ordinal, call).ConfigureAwait(false);
-        return KingbaseDataReader.ConvertFieldValue<T>(type, provider => codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, provider));
+            return KingbaseDataReader.ConvertFieldValue<T>(type,
+                provider => codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, provider), codecs.ResolveName(type.Oid));
     }, token);
     async Task MaterializeAsync(int ordinal, CancellationToken token)
     {
