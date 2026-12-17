@@ -51,6 +51,33 @@ internal sealed class PgMySqlPool
             {
                 if (((WeakReference<PgMySqlPool>)state!).TryGetTarget(out var pool)) pool.Prune();
             }, new WeakReference<PgMySqlPool>(this), TimeSpan.FromSeconds(cadence), TimeSpan.FromSeconds(cadence));
+        if (_minimum > 0) _ = WarmUpAsync(_generation);
+    }
+
+    async Task WarmUpAsync(long generation)
+    {
+        using var deadline = _timeout > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(_timeout)) : null;
+        var token = deadline?.Token ?? CancellationToken.None;
+        while (true)
+        {
+            lock (_sync)
+            {
+                if (_disposed || _generation != generation || _idle.Count >= _minimum || _idle.Count >= _slots.CurrentCount) return;
+            }
+            PgMySqlSession session;
+            try { session = await PgMySqlConnector.OpenAsync(_configuration, token, _passwordProvider).ConfigureAwait(false); }
+            catch { return; }
+            var keep = false;
+            lock (_sync)
+            {
+                if (!_disposed && _generation == generation && _idle.Count < _minimum && _idle.Count < _slots.CurrentCount)
+                {
+                    _idle.Push(new Entry(generation, session));
+                    keep = true;
+                }
+            }
+            if (!keep) { session.Dispose(); return; }
+        }
     }
 
     internal async Task<Lease> RentAsync(CancellationToken caller)
