@@ -56,6 +56,39 @@ public sealed class KingbaseCursor
     public async Task<KingbaseDataReader> FetchBackwardStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
         => await FetchAsync(count, backward: true, streaming: true, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>Fetches the row at a one-based absolute position (negative counts from the end; zero selects no row). Requires a scrollable server cursor.</summary>
+    public Task<KingbaseDataReader> FetchAbsoluteAsync(long position, CancellationToken cancellationToken = default)
+        => FetchPositionAsync("ABSOLUTE " + position.ToString(System.Globalization.CultureInfo.InvariantCulture), streaming: false, cancellationToken);
+
+    /// <summary>Fetches the row at a one-based absolute position into a sequential-access reader. Requires a scrollable server cursor.</summary>
+    public Task<KingbaseDataReader> FetchAbsoluteStreamingAsync(long position, CancellationToken cancellationToken = default)
+        => FetchPositionAsync("ABSOLUTE " + position.ToString(System.Globalization.CultureInfo.InvariantCulture), streaming: true, cancellationToken);
+
+    /// <summary>Fetches the first row into a buffered reader. Requires a scrollable server cursor.</summary>
+    public Task<KingbaseDataReader> FetchFirstAsync(CancellationToken cancellationToken = default)
+        => FetchPositionAsync("FIRST", streaming: false, cancellationToken);
+
+    /// <summary>Fetches the first row into a sequential-access reader. Requires a scrollable server cursor.</summary>
+    public Task<KingbaseDataReader> FetchFirstStreamingAsync(CancellationToken cancellationToken = default)
+        => FetchPositionAsync("FIRST", streaming: true, cancellationToken);
+
+    /// <summary>Fetches the last row into a buffered reader. Requires a scrollable server cursor.</summary>
+    public Task<KingbaseDataReader> FetchLastAsync(CancellationToken cancellationToken = default)
+        => FetchPositionAsync("LAST", streaming: false, cancellationToken);
+
+    /// <summary>Fetches the last row into a sequential-access reader. Requires a scrollable server cursor.</summary>
+    public Task<KingbaseDataReader> FetchLastStreamingAsync(CancellationToken cancellationToken = default)
+        => FetchPositionAsync("LAST", streaming: true, cancellationToken);
+
+    async Task<KingbaseDataReader> FetchPositionAsync(string position, bool streaming, CancellationToken cancellationToken)
+    {
+        if (!IsValid) throw new InvalidOperationException("The Kingbase refcursor is no longer valid on this connection.");
+        using var command = new KingbaseCommand(
+            "FETCH " + position + " FROM \"" + Name.Replace("\"", "\"\"") + "\"", _connection);
+        return await command.ExecuteReaderAsync(streaming ? CommandBehavior.SequentialAccess : CommandBehavior.Default,
+            cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Closes the server cursor when it is still valid; an already invalid cursor is a no-op.</summary>
     public async Task CloseAsync(CancellationToken cancellationToken = default)
     {
