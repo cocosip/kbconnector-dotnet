@@ -1009,4 +1009,137 @@ public sealed class MySqlStreamingReaderTests
         await connection.CloseAsync();
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task ClosingStreamingProcedureReaderEarlyMapsOutputsAndLeavesConnectionUsable()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var prelude = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(prelude);
+            Assert.Equal("SET @kb_param_1 = 5", Encoding.UTF8.GetString(prelude!, 1, prelude.Length - 1));
+            await WritePacketAsync(stream, 1, Ok(), guard.Token);
+            var call = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(call);
+            Assert.Equal("CALL proc_io(2, @kb_param_1, @kb_param_2)", Encoding.UTF8.GetString(call!, 1, call.Length - 1));
+            await SendScalarAsync(stream, "7", guard.Token);
+            var output = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(output);
+            Assert.Equal("SELECT @kb_param_1 AS `b`, @kb_param_2 AS `c`", Encoding.UTF8.GetString(output!, 1, output.Length - 1));
+            await WritePacketAsync(stream, 1, new byte[] { 2 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("b", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Column("c", 15), guard.Token);
+            await WritePacketAsync(stream, 4, Eof(), guard.Token);
+            await WritePacketAsync(stream, 5, Row("6", "done"), guard.Token);
+            await WritePacketAsync(stream, 6, Eof(), guard.Token);
+            var next = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(next);
+            Assert.Equal("SELECT 3", Encoding.UTF8.GetString(next!, 1, next.Length - 1));
+            await SendScalarAsync(stream, "3", guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-proc-early-close")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandType = CommandType.StoredProcedure;
+        command.CommandText = "proc_io";
+        var inout = new KingbaseParameter("b", 5) { Direction = ParameterDirection.InputOutput };
+        var output = new KingbaseParameter("c", null) { Direction = ParameterDirection.Output };
+        command.Parameters.Add(new KingbaseParameter("a", 2));
+        command.Parameters.Add(inout);
+        command.Parameters.Add(output);
+        await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token))
+        {
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(7, reader.GetInt32(0));
+            await reader.CloseAsync();
+        }
+        Assert.Equal(6, Convert.ToInt32(inout.Value));
+        Assert.Equal("done", output.Value);
+        using var next = connection.CreateCommand();
+        next.CommandText = "SELECT 3";
+        Assert.Equal(3, Convert.ToInt32(await next.ExecuteScalarAsync(guard.Token)));
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task PooledConcurrentSequentialReadersStressReuseAndRefill()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var handlers = new List<Task>();
+        var acceptStop = new CancellationTokenSource();
+        var accepting = Task.Run(async () =>
+        {
+            while (!acceptStop.IsCancellationRequested)
+            {
+                TcpClient socket;
+                try { socket = await listener.AcceptTcpClientAsync(acceptStop.Token); }
+                catch (OperationCanceledException) { break; }
+                var handler = Task.Run(async () =>
+                {
+                    using (socket)
+                    using (var stream = socket.GetStream())
+                    {
+                        await AuthenticateAsync(stream, guard.Token);
+                        while (true)
+                        {
+                            var packet = await TryReadPacketAsync(stream, guard.Token);
+                            if (packet is null) break;
+                            if (packet[0] == 0x1F) { await WritePacketAsync(stream, 1, Ok(), guard.Token); continue; }
+                            Assert.Equal(0x03, packet[0]);
+                            var sql = Encoding.UTF8.GetString(packet, 1, packet.Length - 1);
+                            if (sql == "SELECT 1") await SendScalarAsync(stream, "1", guard.Token);
+                            else
+                            {
+                                Assert.Equal("SELECT v FROM t", sql);
+                                var seq = await SendHeaderAsync(stream, 1, ("v", 3));
+                                await WritePacketAsync(stream, seq++, Row("1"), guard.Token);
+                                await WritePacketAsync(stream, seq++, Row("2"), guard.Token);
+                                await WritePacketAsync(stream, seq++, Row("3"), guard.Token);
+                                await WritePacketAsync(stream, seq++, Eof(), guard.Token);
+                            }
+                        }
+                    }
+                }, guard.Token);
+                lock (handlers) handlers.Add(handler);
+            }
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(
+            ConnectionString(port, "mysql-streaming-pool-stress").Replace(
+                "Pooling=false", "Pooling=true;Min Pool Size=2;Max Pool Size=4")).Build();
+        var work = Enumerable.Range(0, 8).Select(async _ =>
+        {
+            for (var iteration = 0; iteration < 4; iteration++)
+            {
+                await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+                using var command = connection.CreateCommand();
+                command.CommandText = "SELECT v FROM t";
+                await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+                var sum = 0;
+                var count = 0;
+                while (await reader.ReadAsync(guard.Token)) { sum += reader.GetInt32(0); count++; }
+                Assert.Equal(3, count);
+                Assert.Equal(6, sum);
+                await reader.CloseAsync();
+                await connection.CloseAsync();
+            }
+        });
+        await Task.WhenAll(work).WaitAsync(guard.Token);
+        dataSource.ClearPool();
+        acceptStop.Cancel();
+        await accepting.WaitAsync(guard.Token);
+        Task[] pending;
+        lock (handlers) pending = handlers.ToArray();
+        await Task.WhenAll(pending).WaitAsync(guard.Token);
+        acceptStop.Dispose();
+    }
 }
