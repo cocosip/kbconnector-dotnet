@@ -1,0 +1,89 @@
+# Connection String Parameters
+
+KingbaseConnector accepts ADO.NET connection strings through `KingbaseConnection`, `KingbaseConnectionStringBuilder` and `KingbaseDataSourceBuilder`. Keys are case-insensitive. Spaces inside a key are optional, so `Maximum Pool Size` and `MaximumPoolSize` select the same setting. Unknown keys and invalid values throw `ArgumentException` during parsing or validation.
+
+The default settings target PostgreSQL-derived PG-wire. Selecting `Wire Protocol=MySql` switches to the native MySQL client protocol; it does not translate SQL.
+
+## All parameters
+
+| Key | Aliases / accepted forms | Type and default | Description |
+| --- | --- | --- | --- |
+| `Host` | `Server`, `Data Source`, `DataSource` | string, required | Host name or comma-separated host list. Each endpoint must be nonempty. |
+| `Port` | — | integer `1..65535`, default `54321` | Port, comma-separated port list matching the host list, or one port shared by every host. `Wire Protocol=MySql` requires this key to be explicitly present. |
+| `Database` | `Initial Catalog`, `InitialCatalog` | string, required | Database name. |
+| `Username` | `User ID`, `UserID`, `User Name`, `User`, `UID` | string, required | Login user. |
+| `Password` | `Pwd` | string, default empty | Login password. If empty, the driver can resolve `PGPASSWORD`, a named passfile, or a configured password provider. |
+| `Passfile` | — | string, default empty | File used for password lookup when no explicit password is available. `PGPASSFILE` is consulted when this key is empty. No ambient `~/.pgpass` is read. |
+| `Tcp Keepalive` | `TcpKeepalive` | boolean, default `false` | Enables OS-level `SO_KEEPALIVE` on physical sockets. Platform default timeout/probe intervals are used. This is independent of SQL keepalive. |
+| `Wire Protocol` | `WireProtocol` | enum, default `PostgreSql` | `PostgreSql` selects the PG-wire client used by all compatibility modes. `MySql` selects the explicit native MySQL backend. |
+| `Compatibility Mode` | `CompatibilityMode` | enum, default `Auto` | Server SQL semantics: `Auto`, `PostgreSql`, `Oracle`, `MySql` or `SqlServer`. `Auto` requires verified server-mode discovery. With `Wire Protocol=MySql`, only `Auto` or `MySql` are accepted. |
+| `SSL Mode` | `SSLMode` | enum, default `VerifyFull` | `Disable`: unencrypted. `Require`: encrypted transport without certificate verification. `VerifyFull`: encrypted transport with trusted certificate and hostname verification. |
+| `Root Certificate` | `RootCertificate` | string, default empty | Private CA certificate file used as the trust anchor for `VerifyFull`. PEM bundles and DER certificates are supported. An explicit root certificate with any other `SSL Mode` is rejected. |
+| `Pooling` | — | boolean, default `true` | Enables provider-managed pooling. `false` creates dedicated sessions for each open connection. |
+| `Minimum Pool Size` | `Min Pool Size`, `MinPoolSize` | integer, default `0` | Desired number of idle pooled sessions. The native MySQL pool currently performs initial background warmup; continuous replenishment after consumption or expiry remains an open feature. Must not exceed `Maximum Pool Size`. |
+| `Maximum Pool Size` | `Max Pool Size`, `MaxPoolSize` | integer `>=1`, default `100` | Maximum concurrent pooled leases and configured pool capacity. |
+| `Timeout` | `Connection Timeout`, `ConnectionTimeout` | integer `>=0` seconds, default `15` | Open timeout covering pool wait, initialization and validation. `0` disables the timeout. |
+| `Target Session Attributes` | `TargetSessionAttributes` | enum, default `Any` | Server role routing: `Any`, `Primary`, `Standby`, `PreferPrimary` or `PreferStandby`. Hyphens/spaces in string values are ignored. |
+| `Command Timeout` | `CommandTimeout` | integer `>=0` seconds, default `30` | Default command lifetime, including application pauses while a streaming reader is open. `0` means unlimited. Individual commands can override it. |
+| `Max Auto Prepare` | `MaxAutoPrepare` | integer `0..64`, default `0` | Maximum number of automatically prepared statements per physical PG-wire session. `0` disables automatic preparation. |
+| `Auto Prepare Min Usages` | `AutoPrepareMinUsages` | integer `>=1`, default `5` | Number of successful executions of the same SQL/type signature before automatic preparation is attempted. |
+| `Cleanup Timeout` | `CleanupTimeout` | integer `>=1` seconds, default `5` | Bound for reader close draining, rollback cleanup and session retirement work that must synchronize independently of the command deadline. |
+| `Connection Idle Lifetime` | `ConnectionIdleLifetime` | integer `>=0` seconds, default `300` | Time an idle pooled session may remain in the pool before pruning. `0` disables idle expiry. |
+| `Connection Pruning Interval` | `ConnectionPruningInterval` | integer `>=1` seconds, default `10` | Interval for background pool pruning and related maintenance. |
+| `Connection Lifetime` | `ConnectionLifetime` | integer `>=0` seconds, default `0` | Maximum lifetime of a pooled session since creation. `0` disables age-based retirement. |
+| `Keep Alive` | `KeepAlive` | integer `>=0` seconds, default `0` | Interval for pool-idle SQL liveness probing. `0` disables heartbeat probes. For PG-wire this sends the pool liveness query; for native MySQL this resets and validates the idle session. A leased session is not interrupted. |
+| `Application Name` | `ApplicationName` | string, default empty | Optional application identifier. |
+| `Search Path` | `SearchPath` | string, default empty | Startup search-path setting where supported by the selected backend. |
+| `Client Encoding` | `ClientEncoding` | string, default `UTF8` | Protocol text encoding. Only `UTF8` and `UTF-8` (case-insensitive) are accepted and normalized to `UTF8`. |
+| `Timezone` | `Time Zone`, `TimeZone` | string, default empty | Startup timezone setting where supported by the selected backend. |
+
+## Enumerations
+
+| Setting | Values |
+| --- | --- |
+| `Wire Protocol` | `PostgreSql`, `MySql` |
+| `Compatibility Mode` | `Auto`, `PostgreSql`, `Oracle`, `MySql`, `SqlServer` |
+| `SSL Mode` | `Disable`, `Require`, `VerifyFull` |
+| `Target Session Attributes` | `Any`, `Primary`, `Standby`, `PreferPrimary`, `PreferStandby` |
+
+Enum names are case-insensitive. Values are parsed when assigned and invalid names throw immediately.
+
+## Password and credential handling
+
+Resolution order is: explicit `Password`, then `PGPASSWORD`, then the `Passfile`/`PGPASSFILE` entry matching host, port, database and user. `builder.PasswordProvider` overrides credentials supplied through those sources; the provider is invoked for each new physical session and not for ordinary idle reuse. `ToString()` and `GetRedactedConnectionString()` omit the explicit password, but other application values may still be present; use an allowlist if logging configuration.
+
+## Examples
+
+PG-wire in one of the four compatibility modes, using a private CA:
+
+```text
+Host=localhost;Port=54321;Database=app;Username=user;
+SSL Mode=VerifyFull;Root Certificate=/etc/ssl/kingbase-ca.crt;
+Compatibility Mode=PostgreSql;Maximum Pool Size=20;Minimum Pool Size=2;
+Connection Lifetime=600;Keep Alive=30;Command Timeout=60
+```
+
+Unencrypted local development:
+
+```text
+Host=localhost;Port=54321;Database=app;Username=user;Password=secret;
+SSL Mode=Disable;Pooling=false
+```
+
+Explicit native MySQL wire:
+
+```text
+Host=127.0.0.1;Port=3306;Database=app;Username=user;Password=secret;
+Wire Protocol=MySql;SSL Mode=Require;Maximum Pool Size=10;Keep Alive=30
+```
+
+## Validation notes
+
+- `Host`, `Database` and `Username` must be explicitly specified.
+- A comma-separated `Port` list must match the number of hosts, or a single port is applied to every host.
+- `Minimum Pool Size` cannot exceed `Maximum Pool Size`.
+- `Root Certificate` requires `SSL Mode=VerifyFull`.
+- Native MySQL wire requires an explicit `Port` and `Compatibility Mode` of `Auto` or `MySql`.
+- `Cleanup Timeout`, `Connection Pruning Interval` and `Auto Prepare Min Usages` must be at least 1 second/usage.
+- `Max Auto Prepare` is restricted to `0..64`.
+- `Port` must be in `1..65535`; a port cannot be specified as zero.
