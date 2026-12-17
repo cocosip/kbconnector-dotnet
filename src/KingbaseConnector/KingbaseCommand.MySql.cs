@@ -18,6 +18,8 @@ public sealed partial class KingbaseCommand
         bool hasBatch;
         lock (_sync) hasBatch = _batch is not null;
         if (hasBatch) return await ExecuteMySqlBatchAsync(behavior, caller).ConfigureAwait(false);
+        if ((behavior & CommandBehavior.SequentialAccess) != 0 && (behavior & CommandBehavior.SchemaOnly) == 0)
+            return await ExecuteMySqlStreamingAsync(behavior, caller).ConfigureAwait(false);
         KingbaseConnection connection;
         string text;
         List<string>? procedurePrelude = null;
@@ -38,7 +40,7 @@ public sealed partial class KingbaseCommand
             const CommandBehavior known = CommandBehavior.SingleResult | CommandBehavior.SingleRow |
                 CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess | CommandBehavior.CloseConnection;
             if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
-            if ((behavior & (CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess)) != 0)
+            if ((behavior & CommandBehavior.KeyInfo) != 0)
                 throw new NotSupportedException("This CommandBehavior is not implemented for the native MySQL wire backend.");
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for the native MySQL wire backend.");
             if (_type is not (CommandType.Text or CommandType.StoredProcedure))
@@ -142,6 +144,120 @@ public sealed partial class KingbaseCommand
             if (session is not null) connection.EndMySqlExecution(this, session, generation);
             lock (_sync) if (ReferenceEquals(_cancel, cancel)) { _cancel = null; _executing = false; }
             cancel.Dispose();
+        }
+    }
+
+    async Task<KingbaseDataReader> ExecuteMySqlStreamingAsync(CommandBehavior behavior, CancellationToken caller)
+    {
+        KingbaseConnection connection;
+        string text;
+        PgMySqlPreparedCommand? preparedCommand = null;
+        uint preparedStatementId = 0;
+        int preparedParameterCount = 0;
+        string? preparedSql = null;
+        PgMySqlSession? preparedOwner = null;
+        long preparedGeneration = 0;
+        int timeout;
+        CancellationTokenSource cancel;
+        lock (_sync)
+        {
+            EnsureEditable();
+            caller.ThrowIfCancellationRequested();
+            const CommandBehavior known = CommandBehavior.SingleResult | CommandBehavior.SingleRow |
+                CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo | CommandBehavior.SequentialAccess | CommandBehavior.CloseConnection;
+            if ((behavior & ~known) != 0) throw new ArgumentOutOfRangeException(nameof(behavior));
+            if ((behavior & (CommandBehavior.KeyInfo | CommandBehavior.SchemaOnly)) != 0)
+                throw new NotSupportedException("Native MySQL SequentialAccess does not combine with KeyInfo or SchemaOnly.");
+            if (_batch is not null) throw new NotSupportedException("Batches are not implemented for native MySQL streaming.");
+            if (_type != CommandType.Text)
+                throw new NotSupportedException("Native MySQL SequentialAccess is implemented for Text commands only.");
+            if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
+            connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
+            if (_mySqlStatementId != 0)
+            {
+                preparedCommand = PgMySqlParameterBinder.Prepare(_text, _parameters);
+                text = preparedCommand.Sql;
+                preparedStatementId = _mySqlStatementId;
+                preparedParameterCount = _mySqlStatementParameterCount;
+                preparedSql = _mySqlStatementSql;
+                preparedOwner = _mySqlStatementOwner;
+                preparedGeneration = _mySqlStatementGeneration;
+            }
+            else text = PgMySqlParameterBinder.Bind(_text, _parameters);
+            timeout = _timeout ?? connection.DefaultCommandTimeout;
+            cancel = new CancellationTokenSource();
+            _cancel = cancel;
+            _executing = true;
+        }
+        PgMySqlSession? session = null;
+        long generation = 0;
+        var published = false;
+        using var deadline = new CancellationTokenSource();
+        using var stop = new CancellationTokenSource();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, cancel.Token, deadline.Token);
+        var elapsed = Stopwatch.StartNew();
+        var timer = timeout == 0 ? Task.CompletedTask : WatchDeadline((long)timeout * 1000, elapsed, deadline, stop.Token);
+        try
+        {
+            (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
+            var usePrepared = preparedCommand is not null && preparedStatementId != 0 &&
+                ReferenceEquals(preparedOwner, session) && preparedGeneration == generation &&
+                preparedSql == preparedCommand.Sql;
+            PgMySqlSession.ResultStream stream;
+            if (usePrepared)
+            {
+                if (preparedCommand!.Parameters.Count != preparedParameterCount)
+                    throw new InvalidOperationException("The prepared MySQL statement parameter count changed; call Prepare again.");
+                stream = await session.OpenPreparedStreamAsync(preparedStatementId, preparedCommand.Parameters, linked.Token).ConfigureAwait(false);
+            }
+            else stream = await session.OpenTextStreamAsync(text, linked.Token).ConfigureAwait(false);
+            var reader = new KingbaseDataReader(stream, PgTypeCatalog.MySqlText(), behavior, timeout, connection.CleanupTimeout, elapsed,
+                r =>
+                {
+                    connection.ReleaseMySqlReader(r, session, generation, (behavior & CommandBehavior.CloseConnection) != 0);
+                    ReleaseStreamingExecution(cancel);
+                    cancel.Dispose();
+                },
+                () => connection.AbortMySqlExecution(this, session, generation));
+            connection.PublishMySqlReader(this, session, generation, reader);
+            lock (_sync) if (ReferenceEquals(_cancel, cancel)) _streamingPublished = true;
+            published = true;
+            return reader;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw new TimeoutException("The native MySQL command timed out.");
+        }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw;
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw new OperationCanceledException("The native MySQL command was cancelled.", caller);
+        }
+        catch (IOException)
+        {
+            if (session is not null) connection.AbortMySqlExecution(this, session, generation);
+            throw;
+        }
+        catch (PgMySqlException error)
+        {
+            throw error.ToPublicException();
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await timer.ConfigureAwait(false); } catch { }
+            if (!published)
+            {
+                if (session is not null) connection.EndMySqlExecution(this, session, generation);
+                lock (_sync) if (ReferenceEquals(_cancel, cancel)) { _cancel = null; _executing = false; }
+                cancel.Dispose();
+            }
         }
     }
 

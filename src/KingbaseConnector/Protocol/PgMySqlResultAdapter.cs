@@ -3,14 +3,12 @@ using System.Globalization;
 
 namespace KingbaseConnector.Protocol;
 
-/// <summary>Adapts native MySQL text results into the buffered PG-shaped result list used by KingbaseDataReader.</summary>
+/// <summary>Adapts native MySQL results into the PG-shaped text representation used by KingbaseDataReader.</summary>
 internal static class PgMySqlResultAdapter
 {
     internal static IReadOnlyList<PgTextResult> Adapt(IReadOnlyList<PgMySqlResult> results, CommandBehavior behavior)
     {
         if (results is null) throw new ArgumentNullException(nameof(results));
-        var catalog = PgTypeCatalog.MySqlText();
-        var codecs = new PgTextCodecs(catalog);
         var singleResult = (behavior & (CommandBehavior.SingleResult | CommandBehavior.SingleRow)) != 0;
         var singleRow = (behavior & CommandBehavior.SingleRow) != 0;
         var adapted = new List<PgTextResult>();
@@ -23,36 +21,13 @@ internal static class PgMySqlResultAdapter
             }
             else
             {
-                var columns = new List<PgColumnDescription>(result.Columns.Count);
-                var types = new PgTypeDescription[result.Columns.Count];
-                for (var i = 0; i < result.Columns.Count; i++)
-                {
-                    types[i] = TypeFor(catalog, result.ColumnDefinitions[i]);
-                    columns.Add(new PgColumnDescription(result.Columns[i], 0, 0, types[i].Oid, types[i].Size, -1));
-                }
-                var rows = new List<IReadOnlyList<string?>>();
+                var shape = new PgMySqlStreamShape(result.ColumnDefinitions);
                 for (var rowIndex = 0; rowIndex < result.Rows.Count; rowIndex++)
                 {
                     if (singleRow && rowIndex > 0) break;
-                    var row = new string?[result.Columns.Count];
-                    for (var column = 0; column < row.Length; column++)
-                    {
-                        var value = PgMySqlValueConverter.Convert(result.ColumnDefinitions[column], result.RawRows[rowIndex][column]);
-                        if (value is null) continue;
-                        var type = types[column];
-                        var converted = type.Name switch
-                        {
-                            "int2" => (object)System.Convert.ToInt16(value, CultureInfo.InvariantCulture),
-                            "int4" => System.Convert.ToInt32(value, CultureInfo.InvariantCulture),
-                            "int8" => System.Convert.ToInt64(value, CultureInfo.InvariantCulture),
-                            "numeric" => value is ulong unsigned ? (decimal)unsigned : System.Convert.ToDecimal(value, CultureInfo.InvariantCulture),
-                            _ => value
-                        };
-                        row[column] = codecs.Encode(type.Oid, converted);
-                    }
-                    rows.Add(row);
+                    shape.Rows.Add(shape.ConvertRow(result.RawRows[rowIndex]));
                 }
-                adapted.Add(new PgTextResult(columns, rows, null, "ISO, MDY", "postgres"));
+                adapted.Add(shape.Header);
             }
             if (singleResult) break;
         }
@@ -68,7 +43,9 @@ internal static class PgMySqlResultAdapter
         return Adapt(new[] { new PgMySqlResult(names, Array.Empty<string?[]>(), 0, 0, columns) }, behavior);
     }
 
-    static PgTypeDescription TypeFor(PgTypeCatalog catalog, PgMySqlColumn column)
+    internal static PgMySqlStreamShape CreateStreamShape(IReadOnlyList<PgMySqlColumn> definitions) => new(definitions);
+
+    internal static PgTypeDescription TypeFor(PgTypeCatalog catalog, PgMySqlColumn column)
     {
         var clr = PgMySqlTypeMap.GetClrType(column);
         var name = clr == typeof(byte[]) ? "bytea"
@@ -83,5 +60,51 @@ internal static class PgMySqlResultAdapter
             : clr == typeof(ulong) ? "numeric"
             : "text";
         return catalog.ByName["pg_catalog." + name];
+    }
+}
+
+/// <summary>Incrementally converts raw native MySQL rows into the PG-shaped text representation used by the reader.</summary>
+internal sealed class PgMySqlStreamShape
+{
+    internal readonly PgMySqlColumn[] Definitions;
+    readonly PgTypeDescription[] _types;
+    readonly PgTextCodecs _codecs;
+    internal readonly List<IReadOnlyList<string?>> Rows = new();
+    internal readonly PgTextResult Header;
+
+    internal PgMySqlStreamShape(IReadOnlyList<PgMySqlColumn> definitions)
+    {
+        Definitions = definitions.ToArray();
+        var catalog = PgTypeCatalog.MySqlText();
+        _codecs = new PgTextCodecs(catalog);
+        _types = new PgTypeDescription[Definitions.Length];
+        var columns = new PgColumnDescription[Definitions.Length];
+        for (var i = 0; i < Definitions.Length; i++)
+        {
+            _types[i] = PgMySqlResultAdapter.TypeFor(catalog, Definitions[i]);
+            columns[i] = new PgColumnDescription(Definitions[i].Name, 0, 0, _types[i].Oid, _types[i].Size, -1);
+        }
+        Header = new PgTextResult(columns, Rows, null, "ISO, MDY", "postgres");
+    }
+
+    internal IReadOnlyList<string?> ConvertRow(IReadOnlyList<byte[]?> raw)
+    {
+        var row = new string?[Definitions.Length];
+        for (var column = 0; column < row.Length; column++)
+        {
+            var value = PgMySqlValueConverter.Convert(Definitions[column], raw[column]);
+            if (value is null) continue;
+            var type = _types[column];
+            var converted = type.Name switch
+            {
+                "int2" => (object)System.Convert.ToInt16(value, CultureInfo.InvariantCulture),
+                "int4" => System.Convert.ToInt32(value, CultureInfo.InvariantCulture),
+                "int8" => System.Convert.ToInt64(value, CultureInfo.InvariantCulture),
+                "numeric" => value is ulong unsigned ? (decimal)unsigned : System.Convert.ToDecimal(value, CultureInfo.InvariantCulture),
+                _ => value
+            };
+            row[column] = _codecs.Encode(type.Oid, converted);
+        }
+        return row;
     }
 }

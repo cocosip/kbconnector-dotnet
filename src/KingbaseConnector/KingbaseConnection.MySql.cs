@@ -49,6 +49,31 @@ public sealed partial class KingbaseConnection
         }
     }
 
+    internal void PublishMySqlReader(KingbaseCommand command, PgMySqlSession session, long generation, KingbaseDataReader reader)
+    {
+        lock (_sync)
+        {
+            if (_state != ConnectionState.Open || !ReferenceEquals(_mySqlSession, session) || _generation != generation ||
+                !ReferenceEquals(_command, command))
+                throw new InvalidOperationException("The Kingbase command no longer owns its connection.");
+            _reader = reader;
+            _command = null;
+            _operationCancel = null;
+        }
+    }
+
+    internal void ReleaseMySqlReader(KingbaseDataReader reader, PgMySqlSession session, long generation, bool closeConnection)
+    {
+        var close = false;
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_mySqlSession, session) || _generation != generation || !ReferenceEquals(_reader, reader)) return;
+            _reader = null;
+            close = closeConnection && _closing is null;
+        }
+        if (close) CloseCoreAsync(disposing: false).GetAwaiter().GetResult();
+    }
+
     internal void CompleteMySqlTransaction(KingbaseCommand command, PgMySqlSession session, long generation,
         KingbaseTransactionOperation operation)
     {

@@ -326,6 +326,34 @@ internal sealed class PgMySqlSession : IDisposable
         return await ReadResultsAsync(first, binary: true, token).ConfigureAwait(false);
     }
 
+    internal async Task<ResultStream> OpenTextStreamAsync(string sql, CancellationToken token = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
+        if (sql is null) throw new ArgumentNullException(nameof(sql));
+        var encoded = Encoding.UTF8.GetBytes(sql);
+        var command = new byte[encoded.Length + 1];
+        command[0] = 0x03;
+        Buffer.BlockCopy(encoded, 0, command, 1, encoded.Length);
+        _packets.StartCommand();
+        await _packets.WriteAsync(command, token).ConfigureAwait(false);
+        var first = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (first.Length == 0) throw new IOException("Empty MySQL streaming query response.");
+        return await ResultStream.StartAsync(this, first, binary: false, token).ConfigureAwait(false);
+    }
+
+    internal async Task<ResultStream> OpenPreparedStreamAsync(uint statementId,
+        IReadOnlyList<KingbaseParameter> parameters, CancellationToken token = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
+        if (statementId == 0) throw new ArgumentOutOfRangeException(nameof(statementId));
+        var command = PgMySqlBinary.BuildExecute(statementId, parameters);
+        _packets.StartCommand();
+        await _packets.WriteAsync(command, token).ConfigureAwait(false);
+        var first = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (first.Length == 0) throw new IOException("Empty MySQL prepared streaming response.");
+        return await ResultStream.StartAsync(this, first, binary: true, token).ConfigureAwait(false);
+    }
+
     async Task<IReadOnlyList<PgMySqlResult>> ReadResultsAsync(byte[] first, bool binary, CancellationToken token)
     {
         var results = new List<PgMySqlResult>();
@@ -521,6 +549,121 @@ internal sealed class PgMySqlSession : IDisposable
         Buffer.BlockCopy(packet, offset, value, 0, length);
         offset += length;
         return value;
+    }
+
+    /// <summary>Reads one result set's rows on demand and advances across result continuations.</summary>
+    internal sealed class ResultStream : IDisposable
+    {
+        readonly PgMySqlSession _session;
+        readonly bool _binary;
+        PgMySqlStreamShape? _shape;
+        PgTextResult? _current;
+        bool _ended;
+        bool _moreResults;
+        bool _disposed;
+        int _recordsAffected = -1;
+
+        ResultStream(PgMySqlSession session, bool binary) { _session = session; _binary = binary; }
+
+        internal PgTextResult CurrentResult => _current ?? throw new InvalidOperationException("The MySQL result stream is not positioned on a result.");
+        internal int RecordsAffected => _recordsAffected;
+        internal bool IsDisposed => _disposed;
+
+        internal static async Task<ResultStream> StartAsync(PgMySqlSession session, byte[] first, bool binary, CancellationToken token)
+        {
+            var stream = new ResultStream(session, binary);
+            await stream.ApplyFirstAsync(first, token).ConfigureAwait(false);
+            return stream;
+        }
+
+        async Task ApplyFirstAsync(byte[] first, CancellationToken token)
+        {
+            if (first.Length == 0) throw new IOException("Empty MySQL query response.");
+            if (first[0] == 0xFF) throw ParseError(first, _session._capabilities);
+            if (first[0] == 0x00)
+            {
+                var ok = _session.ParseOk(first, Array.Empty<string>(), Array.Empty<string?[]>());
+                _recordsAffected = AddAffected(_recordsAffected, ok.AffectedRows);
+                _current = new PgTextResult(Array.Empty<PgColumnDescription>(), Array.Empty<IReadOnlyList<string?>>(),
+                    "UPDATE " + ok.AffectedRows.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                _ended = true;
+                _moreResults = ok.MoreResults;
+                _shape = null;
+                return;
+            }
+            var offset = 0;
+            var columnCount = ReadLenEncInt(first, ref offset);
+            if (columnCount <= 0 || columnCount > 4096 || offset != first.Length) throw new IOException("Invalid MySQL result column count.");
+            var definitions = new PgMySqlColumn[columnCount];
+            for (var i = 0; i < columnCount; i++)
+                definitions[i] = ParseColumnDefinition(await _session._packets.ReadAsync(token).ConfigureAwait(false));
+            var terminator = await _session._packets.ReadAsync(token).ConfigureAwait(false);
+            if (terminator.Length == 0 || !IsTerminator(terminator)) throw new IOException("Missing MySQL result-set terminator.");
+            _shape = PgMySqlResultAdapter.CreateStreamShape(definitions);
+            _current = _shape.Header;
+            _ended = false;
+            _moreResults = false;
+        }
+
+        static int AddAffected(int current, ulong affected)
+        {
+            var total = (current < 0 ? 0L : current) + checked((long)affected);
+            if (total > int.MaxValue) throw new OverflowException("MySQL affected row count exceeds Int32.");
+            return (int)total;
+        }
+
+        internal async Task<bool> TryReadRowAsync(CancellationToken token)
+        {
+            if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
+            if (_ended || _shape is null) return false;
+            var packet = await _session._packets.ReadAsync(token).ConfigureAwait(false);
+            if (packet.Length == 0) throw new IOException("Empty MySQL row packet.");
+            if (packet[0] == 0xFF) throw ParseError(packet, _session._capabilities);
+            if (IsTerminator(packet))
+            {
+                _ended = true;
+                _moreResults = ParseEof(packet).MoreResults;
+                return false;
+            }
+            byte[]?[] raw;
+            if (_binary) raw = PgMySqlBinary.DecodeRow(_shape.Definitions, packet);
+            else
+            {
+                raw = new byte[]?[_shape.Definitions.Length];
+                var position = 0;
+                for (var i = 0; i < raw.Length; i++) raw[i] = ReadLenEncBytes(packet, ref position);
+                if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
+            }
+            _shape.Rows.Add(_shape.ConvertRow(raw));
+            return true;
+        }
+
+        internal async Task<bool> NextResultAsync(CancellationToken token)
+        {
+            if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
+            if (_current is null) throw new InvalidOperationException("The MySQL result stream has not started.");
+            while (!_ended) _ = await TryReadRowAsync(token).ConfigureAwait(false);
+            if (!_moreResults) return false;
+            var first = await _session._packets.ReadAsync(token).ConfigureAwait(false);
+            _moreResults = false;
+            await ApplyFirstAsync(first, token).ConfigureAwait(false);
+            return true;
+        }
+
+        internal async Task DrainAsync(CancellationToken token)
+        {
+            if (_disposed) return;
+            while (true)
+            {
+                while (!_ended) _ = await TryReadRowAsync(token).ConfigureAwait(false);
+                if (!_moreResults) return;
+                var first = await _session._packets.ReadAsync(token).ConfigureAwait(false);
+                _moreResults = false;
+                await ApplyFirstAsync(first, token).ConfigureAwait(false);
+            }
+        }
+
+        public void Dispose() => _disposed = true;
     }
 
     public void Dispose()

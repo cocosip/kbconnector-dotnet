@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.ObjectModel;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Numerics;
 using System.Globalization;
 using KingbaseConnector.Protocol;
@@ -22,9 +23,25 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     int _rowIndex = -1;
     Dictionary<int, object>? _partialValues;
     readonly KingbaseReaderExecution? _streaming;
+    readonly PgMySqlSession.ResultStream? _mySqlStreaming;
+    readonly Action? _mySqlAbort;
+    readonly int _mySqlTimeout;
+    readonly int _mySqlCleanupTimeout;
+    readonly Stopwatch _mySqlElapsed = new();
 
     internal KingbaseDataReader(KingbaseReaderExecution execution, PgTypeCatalog catalog, CommandBehavior behavior, Action<KingbaseDataReader> onClose)
         : this(new[] { execution.Header! }, catalog, behavior, onClose) => _streaming = execution;
+
+    internal KingbaseDataReader(PgMySqlSession.ResultStream stream, PgTypeCatalog catalog, CommandBehavior behavior, int timeout,
+        int cleanupTimeout, Stopwatch elapsed, Action<KingbaseDataReader> onClose, Action onAbort)
+        : this(new[] { stream.CurrentResult }, catalog, behavior, onClose)
+    {
+        _mySqlStreaming = stream;
+        _mySqlTimeout = timeout;
+        _mySqlCleanupTimeout = cleanupTimeout;
+        _mySqlElapsed = elapsed;
+        _mySqlAbort = onAbort;
+    }
 
     internal KingbaseDataReader(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog,
         CommandBehavior behavior = CommandBehavior.Default, Action<KingbaseDataReader>? onClose = null)
@@ -57,22 +74,39 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
 
     PgTextResult? Current
     {
-        get { EnsureOpen(); return _streaming is not null ? _streaming.Header : _resultIndex < _results!.Count ? _results[_resultIndex] : null; }
+        get
+        {
+            EnsureOpen();
+            return _streaming is not null ? _streaming.Header
+                : _mySqlStreaming is not null ? _mySqlStreaming.CurrentResult
+                : _resultIndex < _results!.Count ? _results[_resultIndex] : null;
+        }
     }
     public override int FieldCount => Current?.Columns.Count ?? 0;
     public override int Depth { get { EnsureOpen(); return 0; } }
-    public override bool HasRows { get { EnsureOpen(); return _streaming is not null ? _streaming.HasRowsAsync().GetAwaiter().GetResult() : Current?.Rows.Count > 0; } }
+    public override bool HasRows
+    {
+        get
+        {
+            EnsureOpen();
+            if (_streaming is not null) return _streaming.HasRowsAsync().GetAwaiter().GetResult();
+            if (_mySqlStreaming is not null)
+                return Current!.Rows.Count > 0 || PeekMySqlStreamRowAsync(CancellationToken.None).GetAwaiter().GetResult();
+            return Current?.Rows.Count > 0;
+        }
+    }
     public override bool IsClosed => _results is null;
     internal bool IsStreaming => _streaming is not null;
     internal void CloseFromConnection()
     { try { _streaming!.InvalidateFromConnection(); } finally { CloseBuffered(); } }
-    public override int RecordsAffected => _streaming?.RecordsAffected ?? _recordsAffected;
+    public override int RecordsAffected => _streaming?.RecordsAffected ?? _mySqlStreaming?.RecordsAffected ?? _recordsAffected;
     public override object this[int ordinal] => GetValue(ordinal);
     public override object this[string name] => GetValue(GetOrdinal(name));
 
     public override bool Read()
     {
         if (_streaming is not null) { EnsureOpen(); return _streaming.ReadAsync(CancellationToken.None).GetAwaiter().GetResult(); }
+        if (_mySqlStreaming is not null) return ReadMySqlStreamRowAsync(CancellationToken.None).GetAwaiter().GetResult();
         var current = Current;
         _partialValues = null;
         if (current is null) return false;
@@ -84,6 +118,7 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     {
         EnsureOpen();
         if (_streaming is not null) return _streaming.NextResultAsync(CancellationToken.None).GetAwaiter().GetResult();
+        if (_mySqlStreaming is not null) return NextMySqlResultAsync(CancellationToken.None).GetAwaiter().GetResult();
         _partialValues = null;
         if (_resultIndex < _results!.Count) _resultIndex = _singleResult ? _results.Count : _resultIndex + 1;
         _rowIndex = -1;
@@ -299,8 +334,18 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         return table;
     }
 
-    public override Task<bool> ReadAsync(CancellationToken cancellationToken) { if (_streaming is null) return BufferedAsync(Read, cancellationToken); EnsureOpen(); return _streaming.ReadAsync(cancellationToken); }
-    public override Task<bool> NextResultAsync(CancellationToken cancellationToken) { if (_streaming is null) return BufferedAsync(NextResult, cancellationToken); EnsureOpen(); return _streaming.NextResultAsync(cancellationToken); }
+    public override Task<bool> ReadAsync(CancellationToken cancellationToken)
+    {
+        if (_streaming is not null) { EnsureOpen(); return _streaming.ReadAsync(cancellationToken); }
+        if (_mySqlStreaming is not null) return ReadMySqlStreamRowAsync(cancellationToken);
+        return BufferedAsync(Read, cancellationToken);
+    }
+    public override Task<bool> NextResultAsync(CancellationToken cancellationToken)
+    {
+        if (_streaming is not null) { EnsureOpen(); return _streaming.NextResultAsync(cancellationToken); }
+        if (_mySqlStreaming is not null) return NextMySqlResultAsync(cancellationToken);
+        return BufferedAsync(NextResult, cancellationToken);
+    }
     public override Task<bool> IsDBNullAsync(int ordinal, CancellationToken cancellationToken) { if (_streaming is null) return BufferedAsync(() => IsDBNull(ordinal), cancellationToken); Column(ordinal); return _streaming.IsDBNullAsync(ordinal, cancellationToken); }
     public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken) => _streaming is null ? BufferedAsync(() => GetFieldValue<T>(ordinal), cancellationToken) : StreamingFieldValueAsync<T>(ordinal, cancellationToken);
     Task<T> StreamingFieldValueAsync<T>(int ordinal, CancellationToken token) =>
@@ -311,12 +356,119 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         try { return Task.FromResult(operation()); }
         catch (Exception e) { return Task.FromException<T>(e); }
     }
+
+    async Task<bool> ReadMySqlStreamRowAsync(CancellationToken token)
+    {
+        EnsureOpen();
+        _partialValues = null;
+        if (_singleRow && _rowIndex >= 0) return false;
+        var current = Current!;
+        if (_rowIndex + 1 >= current.Rows.Count)
+        {
+            if (!await PeekMySqlStreamRowAsync(token).ConfigureAwait(false)) return false;
+        }
+        _rowIndex++;
+        return true;
+    }
+    Task<bool> PeekMySqlStreamRowAsync(CancellationToken token) =>
+        MySqlStreamCallAsync(t => _mySqlStreaming!.TryReadRowAsync(t), token);
+    async Task<bool> NextMySqlResultAsync(CancellationToken token)
+    {
+        EnsureOpen();
+        _partialValues = null;
+        if (_singleResult) return false;
+        var next = await MySqlStreamCallAsync(t => _mySqlStreaming!.NextResultAsync(t), token).ConfigureAwait(false);
+        _rowIndex = -1;
+        return next;
+    }
+    async Task<T> MySqlStreamCallAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken caller)
+    {
+        using var deadline = new CancellationTokenSource();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(caller, deadline.Token);
+        if (_mySqlTimeout > 0)
+        {
+            var remaining = (long)_mySqlTimeout * 1000 - _mySqlElapsed.ElapsedMilliseconds;
+            if (remaining <= 0) { AbortMySqlStream(); throw new TimeoutException("The native MySQL command timed out."); }
+            deadline.CancelAfter((int)Math.Min(remaining, int.MaxValue));
+        }
+        try { return await operation(linked.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested)
+        {
+            AbortMySqlStream();
+            throw new OperationCanceledException(caller);
+        }
+        catch (OperationCanceledException)
+        {
+            AbortMySqlStream();
+            throw new TimeoutException("The native MySQL command timed out.");
+        }
+        catch (PgMySqlException error)
+        {
+            AbortMySqlStream();
+            throw error.ToPublicException();
+        }
+        catch
+        {
+            AbortMySqlStream();
+            throw;
+        }
+    }
+    void AbortMySqlStream()
+    {
+        try { _mySqlAbort?.Invoke(); } catch { }
+        try { _mySqlStreaming?.Dispose(); } catch { }
+    }
+    async Task CloseMySqlStreamAsync()
+    {
+        if (_mySqlStreaming is null || IsClosed) { CloseBuffered(); return; }
+        if (!_mySqlStreaming.IsDisposed)
+        {
+            using var cleanup = new CancellationTokenSource();
+            using var stop = new CancellationTokenSource();
+            var timer = _mySqlCleanupTimeout <= 0 ? Task.CompletedTask : KingbaseCommand.WatchDeadline(
+                (long)_mySqlCleanupTimeout * 1000, Stopwatch.StartNew(), cleanup, stop.Token);
+            try
+            {
+                await _mySqlStreaming.DrainAsync(cleanup.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cleanup.IsCancellationRequested)
+            {
+                AbortMySqlStream();
+                CloseBuffered();
+                throw new TimeoutException("The native MySQL Reader cleanup deadline elapsed; the session was retired.");
+            }
+            catch (PgMySqlException error)
+            {
+                AbortMySqlStream();
+                CloseBuffered();
+                throw error.ToPublicException();
+            }
+            catch
+            {
+                AbortMySqlStream();
+                CloseBuffered();
+                throw;
+            }
+            finally
+            {
+                stop.Cancel();
+                try { await timer.ConfigureAwait(false); } catch { }
+            }
+        }
+        _mySqlStreaming.Dispose();
+        CloseBuffered();
+    }
     public override void Close()
     {
         if (_streaming is not null && !IsClosed)
         {
             _streaming.CheckAccess();
             _streaming.CloseAsync(CloseBuffered).GetAwaiter().GetResult();
+            return;
+        }
+        if (_mySqlStreaming is not null && !IsClosed)
+        {
+            CloseMySqlStreamAsync().GetAwaiter().GetResult();
             return;
         }
         CloseBuffered();
@@ -332,9 +484,13 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
 #if !NETSTANDARD2_0
     public override async Task CloseAsync()
     {
-        if (_streaming is null || IsClosed) { Close(); return; }
-        _streaming.CheckAccess();
-        await _streaming.CloseAsync(CloseBuffered).ConfigureAwait(false);
+        if ((_streaming is null && _mySqlStreaming is null) || IsClosed) { Close(); return; }
+        if (_streaming is not null)
+        {
+            _streaming.CheckAccess();
+            await _streaming.CloseAsync(CloseBuffered).ConfigureAwait(false);
+        }
+        else await CloseMySqlStreamAsync().ConfigureAwait(false);
     }
     public override async ValueTask DisposeAsync() { await CloseAsync().ConfigureAwait(false); GC.SuppressFinalize(this); }
 #endif
