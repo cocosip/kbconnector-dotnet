@@ -31,6 +31,9 @@ public sealed class KingbaseCursor
     /// <summary>True while the originating connection session/transaction still owns this cursor and it is not closed.</summary>
     public bool IsValid => Volatile.Read(ref _closed) == 0 && _connection.OwnsCursor(_session, _generation, _transaction);
 
+    /// <summary>True while the same open connection session still owns this cursor and it is not closed; holdable fetches use this after transaction completion.</summary>
+    public bool IsHoldableValid => Volatile.Read(ref _closed) == 0 && _connection.OwnsCursorSession(_session, _generation);
+
     /// <summary>Fetches forward rows into a buffered reader; zero fetches all remaining rows.</summary>
     public async Task<KingbaseDataReader> FetchAsync(int count = 0, CancellationToken cancellationToken = default)
         => await FetchAsync(count, backward: false, streaming: false, cancellationToken).ConfigureAwait(false);
@@ -55,6 +58,31 @@ public sealed class KingbaseCursor
     /// <summary>Fetches backward rows into a sequential-access reader; zero fetches all remaining rows. Requires a scrollable server cursor.</summary>
     public async Task<KingbaseDataReader> FetchBackwardStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
         => await FetchAsync(count, backward: true, streaming: true, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Fetches forward rows for a server cursor declared WITH HOLD, including after its originating transaction completed.</summary>
+    public async Task<KingbaseDataReader> FetchHoldableAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchHoldableAsync(count, backward: false, streaming: false, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Fetches forward rows from a holdable cursor into a sequential-access reader.</summary>
+    public async Task<KingbaseDataReader> FetchHoldableStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchHoldableAsync(count, backward: false, streaming: true, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Fetches backward rows from a holdable scrollable cursor; the server owns scrollability and holdability validation.</summary>
+    public async Task<KingbaseDataReader> FetchHoldableBackwardAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchHoldableAsync(count, backward: true, streaming: false, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Fetches backward rows from a holdable scrollable cursor into a sequential-access reader.</summary>
+    public async Task<KingbaseDataReader> FetchHoldableBackwardStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchHoldableAsync(count, backward: true, streaming: true, cancellationToken).ConfigureAwait(false);
+
+    async Task<KingbaseDataReader> FetchHoldableAsync(int count, bool backward, bool streaming, CancellationToken cancellationToken)
+    {
+        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+        if (!IsHoldableValid) throw new InvalidOperationException("The Kingbase holdable refcursor is no longer valid on this connection.");
+        using var command = new KingbaseCommand(FetchSql(count, backward), _connection);
+        return await command.ExecuteReaderAsync(streaming ? CommandBehavior.SequentialAccess : CommandBehavior.Default,
+            cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Fetches the row at a one-based absolute position (negative counts from the end; zero selects no row). Requires a scrollable server cursor.</summary>
     public Task<KingbaseDataReader> FetchAbsoluteAsync(long position, CancellationToken cancellationToken = default)
@@ -96,6 +124,15 @@ public sealed class KingbaseCursor
         if (!_connection.OwnsCursor(_session, _generation, _transaction)) return;
         using var command = new KingbaseCommand(
             "CLOSE \"" + Name.Replace("\"", "\"\"") + "\"", _connection);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Closes a holdable server cursor after transaction completion; non-holdable or already-gone cursors keep the server error.</summary>
+    public async Task CloseHoldableAsync(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        if (!_connection.OwnsCursorSession(_session, _generation)) return;
+        using var command = new KingbaseCommand("CLOSE \"" + Name.Replace("\"", "\"\"") + "\"", _connection);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 

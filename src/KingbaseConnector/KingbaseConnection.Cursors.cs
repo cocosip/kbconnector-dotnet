@@ -22,4 +22,10 @@ public sealed partial class KingbaseConnection
             return _state == ConnectionState.Open && ReferenceEquals(_session, session) && _generation == generation &&
                 ReferenceEquals(_transaction, transaction);
     }
+
+    internal bool OwnsCursorSession(PgPhysicalSession session, long generation)
+    {
+        lock (_sync)
+            return _state == ConnectionState.Open && ReferenceEquals(_session, session) && _generation == generation;
+    }
 }
