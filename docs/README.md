@@ -1,8 +1,8 @@
 # KingbaseConnector Documentation
 
-Baseline date: 2026-11-23. Last updated: 2026-12-16.
+Baseline date: 2026-11-23. Last updated: 2026-12-17.
 
-The repository implements a bounded four-mode public PG-wire driver (execution, preparation, batches, routines/output parameters/refcursors, typed text and binary COPY, LOBs, notifications, TransactionScope enlistment and built-in pooling) plus an explicit native MySQL wire backend. The native MySQL backend is verified with loopback peers only: there is no real MySQL server endpoint in this environment. Native MySQL currently covers protocol handshake/auth/TLS, text execution and results, parameter substitution, local transactions and TransactionScope, bounded pooling with idle/lifetime expiry and background pruning, ChangeDatabase, stored procedures with input/output user variables, COM_STMT_PREPARE/CLOSE lifecycle (execution remains text COM_QUERY) and sequential batches. Binary COM_STMT_EXECUTE, streaming readers and full type/routine parity remain open.
+The repository implements a bounded four-mode public PG-wire driver (execution, preparation, batches, routines/output parameters/refcursors, typed text and binary COPY, LOBs, notifications, TransactionScope enlistment and built-in pooling) plus an explicit native MySQL wire backend. The native MySQL backend is verified with loopback peers only: there is no real MySQL server endpoint in this environment. Native MySQL currently covers protocol handshake/auth/TLS, text execution and results, parameter substitution, local transactions and TransactionScope, bounded pooling with idle/lifetime expiry, background pruning and rent-time COM_RESET_CONNECTION, ChangeDatabase, stored procedures with input/output user variables, COM_STMT_PREPARE/CLOSE lifecycle (execution remains text COM_QUERY) and sequential batches. Binary COM_STMT_EXECUTE, streaming readers and full type/routine parity remain open.
 
 | Document | Purpose |
 | --- | --- |

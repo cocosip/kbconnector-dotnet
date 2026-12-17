@@ -115,6 +115,7 @@ internal sealed class PgMySqlPool
     static async Task ValidateAsync(PgMySqlSession session, CancellationToken token)
     {
         if (!session.IsUsable) throw new IOException("The idle MySQL session is no longer usable.");
+        await session.ResetSessionAsync(token).ConfigureAwait(false);
         var results = await session.QueryManyAsync("SELECT 1", token).ConfigureAwait(false);
         if (results.Count != 1 || results[0].Columns.Count != 1 || results[0].RawRows.Count == 0 ||
             results[0].RawRows[0].Length != 1 || results[0].RawRows[0][0] is not { Length: 1 } value || value[0] != (byte)'1')

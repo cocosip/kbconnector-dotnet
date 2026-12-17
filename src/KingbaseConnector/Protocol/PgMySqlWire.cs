@@ -150,18 +150,21 @@ internal sealed class PgMySqlSession : IDisposable
     readonly PgCertificateTrust? _trust;
     readonly bool _tls;
     readonly string _serverVersion;
+    readonly bool _isKeepAliveEnabled;
     bool _disposed;
 
     PgMySqlSession(Stream stream, PgMySqlPackets packets, bool ownsStream, uint capabilities, bool tls, PgCertificateTrust? trust,
-        string serverVersion)
-    { _stream = stream; _packets = packets; _ownsStream = ownsStream; _capabilities = capabilities; _tls = tls; _trust = trust; _serverVersion = serverVersion; }
+        string serverVersion, bool isKeepAliveEnabled = false)
+    { _stream = stream; _packets = packets; _ownsStream = ownsStream; _capabilities = capabilities; _tls = tls; _trust = trust; _serverVersion = serverVersion; _isKeepAliveEnabled = isKeepAliveEnabled; }
 
     internal string ServerVersion => _serverVersion;
+    /// <summary>True when SO_KEEPALIVE is enabled on the socket this session opened.</summary>
+    internal bool IsKeepAliveEnabled => _isKeepAliveEnabled;
     internal bool IsUsable => !_disposed;
 
     internal static async Task<PgMySqlSession> OpenAsync(Stream stream, string username, string database, string password,
         bool ownsStream = false, CancellationToken token = default, KingbaseSslMode sslMode = KingbaseSslMode.Disable,
-        string host = "localhost", string rootCertificate = "")
+        string host = "localhost", string rootCertificate = "", bool isKeepAliveEnabled = false)
     {
         if (stream is null) throw new ArgumentNullException(nameof(stream));
         var packets = new PgMySqlPackets(stream);
@@ -204,7 +207,7 @@ internal sealed class PgMySqlSession : IDisposable
         {
             var reply = await packets.ReadAsync(token).ConfigureAwait(false);
             if (reply.Length == 0) throw new IOException("Empty MySQL authentication packet.");
-            if (reply[0] == 0x00) return new PgMySqlSession(current, packets, ownsStream, greeting.Capabilities | (tls ? PgMySqlHandshake.ClientSsl : 0), tls, trust, greeting.ServerVersion);
+            if (reply[0] == 0x00) return new PgMySqlSession(current, packets, ownsStream, greeting.Capabilities | (tls ? PgMySqlHandshake.ClientSsl : 0), tls, trust, greeting.ServerVersion, isKeepAliveEnabled);
             if (reply[0] == 0xFF) throw ParseError(reply, greeting.Capabilities);
             if (reply[0] == 0xFE)
             {
@@ -237,6 +240,18 @@ internal sealed class PgMySqlSession : IDisposable
 
     internal async Task<PgMySqlResult> QueryAsync(string sql, CancellationToken token = default) =>
         (await QueryManyAsync(sql, token).ConfigureAwait(false))[0];
+
+    /// <summary>Sends COM_RESET_CONNECTION so a pooled session cannot leak server-side state to its next borrower.</summary>
+    internal async Task ResetSessionAsync(CancellationToken token = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
+        _packets.StartCommand();
+        await _packets.WriteAsync(new byte[] { 0x1F }, token).ConfigureAwait(false);
+        var reply = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (reply.Length == 0) throw new IOException("Empty MySQL reset response.");
+        if (reply[0] == 0xFF) throw ParseError(reply, _capabilities);
+        if (reply[0] != 0x00) throw new IOException("Invalid MySQL reset response.");
+    }
 
     internal async Task<uint> PrepareStatementAsync(string sql, CancellationToken token = default)
     {

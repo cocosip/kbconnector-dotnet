@@ -34,6 +34,8 @@ public sealed class MySqlPublicPoolingTests
         .Concat(Str(name)).Concat(Str(name)).Concat(new byte[] { 0x0c, 33, 0, 0, 0, 0, 0, type, 0, 0, 0, 0, 0 }).ToArray();
     static byte[] Eof() => new byte[] { 0xFE, 0, 0, 2, 0 };
     static byte[] Ok(int affected) => new byte[] { 0, (byte)affected, 0, 0, 0, 0, 0 };
+    static byte[] ResetError() => new byte[] { 0xFF, 0x51, 0x04, (byte)'#', (byte)'H', (byte)'Y', (byte)'0', (byte)'0', (byte)'0' }
+        .Concat(Encoding.UTF8.GetBytes("reset refused")).ToArray();
     static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken token)
     {
         var offset = 0;
@@ -63,6 +65,12 @@ public sealed class MySqlPublicPoolingTests
         await WritePacketAsync(stream, 4, Row(value), token);
         await WritePacketAsync(stream, 5, Eof(), token);
     }
+    static async Task ExpectResetAsync(Stream stream, CancellationToken token)
+    {
+        var reset = await ReadPacketAsync(stream, token);
+        Assert.Equal(new byte[] { 0x1F }, reset);
+        await WritePacketAsync(stream, 1, Ok(0), token);
+    }
     static string ConnectionString(int port, int timeout = 5, int idleLifetime = 0) =>
         $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout={timeout};Pooling=true;Max Pool Size=1" +
         (idleLifetime > 0 ? $";Connection Idle Lifetime={idleLifetime}" : "");
@@ -80,6 +88,7 @@ public sealed class MySqlPublicPoolingTests
             await WritePacketAsync(stream, 0, Greeting(), guard.Token);
             _ = await ReadPacketAsync(stream, guard.Token);
             await WritePacketAsync(stream, 2, new byte[] { 0, 0, 0, 0, 0, 0, 0 }, guard.Token);
+            await ExpectResetAsync(stream, guard.Token);
             var validation = await ReadPacketAsync(stream, guard.Token);
             Assert.Equal("SELECT 1", Encoding.UTF8.GetString(validation, 1, validation.Length - 1));
             await SendScalarAsync(stream, "1", guard.Token);
@@ -87,6 +96,55 @@ public sealed class MySqlPublicPoolingTests
             Assert.Equal("SELECT 2", Encoding.UTF8.GetString(query, 1, query.Length - 1));
             await SendScalarAsync(stream, "2", guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var connectionString = ConnectionString(port);
+        using (var first = new KingbaseConnection(connectionString))
+        {
+            await first.OpenAsync(guard.Token);
+            await first.CloseAsync();
+        }
+        using (var second = new KingbaseConnection(connectionString))
+        {
+            await second.OpenAsync(guard.Token);
+            using var command = second.CreateCommand();
+            command.CommandText = "SELECT 2";
+            Assert.Equal(2, Convert.ToInt32(await command.ExecuteScalarAsync(guard.Token)));
+            await second.CloseAsync();
+            KingbaseConnection.ClearPool(second);
+        }
+        await peer;
+    }
+
+    [Fact]
+    public async Task RejectedResetDisposesIdleSessionAndOpensFreshConnection()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using (var socket = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = socket.GetStream())
+            {
+                await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+                _ = await ReadPacketAsync(stream, guard.Token);
+                await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+                var reset = await ReadPacketAsync(stream, guard.Token);
+                Assert.Equal(new byte[] { 0x1F }, reset);
+                await WritePacketAsync(stream, 1, ResetError(), guard.Token);
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            using (var socket = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = socket.GetStream())
+            {
+                await WritePacketAsync(stream, 0, Greeting(), guard.Token);
+                _ = await ReadPacketAsync(stream, guard.Token);
+                await WritePacketAsync(stream, 2, Ok(0), guard.Token);
+                var query = await ReadPacketAsync(stream, guard.Token);
+                Assert.Equal("SELECT 2", Encoding.UTF8.GetString(query, 1, query.Length - 1));
+                await SendScalarAsync(stream, "2", guard.Token);
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
         }, guard.Token);
         var connectionString = ConnectionString(port);
         using (var first = new KingbaseConnection(connectionString))

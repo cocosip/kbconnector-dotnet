@@ -27,7 +27,7 @@ internal static class PgMySqlConnector
             try
             {
                 client = new TcpClient { NoDelay = true };
-                if (settings.KeepAlive > 0)
+                if (settings.TcpKeepalive)
                     client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 using (deadline.Token.Register(() => { try { client.Close(); } catch { } }))
                 {
@@ -38,8 +38,9 @@ internal static class PgMySqlConnector
 #endif
                 }
                 var stream = client.GetStream();
+                var isKeepAliveEnabled = client.Client.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive) is int keepAlive && keepAlive != 0;
                 var session = await PgMySqlSession.OpenAsync(stream, settings.Username, settings.Database, password,
-                    ownsStream: true, deadline.Token, settings.SslMode, endpoint.Host, settings.RootCertificate).ConfigureAwait(false);
+                    ownsStream: true, deadline.Token, settings.SslMode, endpoint.Host, settings.RootCertificate, isKeepAliveEnabled).ConfigureAwait(false);
                 client = null;
                 return session;
             }

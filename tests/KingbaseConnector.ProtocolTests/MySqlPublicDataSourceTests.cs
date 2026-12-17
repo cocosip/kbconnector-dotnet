@@ -62,6 +62,12 @@ public sealed class MySqlPublicDataSourceTests
         await WritePacketAsync(stream, 4, Row(value), token);
         await WritePacketAsync(stream, 5, Eof(), token);
     }
+    static async Task ExpectResetAsync(Stream stream, CancellationToken token)
+    {
+        var reset = await ReadPacketAsync(stream, token);
+        Assert.Equal(new byte[] { 0x1F }, reset);
+        await WritePacketAsync(stream, 1, new byte[] { 0, 0, 0, 0, 0, 0, 0 }, token);
+    }
     static async Task ExpectScalarQueryAsync(Stream stream, string sql, string value, CancellationToken token)
     {
         var query = await ReadPacketAsync(stream, token);
@@ -83,6 +89,7 @@ public sealed class MySqlPublicDataSourceTests
             _ = await ReadPacketAsync(stream, guard.Token);
             await WritePacketAsync(stream, 2, new byte[] { 0, 0, 0, 0, 0, 0, 0 }, guard.Token);
             await ExpectScalarQueryAsync(stream, "SELECT 2", "2", guard.Token);
+            await ExpectResetAsync(stream, guard.Token);
             await ExpectScalarQueryAsync(stream, "SELECT 1", "1", guard.Token);
             await ExpectScalarQueryAsync(stream, "SELECT 3", "3", guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
