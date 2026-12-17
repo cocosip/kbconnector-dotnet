@@ -3,14 +3,31 @@ using System.Text;
 
 namespace KingbaseConnector.Protocol;
 
+internal sealed class PgMySqlPreparedCommand
+{
+    internal PgMySqlPreparedCommand(string sql, IReadOnlyList<KingbaseParameter> parameters)
+    { Sql = sql; Parameters = parameters; }
+    internal string Sql { get; }
+    internal IReadOnlyList<KingbaseParameter> Parameters { get; }
+}
+
 /// <summary>Binds Kingbase parameters into a native MySQL text command using quoted MySQL literals.</summary>
 internal static class PgMySqlParameterBinder
 {
-    internal static string Bind(string sql, KingbaseParameterCollection parameters) => BindCore(sql, parameters, placeholders: false);
+    internal static string Bind(string sql, KingbaseParameterCollection parameters) =>
+        BindCore(sql, parameters, placeholders: false, bound: null);
 
-    internal static string PreparePlaceholders(string sql, KingbaseParameterCollection parameters) => BindCore(sql, parameters, placeholders: true);
+    internal static string PreparePlaceholders(string sql, KingbaseParameterCollection parameters) =>
+        Prepare(sql, parameters).Sql;
 
-    static string BindCore(string sql, KingbaseParameterCollection parameters, bool placeholders)
+    internal static PgMySqlPreparedCommand Prepare(string sql, KingbaseParameterCollection parameters)
+    {
+        var bound = new List<KingbaseParameter>();
+        var text = BindCore(sql, parameters, placeholders: true, bound);
+        return new PgMySqlPreparedCommand(text, bound);
+    }
+
+    static string BindCore(string sql, KingbaseParameterCollection parameters, bool placeholders, List<KingbaseParameter>? bound)
     {
         if (sql is null) throw new ArgumentNullException(nameof(sql));
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
@@ -73,6 +90,7 @@ internal static class PgMySqlParameterBinder
                     throw new InvalidOperationException("MySQL command has more '?' placeholders than parameters.");
                 var parameter = ordered[position++];
                 used.Add(parameter);
+                bound?.Add(parameter);
                 text.Append(placeholders ? "?" : Format(parameter.Value)); index++; continue;
             }
             if (c == ':' && index + 1 < sql.Length && (char.IsLetter(sql[index + 1]) || sql[index + 1] == '_'))
@@ -84,6 +102,7 @@ internal static class PgMySqlParameterBinder
                 if (!byName.TryGetValue(name, out var parameter))
                     throw new InvalidOperationException($"No MySQL parameter named '{name}' was supplied.");
                 used.Add(parameter);
+                bound?.Add(parameter);
                 text.Append(placeholders ? "?" : Format(parameter.Value)); index = end; continue;
             }
             text.Append(c); index++;

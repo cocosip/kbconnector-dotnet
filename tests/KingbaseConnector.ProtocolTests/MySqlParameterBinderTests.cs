@@ -65,4 +65,14 @@ public sealed class MySqlParameterBinderTests
         Assert.Throws<InvalidOperationException>(() => PgMySqlParameterBinder.PreparePlaceholders(
             "SELECT :missing", new KingbaseParameterCollection { new KingbaseParameter("a", 1) }));
     }
+
+    [Fact]
+    public void PrepareReturnsParametersInPlaceholderOrderIncludingDuplicates()
+    {
+        var a = new KingbaseParameter("a", 1);
+        var b = new KingbaseParameter("b", 2);
+        var prepared = PgMySqlParameterBinder.Prepare("SELECT :b, :a, ?, :b", new KingbaseParameterCollection { a, b });
+        Assert.Equal("SELECT ?, ?, ?, ?", prepared.Sql);
+        Assert.Equal(new[] { b, a, a, b }, prepared.Parameters);
+    }
 }

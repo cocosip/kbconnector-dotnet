@@ -142,10 +142,11 @@ internal sealed class PgMySqlException : Exception
 
 internal sealed class PgMySqlPreparedStatement
 {
-    internal PgMySqlPreparedStatement(uint statementId, IReadOnlyList<PgMySqlColumn> columns)
-    { StatementId = statementId; Columns = columns; }
+    internal PgMySqlPreparedStatement(uint statementId, IReadOnlyList<PgMySqlColumn> columns, int parameterCount)
+    { StatementId = statementId; Columns = columns; ParameterCount = parameterCount; }
     internal uint StatementId { get; }
     internal IReadOnlyList<PgMySqlColumn> Columns { get; }
+    internal int ParameterCount { get; }
 }
 
 /// <summary>Minimal native MySQL wire session: handshake/auth and COM_QUERY text results over an already opened stream.</summary>
@@ -284,7 +285,7 @@ internal sealed class PgMySqlSession : IDisposable
         for (var i = 0; i < columns; i++)
             definitions[i] = ParseColumnDefinition(await _packets.ReadAsync(token).ConfigureAwait(false));
         if (columns > 0) _ = await ExpectSetTerminatorAsync(token).ConfigureAwait(false);
-        return new PgMySqlPreparedStatement(statementId, definitions);
+        return new PgMySqlPreparedStatement(statementId, definitions, parameters);
     }
 
     internal async Task CloseStatementAsync(uint statementId, CancellationToken token = default)
@@ -308,6 +309,25 @@ internal sealed class PgMySqlSession : IDisposable
         await _packets.WriteAsync(command, token).ConfigureAwait(false);
         var first = await _packets.ReadAsync(token).ConfigureAwait(false);
         if (first.Length == 0) throw new IOException("Empty MySQL query response.");
+        return await ReadResultsAsync(first, binary: false, token).ConfigureAwait(false);
+    }
+
+    /// <summary>Executes a server prepared statement with binary parameters and decodes binary result rows.</summary>
+    internal async Task<IReadOnlyList<PgMySqlResult>> ExecutePreparedAsync(uint statementId,
+        IReadOnlyList<KingbaseParameter> parameters, CancellationToken token = default)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlSession));
+        if (statementId == 0) throw new ArgumentOutOfRangeException(nameof(statementId));
+        var command = PgMySqlBinary.BuildExecute(statementId, parameters);
+        _packets.StartCommand();
+        await _packets.WriteAsync(command, token).ConfigureAwait(false);
+        var first = await _packets.ReadAsync(token).ConfigureAwait(false);
+        if (first.Length == 0) throw new IOException("Empty MySQL prepared execution response.");
+        return await ReadResultsAsync(first, binary: true, token).ConfigureAwait(false);
+    }
+
+    async Task<IReadOnlyList<PgMySqlResult>> ReadResultsAsync(byte[] first, bool binary, CancellationToken token)
+    {
         var results = new List<PgMySqlResult>();
         while (true)
         {
@@ -320,7 +340,7 @@ internal sealed class PgMySqlSession : IDisposable
             }
             else
             {
-                var result = await ReadResultSetAsync(first, token).ConfigureAwait(false);
+                var result = await ReadResultSetAsync(first, binary, token).ConfigureAwait(false);
                 results.Add(result);
                 if (!result.MoreResults) break;
             }
@@ -330,7 +350,7 @@ internal sealed class PgMySqlSession : IDisposable
         return results;
     }
 
-    async Task<PgMySqlResult> ReadResultSetAsync(byte[] first, CancellationToken token)
+    async Task<PgMySqlResult> ReadResultSetAsync(byte[] first, bool binary, CancellationToken token)
     {
         var offset = 0;
         var columnCount = ReadLenEncInt(first, ref offset);
@@ -353,15 +373,21 @@ internal sealed class PgMySqlSession : IDisposable
             if (packet.Length == 0) throw new IOException("Empty MySQL row packet.");
             if (packet[0] == 0xFF) throw ParseError(packet, _capabilities);
             if (IsTerminator(packet)) { (warnings, more) = ParseEof(packet); break; }
-            var row = new string?[columnCount];
-            var rawRow = new byte[]?[columnCount];
-            var position = 0;
-            for (var i = 0; i < columnCount; i++)
+            byte[]?[] rawRow;
+            if (binary)
             {
-                rawRow[i] = ReadLenEncBytes(packet, ref position);
-                row[i] = rawRow[i] is null ? null : Encoding.UTF8.GetString(rawRow[i]!);
+                rawRow = PgMySqlBinary.DecodeRow(definitions, packet);
             }
-            if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
+            else
+            {
+                rawRow = new byte[]?[columnCount];
+                var position = 0;
+                for (var i = 0; i < columnCount; i++) rawRow[i] = ReadLenEncBytes(packet, ref position);
+                if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
+            }
+            var row = new string?[columnCount];
+            for (var i = 0; i < columnCount; i++)
+                row[i] = rawRow[i] is null ? null : Encoding.UTF8.GetString(rawRow[i]!);
             rows.Add(row);
             rawRows.Add(rawRow);
         }

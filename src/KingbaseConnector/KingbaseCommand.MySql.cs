@@ -8,6 +8,8 @@ namespace KingbaseConnector;
 public sealed partial class KingbaseCommand
 {
     uint _mySqlStatementId;
+    int _mySqlStatementParameterCount;
+    string? _mySqlStatementSql;
     long _mySqlStatementGeneration;
     PgMySqlSession? _mySqlStatementOwner;
 
@@ -21,6 +23,12 @@ public sealed partial class KingbaseCommand
         List<string>? procedurePrelude = null;
         string? procedureOutputQuery = null;
         List<KingbaseParameter>? procedureOutputs = null;
+        PgMySqlPreparedCommand? preparedCommand = null;
+        uint preparedStatementId = 0;
+        int preparedParameterCount = 0;
+        string? preparedSql = null;
+        PgMySqlSession? preparedOwner = null;
+        long preparedGeneration = 0;
         int timeout;
         CancellationTokenSource cancel;
         lock (_sync)
@@ -42,9 +50,20 @@ public sealed partial class KingbaseCommand
                 throw new NotSupportedException("Native MySQL SchemaOnly is implemented for Text commands only.");
             if (_type == CommandType.StoredProcedure)
                 BuildMySqlProcedurePlan(_text, _parameters, out text, out procedurePrelude, out procedureOutputQuery, out procedureOutputs);
-            else text = schemaOnly
-                ? PgMySqlParameterBinder.PreparePlaceholders(_text, _parameters)
-                : PgMySqlParameterBinder.Bind(_text, _parameters);
+            else
+            {
+                if (schemaOnly || _mySqlStatementId != 0)
+                    preparedCommand = PgMySqlParameterBinder.Prepare(_text, _parameters);
+                text = schemaOnly ? preparedCommand!.Sql : PgMySqlParameterBinder.Bind(_text, _parameters);
+                if (_mySqlStatementId != 0)
+                {
+                    preparedStatementId = _mySqlStatementId;
+                    preparedParameterCount = _mySqlStatementParameterCount;
+                    preparedSql = _mySqlStatementSql;
+                    preparedOwner = _mySqlStatementOwner;
+                    preparedGeneration = _mySqlStatementGeneration;
+                }
+            }
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             cancel = new CancellationTokenSource();
             _cancel = cancel;
@@ -68,7 +87,16 @@ public sealed partial class KingbaseCommand
                 return new KingbaseDataReader(described, PgTypeCatalog.MySqlText(), behavior,
                     _ => { if ((behavior & CommandBehavior.CloseConnection) != 0) connection.Close(); });
             }
-            if (procedureOutputs is not null)
+            var usePrepared = preparedCommand is not null && preparedStatementId != 0 &&
+                ReferenceEquals(preparedOwner, session) && preparedGeneration == generation &&
+                preparedSql == preparedCommand.Sql;
+            if (usePrepared)
+            {
+                if (preparedCommand!.Parameters.Count != preparedParameterCount)
+                    throw new InvalidOperationException("The prepared MySQL statement parameter count changed; call Prepare again.");
+                results = await session.ExecutePreparedAsync(preparedStatementId, preparedCommand.Parameters, linked.Token).ConfigureAwait(false);
+            }
+            else if (procedureOutputs is not null)
             {
                 if (procedurePrelude is not null)
                     foreach (var setup in procedurePrelude)
@@ -154,6 +182,8 @@ public sealed partial class KingbaseCommand
                 oldOwner = _mySqlStatementOwner;
                 _mySqlStatementOwner = null;
                 _mySqlStatementId = 0;
+                _mySqlStatementParameterCount = 0;
+                _mySqlStatementSql = null;
                 _mySqlStatementGeneration = 0;
             }
             timeout = _timeout ?? connection.DefaultCommandTimeout;
@@ -182,6 +212,8 @@ public sealed partial class KingbaseCommand
             lock (_sync) if (!_disposed)
             {
                 _mySqlStatementId = prepared.StatementId;
+                _mySqlStatementParameterCount = prepared.ParameterCount;
+                _mySqlStatementSql = prepareSql;
                 _mySqlStatementOwner = session;
                 _mySqlStatementGeneration = generation;
             }
@@ -234,6 +266,8 @@ public sealed partial class KingbaseCommand
             generation = _mySqlStatementGeneration;
             _mySqlStatementOwner = null;
             _mySqlStatementId = 0;
+            _mySqlStatementParameterCount = 0;
+            _mySqlStatementSql = null;
             _mySqlStatementGeneration = 0;
         }
         if (connection is null || owner is null || statementId == 0 || !connection.IsMySqlConnection ||
