@@ -29,6 +29,8 @@ internal sealed class PgTextCodecs
     {
         if (text is null) return DBNull.Value;
         var (name, type) = Resolve(oid);
+        if (provider && NetworkFamily(oid) != 0)
+            return DecodeProviderSpecific(oid, text, dateStyle, intervalStyle);
         if (type == typeof(string) || name == "bytea")
         {
             if (text.IndexOf('\0') >= 0) throw InvalidText();
@@ -38,14 +40,27 @@ internal sealed class PgTextCodecs
         }
         return provider ? DecodeProviderSpecific(oid, text, dateStyle, intervalStyle) : Decode(oid, text, dateStyle, intervalStyle);
     }
-    internal Type GetProviderSpecificFieldType(uint oid) => Resolve(oid).Name switch
-    { "numeric" => typeof(KingbaseNumeric), "date" => typeof(KingbaseDate), "timestamp" => typeof(KingbaseTimestamp),
-        "timestamptz" => typeof(KingbaseTimestampTz), "oracle_date" => typeof(KingbaseTimestamp),
-        "sqlserver_date" => typeof(KingbaseDate), "mysql_date" => typeof(KingbaseMySqlDate),
-        "mysql_datetime" or "mysql_timestamp" => typeof(KingbaseMySqlDateTime), _ => GetFieldType(oid) };
+    internal Type GetProviderSpecificFieldType(uint oid) => NetworkFamily(oid) switch
+    {
+        1 => typeof(KingbaseInet), 2 => typeof(KingbaseMacAddress),
+        _ => Resolve(oid).Name switch
+        {
+            "numeric" => typeof(KingbaseNumeric), "date" => typeof(KingbaseDate), "timestamp" => typeof(KingbaseTimestamp),
+            "timestamptz" => typeof(KingbaseTimestampTz), "oracle_date" => typeof(KingbaseTimestamp),
+            "sqlserver_date" => typeof(KingbaseDate), "mysql_date" => typeof(KingbaseMySqlDate),
+            "mysql_datetime" or "mysql_timestamp" => typeof(KingbaseMySqlDateTime), _ => GetFieldType(oid)
+        }
+    };
     internal object DecodeProviderSpecific(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)
     {
         var name = Resolve(oid).Name;
+        var family = NetworkFamily(oid);
+        if (family != 0)
+        {
+            if (text is null) return DBNull.Value;
+            ValidateText(text);
+            return family == 1 ? new KingbaseInet(text) : new KingbaseMacAddress(text);
+        }
         if (PgNativeTemporalText.Supports(name))
         { if (text is null) return DBNull.Value; ValidateText(text); return PgNativeTemporalText.Decode(name, text, dateStyle, provider: true); }
         if (name is not ("numeric" or "date" or "timestamp" or "timestamptz")) return Decode(oid, text, dateStyle, intervalStyle);
@@ -56,6 +71,12 @@ internal sealed class PgTextCodecs
         if (name == "timestamptz") { RequireIsoDateStyle(dateStyle); return KingbaseTimestampTz.Parse(text); }
         return KingbaseNumeric.Parse(text);
     }
+
+    // Network types are dynamic text-coded catalog rows; their provider CLR value is selected by pg_catalog type name.
+    int NetworkFamily(uint oid) =>
+        _catalog.ByOid.TryGetValue(oid, out var type) && type.Namespace == "pg_catalog" && type.Kind == 'b'
+            ? type.Name switch { "inet" or "cidr" => 1, "macaddr" or "macaddr8" => 2, _ => 0 }
+            : 0;
 
     internal object Decode(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)
     {

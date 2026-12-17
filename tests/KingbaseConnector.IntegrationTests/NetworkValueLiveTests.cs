@@ -27,5 +27,20 @@ public sealed class NetworkValueLiveTests
             Assert.Equal("08:00:2b:01:02:03", reader.GetString(2));
             Assert.Equal("08:00:2b:01:02:03:04:05", reader.GetString(3));
             Assert.False(await reader.ReadAsync(token));
+
+            await using var provider = new KingbaseCommand("SELECT :i, :c, :m, :n", connection);
+            provider.Parameters.Add(new KingbaseParameter("i", new KingbaseInet("192.168.1.5/24")));
+            provider.Parameters.Add(new KingbaseParameter("c", new KingbaseInet("192.168.1.0/24")) { KingbaseDbType = KingbaseDbType.Cidr });
+            provider.Parameters.Add(new KingbaseParameter("m", new KingbaseMacAddress("08:00:2b:01:02:03")));
+            provider.Parameters.Add(new KingbaseParameter("n", new KingbaseMacAddress("08:00:2b:01:02:03:04:05")));
+            await using var typed = await provider.ExecuteReaderAsync(token);
+            Assert.True(await typed.ReadAsync(token));
+            Assert.Equal(typeof(KingbaseInet), typed.GetProviderSpecificFieldType(0));
+            Assert.Equal("192.168.1.5/24", Assert.IsType<KingbaseInet>(typed.GetProviderSpecificValue(0)).Text);
+            Assert.Equal("192.168.1.0/24", typed.GetFieldValue<KingbaseInet>(1).Text);
+            Assert.Equal("08:00:2b:01:02:03", Assert.IsType<KingbaseMacAddress>(typed.GetProviderSpecificValue(2)).Text);
+            Assert.Equal("08:00:2b:01:02:03:04:05", typed.GetFieldValue<KingbaseMacAddress>(3).Text);
+            Assert.Equal("192.168.1.5/24", typed.GetString(0));
+            Assert.False(await typed.ReadAsync(token));
         });
 }

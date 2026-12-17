@@ -68,6 +68,53 @@ public sealed class NetworkValueTests
         var wrong = new KingbaseParameter("m", mac) { KingbaseDbType = KingbaseDbType.Inet };
         Assert.Throws<InvalidCastException>(() => codecs.Encode(Inet, mac));
     }
+
+    [Fact]
+    public async Task ProviderSpecificGettersExposeNetworkValuesWhileDefaultValuesStayText()
+    {
+        var catalog = await Catalog();
+        PgColumnDescription[] columns =
+        [
+            new("i", 0, 0, Inet, -1, -1),
+            new("c", 0, 0, Cidr, -1, -1),
+            new("m", 0, 0, MacAddr, 6, -1),
+            new("n", 0, 0, MacAddr8, 8, -1)
+        ];
+        var rows = new[]
+        {
+            new string?[] { "192.168.1.5/24", "192.168.1.0/24", "08:00:2b:01:02:03", "08:00:2b:01:02:03:04:05" },
+            new string?[] { null, null, null, null }
+        };
+        using var reader = new KingbaseDataReader(new[] { new PgTextResult(columns, rows, "SELECT 2", "ISO, MDY") }, catalog);
+        Assert.True(reader.Read());
+        Assert.All(Enumerable.Range(0, 4), index => Assert.Equal(typeof(string), reader.GetFieldType(index)));
+        Assert.Equal("192.168.1.5/24", reader.GetValue(0));
+        Assert.Equal(typeof(KingbaseInet), reader.GetProviderSpecificFieldType(0));
+        Assert.Equal(typeof(KingbaseInet), reader.GetProviderSpecificFieldType(1));
+        Assert.Equal(typeof(KingbaseMacAddress), reader.GetProviderSpecificFieldType(2));
+        Assert.Equal(typeof(KingbaseMacAddress), reader.GetProviderSpecificFieldType(3));
+        Assert.Equal("192.168.1.5/24", Assert.IsType<KingbaseInet>(reader.GetProviderSpecificValue(0)).Text);
+        Assert.Equal("192.168.1.0/24", reader.GetFieldValue<KingbaseInet>(1).Text);
+        Assert.Equal("08:00:2b:01:02:03", Assert.IsType<KingbaseMacAddress>(reader.GetProviderSpecificValue(2)).Text);
+        Assert.Equal("08:00:2b:01:02:03:04:05", reader.GetFieldValue<KingbaseMacAddress>(3).Text);
+        Assert.Equal("192.168.1.5/24", reader.GetFieldValue<string>(0));
+        var values = new object[4];
+        Assert.Equal(4, reader.GetProviderSpecificValues(values));
+        Assert.IsType<KingbaseInet>(values[0]);
+        Assert.IsType<KingbaseInet>(values[1]);
+        Assert.IsType<KingbaseMacAddress>(values[2]);
+        Assert.IsType<KingbaseMacAddress>(values[3]);
+        Assert.True(reader.Read());
+        Assert.Equal(DBNull.Value, reader.GetProviderSpecificValue(0));
+        Assert.Equal(DBNull.Value, reader.GetProviderSpecificValue(2));
+        Assert.False(reader.Read());
+
+        var codecs = new PgTextCodecs(catalog);
+        Assert.IsType<KingbaseInet>(codecs.DecodeStreaming(Inet, "192.168.1.5/24", null, null, provider: true));
+        Assert.Equal("192.168.1.5/24", codecs.DecodeStreaming(Inet, "192.168.1.5/24", null, null, provider: false));
+        Assert.IsType<KingbaseMacAddress>(codecs.DecodeStreaming(MacAddr8, "08:00:2b:01:02:03:04:05", null, null, provider: true));
+        Assert.Throws<FormatException>(() => codecs.DecodeProviderSpecific(MacAddr, "08-00-2b-01-02-03"));
+    }
 }
 
 internal static class NetworkTestExtensions

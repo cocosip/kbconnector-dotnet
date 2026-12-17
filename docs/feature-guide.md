@@ -168,7 +168,7 @@ var value = KingbaseNumeric.Parse("123456789012345678901234567890.00100");
 Console.WriteLine(value); // Preserves the coefficient and scale, including trailing zeros.
 ```
 
-`ToDecimal()` converts exactly or throws `OverflowException`, including when conversion would round a nonzero digit. The value representation currently bounds coefficient precision and nonnegative scale to 16,384 each; these are client resource limits. E66 adds exact PG numeric binary COPY with scoped four-mode LIVE evidence and binary scale through 16,383. Complete server bounds, ordinary binary parameters/results and broader mode/profile acceptance remain open.
+`ToDecimal()` converts exactly or throws `OverflowException`, including when conversion would round a nonzero digit. The value representation currently bounds coefficient precision and nonnegative scale to 16,384 each; these are client resource limits. E66 adds exact PG numeric binary COPY with scoped four-mode LIVE evidence and binary scale through 16,383. Complete server bounds, ordinary binary parameters/results and broader mode/profile acceptance remain open. `KingbaseInet` and `KingbaseMacAddress` also expose provider-specific network results: for catalogued `pg_catalog.inet`/`cidr` and `macaddr`/`macaddr8` columns, `GetProviderSpecificFieldType`/`GetProviderSpecificValue`, `GetProviderSpecificValues`, `GetFieldValue<KingbaseInet>` and `GetFieldValue<KingbaseMacAddress>` return parsed provider values in both buffered and streaming readers, while `GetValue`/`GetString` and `GetFieldType` remain the provider-neutral server text string. SQL NULL returns `DBNull` from provider-specific getters; malformed network text fails provider-specific parsing rather than being silently accepted.
 
 ## Parameters
 
