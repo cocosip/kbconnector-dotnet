@@ -5,13 +5,15 @@ namespace KingbaseConnector.Protocol;
 
 internal sealed class PgTypeDescription(uint oid, uint namespaceOid, string name, short size, char kind,
     char category, uint baseTypeOid, uint elementTypeOid, uint arrayTypeOid, int typeModifier,
-    string namespaceName = "pg_catalog", string? codecName = null, string[]? enumLabels = null)
+    string namespaceName = "pg_catalog", string? codecName = null, string[]? enumLabels = null,
+    PgCompositeField[]? compositeFields = null)
 {
     internal uint Oid { get; } = oid;
     internal uint NamespaceOid { get; } = namespaceOid;
     internal string Namespace { get; } = namespaceName;
     internal string CodecName { get; } = codecName ?? name;
     internal string[]? EnumLabels { get; } = enumLabels;
+    internal PgCompositeField[]? CompositeFields { get; } = compositeFields;
     internal string Name { get; } = name;
     internal short Size { get; } = size;
     internal char Kind { get; } = kind;
@@ -20,6 +22,13 @@ internal sealed class PgTypeDescription(uint oid, uint namespaceOid, string name
     internal uint ElementTypeOid { get; } = elementTypeOid;
     internal uint ArrayTypeOid { get; } = arrayTypeOid;
     internal int TypeModifier { get; } = typeModifier;
+}
+
+internal readonly struct PgCompositeField
+{
+    internal PgCompositeField(string name, uint typeOid) { Name = name; TypeOid = typeOid; }
+    internal string Name { get; }
+    internal uint TypeOid { get; }
 }
 
 internal sealed class PgTypeCatalog
@@ -35,6 +44,12 @@ internal sealed class PgTypeCatalog
         "t.typcategory, t.typisdefined, t.typbasetype, t.typelem, t.typarray, t.typtypmod " +
         ",(SELECT pg_catalog.array_agg(e.enumlabel ORDER BY e.enumsortorder)::pg_catalog.text " +
         "FROM pg_catalog.pg_enum e WHERE e.enumtypid OPERATOR(pg_catalog.=) t.oid) " +
+        ",(SELECT pg_catalog.array_agg(a.attname ORDER BY a.attnum)::pg_catalog.text " +
+        "FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) t.typrelid " +
+        "AND t.typtype OPERATOR(pg_catalog.=) 'c' AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped) " +
+        ",(SELECT pg_catalog.array_agg(a.atttypid ORDER BY a.attnum)::pg_catalog.text " +
+        "FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) t.typrelid " +
+        "AND t.typtype OPERATOR(pg_catalog.=) 'c' AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped) " +
         "FROM sys_catalog.sys_type AS t JOIN sys_catalog.sys_namespace AS n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace " +
         "WHERE t.typisdefined AND ((n.nspname OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.name AND (" +
         string.Join(" OR ", Names.Select(name => "pg_catalog.nameeq(t.typname,'" + name + "'::pg_catalog.name)")) +
@@ -76,17 +91,18 @@ internal sealed class PgTypeCatalog
             CheckMode(session, identity);
             var results = await session.ExecuteAsync(Sql, cancellationToken, Names.Length + DynamicCapacity).ConfigureAwait(false);
             if (session.TransactionStatus != PgTransactionStatus.Idle || results.Count != 1 ||
-                results[0].Columns.Count is not (12 or 13) || results[0].Rows.Count > Names.Length + DynamicCapacity)
+                results[0].Columns.Count is not (12 or 13 or 14 or 15) || results[0].Rows.Count > Names.Length + DynamicCapacity)
                 throw InvalidCatalog();
             CheckMode(session, identity);
-            var hasLabels = results[0].Columns.Count == 13;
+            var hasLabels = results[0].Columns.Count >= 13;
+            var hasCompositeMetadata = results[0].Columns.Count == 15;
             var byOid = new Dictionary<uint, PgTypeDescription>();
             var byName = new Dictionary<string, PgTypeDescription>(StringComparer.Ordinal);
             uint? namespaceOid = null;
             var seenOids = new HashSet<uint>(); var seenNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in results[0].Rows)
             {
-                if (row.Count != (hasLabels ? 13 : 12)) throw InvalidCatalog();
+                if (row.Count != results[0].Columns.Count) throw InvalidCatalog();
                 // A same-named type outside pg_catalog is a user type, not the built-in one it resembles.
                 var fixedName = Names.Contains(row[3], StringComparer.Ordinal) && row[2] == "pg_catalog";
                 if (!fixedName && row[5] is not ("e" or "s" or "b" or "d" or "c" or "r" or "m")) throw InvalidCatalog();
@@ -117,6 +133,21 @@ internal sealed class PgTypeCatalog
                     type = new PgTypeDescription(type.Oid, type.NamespaceOid, type.Name, type.Size, type.Kind, type.Category,
                         type.BaseTypeOid, type.ElementTypeOid, type.ArrayTypeOid, type.TypeModifier, type.Namespace, type.CodecName,
                         labels.Select(label => label!).ToArray());
+                }
+                if (hasCompositeMetadata && type.Kind == 'c' && row[13] is { } namesText && row[14] is { } oidsText)
+                {
+                    var names = PgTextCodecs.SplitArray(namesText);
+                    var oids = PgTextCodecs.SplitArray(oidsText);
+                    if (names.Length != oids.Length) throw InvalidCatalog();
+                    var fields = new PgCompositeField[names.Length];
+                    for (var index = 0; index < names.Length; index++)
+                    {
+                        if (names[index] is not { } fieldName || oids[index] is not { } fieldOid) throw InvalidCatalog();
+                        fields[index] = new PgCompositeField(fieldName, ParseOid(fieldOid, false));
+                    }
+                    type = new PgTypeDescription(type.Oid, type.NamespaceOid, type.Name, type.Size, type.Kind, type.Category,
+                        type.BaseTypeOid, type.ElementTypeOid, type.ArrayTypeOid, type.TypeModifier, type.Namespace, type.CodecName,
+                        type.EnumLabels, fields);
                 }
                 byOid.Add(type.Oid, type);
                 // A dotted name collision between distinct types keeps the first entry; both stay readable by OID.

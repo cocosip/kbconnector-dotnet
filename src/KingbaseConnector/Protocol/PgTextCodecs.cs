@@ -49,6 +49,8 @@ internal sealed class PgTextCodecs
     }
     internal Type GetProviderSpecificFieldType(uint oid)
     {
+        if (_catalog.ByOid.TryGetValue(oid, out var declared) && declared.Kind == 'c' && declared.CompositeFields is not null)
+            return typeof(KingbaseComposite);
         var arrayFamily = NetworkArrayFamily(oid);
         if (arrayFamily != 0)
             return (arrayFamily == 1 ? typeof(KingbaseInet?) : typeof(KingbaseMacAddress?)).MakeArrayType();
@@ -68,6 +70,24 @@ internal sealed class PgTextCodecs
     internal object DecodeProviderSpecific(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)
     {
         var name = Resolve(oid).Name;
+        if (_catalog.ByOid.TryGetValue(oid, out var compositeType) && compositeType.Kind == 'c' && compositeType.CompositeFields is { } compositeFields)
+        {
+            if (text is null) return DBNull.Value;
+            ValidateText(text);
+            var rawFields = SplitComposite(text);
+            if (rawFields.Length != compositeFields.Length) throw InvalidText();
+            var values = new KingbaseCompositeField[rawFields.Length];
+            for (var index = 0; index < rawFields.Length; index++)
+            {
+                var field = compositeFields[index];
+                if (!_catalog.ByOid.TryGetValue(field.TypeOid, out var fieldType)) throw Unsupported();
+                var raw = rawFields[index];
+                var value = raw is null ? null : DecodeProviderSpecific(field.TypeOid, raw, dateStyle, intervalStyle);
+                var typeName = fieldType.Namespace == "pg_catalog" ? fieldType.Name : fieldType.Namespace + "." + fieldType.Name;
+                values[index] = new KingbaseCompositeField(field.Name, typeName, raw, value);
+            }
+            return new KingbaseComposite(values);
+        }
         var family = NetworkFamily(oid);
         if (family != 0)
         {
@@ -211,9 +231,12 @@ internal sealed class PgTextCodecs
         {
             // A declared composite accepts the field texts its Reader exposes; an anonymous record has no input type.
             if (_catalog.ByOid[oid].Kind == 'c')
-                return value is string[] fields
-                    ? EncodeComposite(fields)
-                    : throw new InvalidCastException("A declared composite input requires its field texts as a string array.");
+            {
+                if (value is string[] fields) return EncodeComposite(fields);
+                if (value is KingbaseComposite composite)
+                    return EncodeComposite(composite.Fields.Select(field => field.Text).ToArray());
+                throw new InvalidCastException("A declared composite input requires its field texts as a string array or KingbaseComposite.");
+            }
             throw new NotSupportedException("An anonymous record value is read-only; bind a declared composite type instead.");
         }
         // A range is written as its boundary value or its raw text form; the server still owns range input rules.
@@ -328,7 +351,7 @@ internal sealed class PgTextCodecs
     }
 
     // Declared composite input quotes every non-NULL field text; a doubled quote or backslash stays inside the field.
-    static string EncodeComposite(string[] fields)
+    static string EncodeComposite(string?[] fields)
     {
         var text = new StringBuilder("(");
         for (var i = 0; i < fields.Length; i++)
