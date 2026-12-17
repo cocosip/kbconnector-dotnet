@@ -111,7 +111,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     const string PackageRoutineQuery =
         "SELECT p.oid::pg_catalog.text AS SPECIFIC_NAME, p.proname::pg_catalog.text AS ROUTINE_NAME, " +
         "p.prokind::pg_catalog.text AS ROUTINE_KIND, x.position::pg_catalog.int4 AS ORDINAL_POSITION, " +
-        "x.parameter_name, x.parameter_mode, t.typname::pg_catalog.text AS UDT_NAME " +
+        "x.parameter_name, x.parameter_mode, t.typname::pg_catalog.text AS UDT_NAME, x.parameter_default " +
         "FROM sys_catalog.sys_get_package_function_detail(:p_schema, :p_package) p " +
         "JOIN sys_catalog.sys_proc pr ON pr.oid OPERATOR(pg_catalog.=) p.oid " +
         "LEFT JOIN LATERAL (" +
@@ -120,7 +120,8 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text IN ('i', 'v') THEN 'IN' " +
         "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 'o' THEN 'OUT' " +
         "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 'b' THEN 'INOUT' " +
-        "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 't' THEN 'TABLE' END AS parameter_mode " +
+        "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 't' THEN 'TABLE' END AS parameter_mode, " +
+        "CASE WHEN pg_catalog.pg_has_role(pr.proowner, 'USAGE') THEN pg_catalog.pg_get_function_arg_default(pr.oid, a.position::pg_catalog.int4) END AS parameter_default " +
         "FROM pg_catalog.unnest(COALESCE(pr.proallargtypes, CAST(pr.proargtypes AS pg_catalog.oid ARRAY))) " +
         "WITH ORDINALITY a(typeoid, position)) x ON true " +
         "LEFT JOIN sys_catalog.sys_type t ON t.oid OPERATOR(pg_catalog.=) x.typeoid " +
@@ -150,6 +151,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
                     table.Columns.Add("PARAMETER_NAME", typeof(string));
                     table.Columns.Add("PARAMETER_MODE", typeof(string));
                     table.Columns.Add("UDT_NAME", typeof(string));
+                    table.Columns.Add("PARAMETER_DEFAULT", typeof(string));
                     bySpecific.Add(specific, table);
                     found.Rows.Add(specific);
                 }
@@ -158,7 +160,8 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
                     Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture),
                     reader.IsDBNull(4) ? null : Convert.ToString(reader.GetValue(4), CultureInfo.InvariantCulture),
                     reader.IsDBNull(5) ? null : Convert.ToString(reader.GetValue(5), CultureInfo.InvariantCulture),
-                    reader.IsDBNull(6) ? null : Convert.ToString(reader.GetValue(6), CultureInfo.InvariantCulture));
+                    reader.IsDBNull(6) ? null : Convert.ToString(reader.GetValue(6), CultureInfo.InvariantCulture),
+                    reader.IsDBNull(7) ? null : Convert.ToString(reader.GetValue(7), CultureInfo.InvariantCulture));
             }
         }
         if (found.Rows.Count == 0)

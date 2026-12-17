@@ -10,7 +10,7 @@ public sealed class PackageDeriveParametersTests
 {
     static byte[] Result(params string?[][] rows)
     {
-        var pieces = new List<byte[]> { Frame('1'), Frame('2'), Description(7, 9004) };
+        var pieces = new List<byte[]> { Frame('1'), Frame('2'), Description(8, 9004) };
         pieces.AddRange(rows.Select(row => Row(row)));
         pieces.Add(Complete());
         pieces.Add(Ready());
@@ -23,6 +23,7 @@ public sealed class PackageDeriveParametersTests
         var sql = Encoding.UTF8.GetString(frames[0]);
         Assert.Contains("sys_catalog.sys_get_package_function_detail", sql, StringComparison.Ordinal);
         Assert.Contains("pr.proargnames", sql, StringComparison.Ordinal);
+        Assert.Contains("pg_get_function_arg_default", sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -36,9 +37,9 @@ public sealed class PackageDeriveParametersTests
             await Initialize(stream, guard.Token);
             await ReadPackageLookup(stream, guard.Token);
             await stream.WriteAsync(Result(
-                ["201", "bump", "f", "1", "x", "INOUT", "int4"],
-                ["201", "bump", "f", "2", "result", "OUT", "text"],
-                ["201", "bump", "f", "3", "ignored", "TABLE", "int4"]), guard.Token);
+                ["201", "bump", "f", "1", "x", "INOUT", "int4", null],
+                ["201", "bump", "f", "2", "result", "OUT", "text", null],
+                ["201", "bump", "f", "3", "ignored", "TABLE", "int4", null]), guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
         }, guard.Token);
         await connection.OpenAsync(guard.Token);
@@ -66,8 +67,8 @@ public sealed class PackageDeriveParametersTests
             {
                 await ReadPackageLookup(stream, guard.Token);
                 await stream.WriteAsync(Result(
-                    ["101", "twice", "f", "1", "x", "IN", "int4"],
-                    ["102", "twice", "f", "1", "x", "IN", "text"]), guard.Token);
+                    ["101", "twice", "f", "1", "x", "IN", "int4", null],
+                    ["102", "twice", "f", "1", "x", "IN", "text", null]), guard.Token);
             }
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
         }, guard.Token);
@@ -124,6 +125,63 @@ public sealed class PackageDeriveParametersTests
             using var invalid = new KingbaseCommand(name, connection);
             Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.DeriveParameters(invalid));
             Assert.Empty(invalid.Parameters.Cast<KingbaseParameter>());
+        }
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task PackageDefaultedArgumentsMatchPositionallyAndByName()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            for (var query = 0; query < 5; query++)
+            {
+                await ReadPackageLookup(stream, guard.Token);
+                var fallback = query is 3 or 4 ? null : "'fallback'::text";
+                await stream.WriteAsync(Result(
+                    ["201", "defaults", "f", "1", "required", "IN", "int4", null],
+                    ["201", "defaults", "f", "2", "optional", "IN", "text", fallback],
+                    ["201", "defaults", "f", "3", "out", "OUT", "int4", null]), guard.Token);
+            }
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using (var positional = new KingbaseCommand("kb_schema.kb_pkg.defaults", connection))
+        {
+            KingbaseCommandBuilder.DeriveParameters(positional, "integer");
+            Assert.Equal(new[] { "required", "optional", "out" }, positional.Parameters.Cast<KingbaseParameter>().Select(parameter => parameter.ParameterName));
+            Assert.Equal(new[] { ParameterDirection.Input, ParameterDirection.Input, ParameterDirection.Output },
+                positional.Parameters.Cast<KingbaseParameter>().Select(parameter => parameter.Direction));
+            Assert.Equal(new[] { "int4", "text", "int4" },
+                positional.Parameters.Cast<KingbaseParameter>().Select(parameter => parameter.DataTypeName));
+        }
+        using (var named = new KingbaseCommand("kb_schema.kb_pkg.defaults", connection))
+        {
+            KingbaseCommandBuilder.DeriveParameters(named, new Dictionary<string, string> { ["required"] = "int4" });
+            Assert.Equal(3, named.Parameters.Count);
+            Assert.Equal(ParameterDirection.Output, named.Parameters[2].Direction);
+        }
+        using (var missingRequired = new KingbaseCommand("kb_schema.kb_pkg.defaults", connection))
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                KingbaseCommandBuilder.DeriveParameters(missingRequired, new Dictionary<string, string> { ["optional"] = "text" }));
+            Assert.Empty(missingRequired.Parameters.Cast<KingbaseParameter>());
+        }
+        using (var hiddenDefault = new KingbaseCommand("kb_schema.kb_pkg.defaults", connection))
+        {
+            Assert.Throws<InvalidOperationException>(() =>
+                KingbaseCommandBuilder.DeriveParameters(hiddenDefault, new Dictionary<string, string> { ["required"] = "int4" }));
+            Assert.Empty(hiddenDefault.Parameters.Cast<KingbaseParameter>());
+        }
+        using (var explicitArguments = new KingbaseCommand("kb_schema.kb_pkg.defaults", connection))
+        {
+            KingbaseCommandBuilder.DeriveParameters(explicitArguments,
+                new Dictionary<string, string> { ["required"] = "int4", ["optional"] = "text" });
+            Assert.Equal(3, explicitArguments.Parameters.Count);
         }
         connection.Close(); await peer.WaitAsync(guard.Token);
     }
