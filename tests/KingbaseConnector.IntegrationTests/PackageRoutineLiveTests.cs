@@ -48,6 +48,41 @@ public sealed class PackageRoutineLiveTests
     });
 
     [LiveFact(writes: true)]
+    public Task DerivedParametersSelectTheMatchingPackageOverloadAndCallIt() => WithSchema(async (connection, token) =>
+    {
+        await Package(connection,
+            "CREATE OR REPLACE PACKAGE kb_pkg_live.derive_pkg AS FUNCTION twice(x INT) RETURN INT; FUNCTION twice(x TEXT) RETURN TEXT; END derive_pkg;",
+            "CREATE OR REPLACE PACKAGE BODY kb_pkg_live.derive_pkg AS FUNCTION twice(x INT) RETURN INT IS BEGIN RETURN x * 2; END twice; FUNCTION twice(x TEXT) RETURN TEXT IS BEGIN RETURN x || ''!''; END twice; END derive_pkg;",
+            token);
+        using (var ambiguous = new KingbaseCommand("kb_pkg_live.derive_pkg.twice", connection))
+        {
+            Assert.Throws<NotSupportedException>(() => KingbaseCommandBuilder.DeriveParameters(ambiguous));
+            Assert.Empty(ambiguous.Parameters.Cast<KingbaseParameter>());
+        }
+        using (var numeric = new KingbaseCommand("kb_pkg_live.derive_pkg.twice", connection))
+        {
+            KingbaseCommandBuilder.DeriveParameters(numeric, "integer");
+            Assert.Equal(CommandType.StoredProcedure, numeric.CommandType);
+            var parameter = Assert.IsType<KingbaseParameter>(Assert.Single(numeric.Parameters.Cast<KingbaseParameter>()));
+            Assert.Equal("x", parameter.ParameterName);
+            Assert.Equal(ParameterDirection.Input, parameter.Direction);
+            Assert.Equal("int4", parameter.DataTypeName);
+            parameter.Value = 21;
+            Assert.Equal(42, await numeric.ExecuteScalarAsync(token));
+        }
+        using (var text = new KingbaseCommand("kb_pkg_live.derive_pkg.twice", connection))
+        {
+            KingbaseCommandBuilder.DeriveParameters(text, "text");
+            var parameter = Assert.IsType<KingbaseParameter>(Assert.Single(text.Parameters.Cast<KingbaseParameter>()));
+            Assert.Equal("x", parameter.ParameterName);
+            Assert.Equal(ParameterDirection.Input, parameter.Direction);
+            Assert.Equal("text", parameter.DataTypeName);
+            parameter.Value = "abc";
+            Assert.Equal("abc!", await text.ExecuteScalarAsync(token));
+        }
+    });
+
+    [LiveFact(writes: true)]
     public Task PackageFunctionAcceptsNullInputAndReturnsNullOutput() => WithSchema(async (connection, token) =>
     {
         await Package(connection,

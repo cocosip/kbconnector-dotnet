@@ -42,7 +42,15 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         var name = (command.CommandText ?? "").Trim();
         if (name.Length == 0) throw new InvalidOperationException("Kingbase CommandText is empty.");
         var parts = name.Split('.');
-        if (parts.Length > 2) throw new InvalidOperationException("A routine name accepts at most a schema and a name.");
+        if (parts.Length > 3) throw new InvalidOperationException("A routine name accepts at most a schema, a package and a name.");
+        foreach (var part in parts)
+            if (part.Length == 0 || part.Trim().Length != part.Length)
+                throw new InvalidOperationException("A routine name cannot contain empty or whitespace-padded parts.");
+        if (parts.Length == 3)
+        {
+            DerivePackageParameters(command, connection, Strip(parts[0]), Strip(parts[1]), Strip(parts[2]), argumentTypes);
+            return;
+        }
         var schema = parts.Length == 2 ? Strip(parts[0]) : null;
         // pg_temp is an alias for the session's temporary schema (pg_temp_<n>), so the catalog filter needs the
         // unrestricted search; the visible-session rule already excludes other sessions' temporary schemas.
@@ -74,6 +82,77 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
             throw new InvalidOperationException($"No overload of routine '{routine}' matches the supplied argument types.");
         command.CommandType = CommandType.StoredProcedure;
         Populate(command, selected);
+    }
+
+    const string PackageRoutineQuery =
+        "SELECT p.oid::pg_catalog.text AS SPECIFIC_NAME, p.proname::pg_catalog.text AS ROUTINE_NAME, " +
+        "p.prokind::pg_catalog.text AS ROUTINE_KIND, x.position::pg_catalog.int4 AS ORDINAL_POSITION, " +
+        "x.parameter_name, x.parameter_mode, t.typname::pg_catalog.text AS UDT_NAME " +
+        "FROM sys_catalog.sys_get_package_function_detail(:p_schema, :p_package) p " +
+        "JOIN sys_catalog.sys_proc pr ON pr.oid OPERATOR(pg_catalog.=) p.oid " +
+        "LEFT JOIN LATERAL (" +
+        "SELECT a.position, a.typeoid, NULLIF(pr.proargnames[a.position::pg_catalog.int4], '')::pg_catalog.text AS parameter_name, " +
+        "CASE WHEN pr.proargmodes IS NULL THEN 'IN' " +
+        "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text IN ('i', 'v') THEN 'IN' " +
+        "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 'o' THEN 'OUT' " +
+        "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 'b' THEN 'INOUT' " +
+        "WHEN pr.proargmodes[a.position::pg_catalog.int4]::pg_catalog.text = 't' THEN 'TABLE' END AS parameter_mode " +
+        "FROM pg_catalog.unnest(COALESCE(pr.proallargtypes, CAST(pr.proargtypes AS pg_catalog.oid ARRAY))) " +
+        "WITH ORDINALITY a(typeoid, position)) x ON true " +
+        "LEFT JOIN sys_catalog.sys_type t ON t.oid OPERATOR(pg_catalog.=) x.typeoid " +
+        "WHERE p.proname::pg_catalog.text = :p_routine " +
+        "ORDER BY p.oid, x.position";
+
+    static void DerivePackageParameters(KingbaseCommand command, KingbaseConnection connection,
+        string schema, string package, string routine, string[]? argumentTypes)
+    {
+        var found = new DataTable();
+        found.Columns.Add("SPECIFIC_NAME", typeof(string));
+        var bySpecific = new Dictionary<string, DataTable>(StringComparer.Ordinal);
+        using (var lookup = new KingbaseCommand(PackageRoutineQuery, connection))
+        {
+            lookup.Parameters.AddWithValue("p_schema", schema);
+            lookup.Parameters.AddWithValue("p_package", package);
+            lookup.Parameters.AddWithValue("p_routine", routine);
+            using var reader = lookup.ExecuteReader();
+            while (reader.Read())
+            {
+                var specific = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)
+                    ?? throw new InvalidOperationException("The package routine lookup returned no identity.");
+                if (!bySpecific.TryGetValue(specific, out var table))
+                {
+                    table = new DataTable();
+                    table.Columns.Add("ORDINAL_POSITION", typeof(int));
+                    table.Columns.Add("PARAMETER_NAME", typeof(string));
+                    table.Columns.Add("PARAMETER_MODE", typeof(string));
+                    table.Columns.Add("UDT_NAME", typeof(string));
+                    bySpecific.Add(specific, table);
+                    found.Rows.Add(specific);
+                }
+                if (reader.IsDBNull(3)) continue;
+                table.Rows.Add(
+                    Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture),
+                    reader.IsDBNull(4) ? null : Convert.ToString(reader.GetValue(4), CultureInfo.InvariantCulture),
+                    reader.IsDBNull(5) ? null : Convert.ToString(reader.GetValue(5), CultureInfo.InvariantCulture),
+                    reader.IsDBNull(6) ? null : Convert.ToString(reader.GetValue(6), CultureInfo.InvariantCulture));
+            }
+        }
+        if (found.Rows.Count == 0)
+            throw new InvalidOperationException($"The routine '{routine}' was not found.");
+        DataTable parameters;
+        if (argumentTypes is null)
+        {
+            if (found.Rows.Count > 1)
+                throw new NotSupportedException("Deriving parameters for an overloaded routine is unsupported; supply explicit call-argument type names.");
+            parameters = bySpecific[(string)found.Rows[0]["SPECIFIC_NAME"]];
+        }
+        else
+        {
+            parameters = FindMatchingOverload(found, argumentTypes, specific => bySpecific[specific], out _)
+                ?? throw new InvalidOperationException($"No overload of routine '{routine}' matches the supplied argument types.");
+        }
+        command.CommandType = CommandType.StoredProcedure;
+        Populate(command, parameters);
     }
 
     internal static void Populate(KingbaseCommand command, DataTable table)
