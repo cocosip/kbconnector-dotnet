@@ -85,48 +85,20 @@ public sealed partial class KingbaseConnection
         return true;
     }
 
-    bool TryDetachMySqlEnlisted(out PendingMySqlEnlisted? pending)
-    {
-        pending = null;
-        if (_systemEnlistment is not { } enlistment || _systemTransaction?.TransactionInformation.Status != TransactionStatus.Active ||
-            _transaction is null || _mySqlSession is not { IsUsable: true } || _command is not null || _reader is not null || _reloading)
-            return false;
-        var candidate = new PendingMySqlEnlisted(_mySqlSession, _mySqlLease, _settings.GetPoolKey(), _transaction.IsolationLevel);
-        if (!enlistment.TryDetachMySql(candidate)) return false;
-        PendingEnlistments.GetValue(_systemTransaction!, _ => new DetachedEnlistments()).Add(enlistment);
-        pending = candidate;
-        _mySqlSession = null; _mySqlLease = null; _transaction = null;
-        _systemTransaction = null; _systemEnlistment = null;
-        return true;
-    }
-
     void CommitEnlisted(SystemTransactionEnlistment enlistment)
     {
         KingbaseTransaction? local = null;
         PendingEnlisted? pending;
-        PendingMySqlEnlisted? mySqlPending;
         lock (_sync)
         {
             pending = enlistment.TryTakePending();
-            mySqlPending = enlistment.TryTakePendingMySql();
-            if (pending is null && mySqlPending is null)
+            if (pending is null)
             {
                 if (!ReferenceEquals(_systemEnlistment, enlistment) || _transaction is null)
                     throw new InvalidOperationException("The enlisted transaction is no longer active.");
                 local = _transaction;
                 _systemTransaction = null; _systemEnlistment = null;
             }
-        }
-        if (mySqlPending is not null)
-        {
-            var reusable = false;
-            try
-            {
-                mySqlPending.Session.QueryManyAsync("COMMIT", CancellationToken.None).GetAwaiter().GetResult();
-                reusable = mySqlPending.Session.IsUsable;
-            }
-            finally { ReleasePending(mySqlPending, reusable); }
-            return;
         }
         if (pending is not null)
         {
@@ -146,23 +118,14 @@ public sealed partial class KingbaseConnection
     {
         KingbaseTransaction? local = null;
         PendingEnlisted? pending;
-        PendingMySqlEnlisted? mySqlPending;
         lock (_sync)
         {
             pending = enlistment.TryTakePending();
-            mySqlPending = enlistment.TryTakePendingMySql();
-            if (pending is null && mySqlPending is null && ReferenceEquals(_systemEnlistment, enlistment))
+            if (pending is null && ReferenceEquals(_systemEnlistment, enlistment))
             {
                 local = _transaction;
                 _systemTransaction = null; _systemEnlistment = null;
             }
-        }
-        if (mySqlPending is not null)
-        {
-            try { mySqlPending.Session.QueryManyAsync("ROLLBACK", CancellationToken.None).GetAwaiter().GetResult(); }
-            catch { }
-            finally { ReleasePending(mySqlPending, mySqlPending.Session.IsUsable); }
-            return;
         }
         if (pending is not null)
         {
@@ -180,18 +143,15 @@ public sealed partial class KingbaseConnection
     void ForgetEnlisted(SystemTransactionEnlistment enlistment)
     {
         PendingEnlisted? pending;
-        PendingMySqlEnlisted? mySqlPending;
         lock (_sync)
         {
             pending = enlistment.TryTakePending();
-            mySqlPending = enlistment.TryTakePendingMySql();
-            if (pending is null && mySqlPending is null && ReferenceEquals(_systemEnlistment, enlistment))
+            if (pending is null && ReferenceEquals(_systemEnlistment, enlistment))
             {
                 _systemTransaction = null; _systemEnlistment = null;
-                try { _session?.Dispose(); _mySqlSession?.Dispose(); _mySqlSession = null; } catch { }
+                try { _session?.Dispose(); } catch { }
             }
         }
-        if (mySqlPending is not null) ReleasePending(mySqlPending, false);
         if (pending is not null) ReleasePending(pending, false);
     }
 
@@ -201,31 +161,7 @@ public sealed partial class KingbaseConnection
         return PendingEnlistments.TryGetValue(transaction, out var list) ? list.Claim(connection, key, out pending) : null;
     }
 
-    static SystemTransactionEnlistment? TryClaimPendingMySqlEnlisted(KingbaseConnection connection, Transaction transaction, string key,
-        out PendingMySqlEnlisted? pending)
-    {
-        pending = null;
-        return PendingEnlistments.TryGetValue(transaction, out var list) ? list.ClaimMySql(connection, key, out pending) : null;
-    }
-
     void AttachClaimedEnlisted(Transaction transaction, SystemTransactionEnlistment enlistment, PendingEnlisted pending)
-    {
-        var local = new KingbaseTransaction(this, pending.Isolation);
-        local.Start(pending.Isolation switch
-        {
-            DataIsolation.RepeatableRead => "REPEATABLE READ",
-            DataIsolation.Serializable => "SERIALIZABLE",
-            _ => "READ COMMITTED"
-        }, false);
-        lock (_sync)
-        {
-            _transaction = local;
-            _systemTransaction = transaction;
-            _systemEnlistment = enlistment;
-        }
-    }
-
-    void AttachClaimedMySqlEnlisted(Transaction transaction, SystemTransactionEnlistment enlistment, PendingMySqlEnlisted pending)
     {
         var local = new KingbaseTransaction(this, pending.Isolation);
         local.Start(pending.Isolation switch
@@ -261,25 +197,9 @@ public sealed partial class KingbaseConnection
             }
             return null;
         }
-        internal SystemTransactionEnlistment? ClaimMySql(KingbaseConnection connection, string key, out PendingMySqlEnlisted? pending)
-        {
-            pending = null;
-            lock (_items)
-            {
-                foreach (var enlistment in _items)
-                    if (enlistment.TryClaimMySql(connection, key, out pending)) return enlistment;
-            }
-            return null;
-        }
     }
 
     static void ReleasePending(PendingEnlisted pending, bool reusable)
-    {
-        if (pending.Lease is not null) pending.Lease.ReturnAsync(reusable && pending.Session.IsUsable).GetAwaiter().GetResult();
-        else pending.Session.Dispose();
-    }
-
-    static void ReleasePending(PendingMySqlEnlisted pending, bool reusable)
     {
         if (pending.Lease is not null) pending.Lease.ReturnAsync(reusable && pending.Session.IsUsable).GetAwaiter().GetResult();
         else pending.Session.Dispose();
@@ -293,14 +213,6 @@ public sealed partial class KingbaseConnection
         internal DataIsolation Isolation { get; } = isolation;
     }
 
-    sealed class PendingMySqlEnlisted(PgMySqlSession session, PgMySqlPool.Lease? lease, string key, DataIsolation isolation)
-    {
-        internal PgMySqlSession Session { get; } = session;
-        internal PgMySqlPool.Lease? Lease { get; } = lease;
-        internal string Key { get; } = key;
-        internal DataIsolation Isolation { get; } = isolation;
-    }
-
     sealed class SystemTransactionEnlistment(KingbaseConnection connection) : ISinglePhaseNotification
     {
         // 0 attached, 1 detached (a closed connection left its physical transaction pending), 2 taken, 3 failed
@@ -308,7 +220,6 @@ public sealed partial class KingbaseConnection
         KingbaseConnection _connection = connection;
         int _state;
         PendingEnlisted? _pending;
-        PendingMySqlEnlisted? _mySqlPending;
 
         internal bool TryDetach(PendingEnlisted pending)
         {
@@ -317,16 +228,6 @@ public sealed partial class KingbaseConnection
                 if (_state != 0) return false;
                 _state = 1;
                 _pending = pending;
-                return true;
-            }
-        }
-        internal bool TryDetachMySql(PendingMySqlEnlisted pending)
-        {
-            lock (_gate)
-            {
-                if (_state != 0) return false;
-                _state = 1;
-                _mySqlPending = pending;
                 return true;
             }
         }
@@ -343,35 +244,12 @@ public sealed partial class KingbaseConnection
                 return true;
             }
         }
-        internal bool TryClaimMySql(KingbaseConnection connection, string key, out PendingMySqlEnlisted? pending)
-        {
-            lock (_gate)
-            {
-                pending = null;
-                if (_state != 1 || _mySqlPending is null || !string.Equals(_mySqlPending.Key, key, StringComparison.Ordinal)) return false;
-                pending = _mySqlPending;
-                _mySqlPending = null;
-                _connection = connection;
-                _state = 0;
-                return true;
-            }
-        }
         internal bool TryRestore(PendingEnlisted pending)
         {
             lock (_gate)
             {
                 if (_state != 0 || _pending is not null) return false;
                 _pending = pending;
-                _state = 1;
-                return true;
-            }
-        }
-        internal bool TryRestoreMySql(PendingMySqlEnlisted pending)
-        {
-            lock (_gate)
-            {
-                if (_state != 0 || _mySqlPending is not null) return false;
-                _mySqlPending = pending;
                 _state = 1;
                 return true;
             }
@@ -384,17 +262,6 @@ public sealed partial class KingbaseConnection
                 _state = 2;
                 var pending = _pending;
                 _pending = null;
-                return pending;
-            }
-        }
-        internal PendingMySqlEnlisted? TryTakePendingMySql()
-        {
-            lock (_gate)
-            {
-                if (_state != 1 || _mySqlPending is null) return null;
-                _state = 2;
-                var pending = _mySqlPending;
-                _mySqlPending = null;
                 return pending;
             }
         }

@@ -40,13 +40,10 @@ public sealed class DataSourceTests
     }
 
     [Fact]
-    public void BuildAcceptsNativeMySqlExecutionSettingsWithoutOpeningConnections()
+    public void BuildRejectsRemovedWireProtocolSettingWithoutOpeningConnections()
     {
-        using var source = new KingbaseDataSourceBuilder(
-            "Host=localhost;Username=u;Database=d;Pooling=false;Wire Protocol=MySql;Port=3307;Compatibility Mode=MySql").Build();
-        using var connection = source.CreateConnection();
-        Assert.Equal(ConnectionState.Closed, connection.State);
-        source.ClearPool();
+        Assert.Throws<ArgumentException>(() => new KingbaseDataSourceBuilder(
+            "Host=localhost;Username=u;Database=d;Pooling=false;Wire Protocol=MySql;Port=3307;Compatibility Mode=MySql").Build());
     }
 
     [Fact]

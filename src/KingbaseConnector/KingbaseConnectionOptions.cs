@@ -1,12 +1,5 @@
 namespace KingbaseConnector;
 
-/// <summary>Selects the wire protocol independently of database compatibility mode.</summary>
-public enum KingbaseWireProtocol
-{
-    PostgreSql,
-    MySql
-}
-
 /// <summary>Selects client semantics; Auto requires verified server-mode discovery.</summary>
 public enum KingbaseCompatibilityMode
 {

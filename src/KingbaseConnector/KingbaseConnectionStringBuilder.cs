@@ -21,7 +21,6 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["Password"] = "",
         ["Passfile"] = "",
         ["Tcp Keepalive"] = false,
-        ["WireProtocol"] = KingbaseWireProtocol.PostgreSql,
         ["CompatibilityMode"] = KingbaseCompatibilityMode.Auto,
         ["SSL Mode"] = KingbaseSslMode.VerifyFull,
         ["Root Certificate"] = "",
@@ -86,7 +85,6 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     public string Password { get => (string)this["Password"]; set => this["Password"] = value; }
     /// <summary>A passfile read when no password is supplied; <c>PGPASSFILE</c> is the fallback.</summary>
     public string Passfile { get => (string)this["Passfile"]; set => this["Passfile"] = value; }
-    public KingbaseWireProtocol WireProtocol { get => (KingbaseWireProtocol)this["WireProtocol"]; set => this["WireProtocol"] = value; }
     public KingbaseCompatibilityMode CompatibilityMode { get => (KingbaseCompatibilityMode)this["CompatibilityMode"]; set => this["CompatibilityMode"] = value; }
     public KingbaseSslMode SslMode { get => (KingbaseSslMode)this["SSL Mode"]; set => this["SSL Mode"] = value; }
     public string RootCertificate { get => (string)this["Root Certificate"]; set => this["Root Certificate"] = value; }
@@ -144,14 +142,6 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
             throw new ArgumentException("Minimum Pool Size must not exceed Maximum Pool Size.");
         if (RootCertificate.Length != 0 && SslMode != KingbaseSslMode.VerifyFull)
             throw new ArgumentException("Root Certificate requires SSL Mode=VerifyFull.");
-        if (WireProtocol == KingbaseWireProtocol.MySql)
-        {
-            if (!ContainsKey("Port"))
-                throw new ArgumentException("MySql wire protocol requires an explicit Port.");
-            if (CompatibilityMode != KingbaseCompatibilityMode.Auto &&
-                CompatibilityMode != KingbaseCompatibilityMode.MySql)
-                throw new ArgumentException("MySql wire protocol supports only Auto or MySql compatibility mode.");
-        }
     }
 
     /// <summary>Returns a copy of explicitly assigned settings with Password removed.</summary>
@@ -301,7 +291,6 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         keywords["User"] = "Username";
         keywords["UID"] = "Username";
         keywords["Pwd"] = "Password";
-        keywords["Wire Protocol"] = "WireProtocol";
         keywords["Compatibility Mode"] = "CompatibilityMode";
         keywords["Connection Timeout"] = "Timeout";
         keywords["ConnectionTimeout"] = "Timeout";

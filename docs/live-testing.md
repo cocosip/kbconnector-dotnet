@@ -23,8 +23,7 @@ encrypted through `pg_catalog.pg_stat_ssl`, and assert an unrelated freshly gene
 root is rejected. Without `KINGBASE_TEST_TLS=1` they skip visibly. The rest of the
 suite uses the SSL policy already present in the mode strings.
 
-All four bootstrap cases use the PostgreSql wire protocol. A MySql compatibility
-mode pass does not establish native MySQL protocol support. Set the transport
+All four bootstrap cases, including MySQL compatibility mode, use PG-wire. Set the transport
 and TLS policy explicitly in each private connection string; there is no TLS
 downgrade or endpoint fallback. Public execution cases include bounded four-mode PG-wire coverage; individual metadata cases retain their PG-only scope.
 
@@ -63,7 +62,7 @@ also exercise opt-in automatic preparation with server-side prepared-statement
 counts, shared Unprepare, same-physical-session pool reset and fresh thresholds,
 plus automatic schema-error and failed-transaction recovery under the write opt-in. First named-execution errors retain an attached handle; server counts confirm Unprepare releases it before a new threshold. They
 do not prove concurrent isolation semantics, full dirty-session cleanup,
-non-PG public APIs, native MySQL, TLS policy or release readiness.
+non-PG public APIs, TLS policy or release readiness.
 
 PG DATE cases cover typed NULL, ISO display orders, actual date metadata and text
 binding, finite CLR and larger years, BC leap days, calendar boundaries and both
@@ -314,7 +313,7 @@ generation, and rejection of ONLY/repeated/complex/no-key update projections.
 Alternate index collations and nondefault opclasses cannot authorize equality-based
 write keys. Unicode identifier generation also runs with standard_conforming_strings
 off. All fixtures are temporary; the suite does not accept ONLY generation,
-additional compatibility modes, platforms/builds, native MySQL or real TLS.
+additional compatibility modes, platforms/builds or real TLS.
 
 DataAdapter batching acceptance covers logical sizes 0/2/257, 300-row groups
 crossing the 256-command physical boundary, byte/value snapshots, explicit and
@@ -351,7 +350,7 @@ SQL Server count(*) reports Int32, and uncast string-literal output can have an
 unsupported type in the E52 baseline. E54 now maps its proven native string type;
 the lexer case retains its explicit pg_catalog.text cast. Exact-asset loopback
 probes exercise explicit/automatic preparation in each non-PG mode. Non-PG schema/key metadata, full type
-families, routines, deployment/platform parity and native MySQL remain open.
+families, routines and deployment/platform parity remain open.
 
 Ordinary PG-wire pooling now has a separate four-mode acceptance scope. Direct
 Auto-mode pools and private explicit-mode DataSources run at max size 1 with
@@ -368,8 +367,7 @@ bound startup restoration and changed catalog OIDs.
 
 These tests use temporary or session-scoped state. The probed MySQL variable
 assignment syntax rejects with 42601; no variable cleanup acceptance is inferred.
-The profiles normalize non-ASCII application-name bytes to question marks; the exact-value fixture uses ASCII application names and a Unicode search path. Non-PG metadata/types/routines, package state, full resource/load/platform and
-native MySQL acceptance remain open. Real TLS remains user-deferred.
+The profiles normalize non-ASCII application-name bytes to question marks; the exact-value fixture uses ASCII application names and a Unicode search path. Non-PG metadata/types/routines, package state and full resource/load/platform acceptance remain open. Real TLS remains user-deferred.
 
 Native scalar acceptance adds 23 source-built LIVE cases. All four modes exercise
 signed128 high-bit/extreme BigInteger values and full-range unsigned logical
@@ -388,8 +386,7 @@ native OIDs changing across pooled leases, stable CLR metadata, checked unsigned
 reads from widened signed types and invalid selector/overflow rejection before
 application frames. They do not establish exact-package LIVE. Optional-catalog
 denial, untrusted aliases, mode drift, duplicate/contradictory OIDs, fatal errors
-and cancellation have separate simulated evidence. Binary formats, native
-MySQL wire, generic bit strings, complete type/profile/platform coverage and
+and cancellation have separate simulated evidence. Binary formats, generic bit strings, complete type/profile/platform coverage and
 non-PG schema/key/routine parity remain open.
 
 PG bit-string acceptance adds eight source-built cases across all four modes.
@@ -405,7 +402,7 @@ MySQL sys.bit emits byte data rather than the PG 0/1 text representation and
 remains unimplemented. SQL Server Boolean BIT stays separate. Exact-asset
 loopback probes cover both appended selectors, Varbit inference, NULL, fresh
 pooled OIDs and queued adapter BitArray mutation; they do not imply exact-package
-LIVE or native MySQL bit-string acceptance.
+LIVE or full bit-string acceptance.
 
 Native temporal acceptance adds 22 source-built cases. Eleven prepared scalar
 cases bind actual qualified Oracle/SQL Server/MySQL temporal and YEAR types,
@@ -457,8 +454,7 @@ stale-generation exception isolation. Each exact package asset runs the same pub
 four-mode event/Wait/cancellation/error/pool-ownership probe. These are simulated
 package-consumer checks, not exact-package LIVE or cross-platform certification.
 There is no automatic replay/resubscription or background dispatch; ordinary query
-cancellation and graceful Cancel-channel acceptance remain separate. Native MySQL
-wire and real TLS are not accepted by these tests.
+cancellation and graceful Cancel-channel acceptance remain separate. Real TLS is not accepted by these tests.
 
 Notice acceptance adds 12 cases across the same four PG-wire modes. Isolated
 anonymous blocks raise a fixed Unicode WARNING with independently expected
@@ -481,7 +477,7 @@ not complete Wait successfully; its handler failure exits promptly after a compl
 frame without retiring a healthy idle session. Additional source regressions cover
 malformed fields/UTF8, identity drift, schema row-validation precedence, scalar
 overflow consistency, BEGIN cleanup, confirmed rollback and batch acknowledgment.
-Broader profile/platform, native MySQL wire, exact-package LIVE and real TLS remain
+Broader profile/platform, exact-package LIVE and real TLS remain
 separate acceptance gaps.
 
 COPY acceptance adds 28 cases across the four PG-wire modes. Text fixtures verify
@@ -516,7 +512,7 @@ been consumed; disabling the receive path makes this test fail. Every exact pack
 asset runs the four-mode text/raw stream, completion, cancellation/callback and
 same-socket two-borrower reset probe. These package checks use loopback servers,
 while LIVE remains source-built on the three modern Windows runtimes. Typed binary
-COPY, native MySQL wire, broader profiles/platforms, exact-package LIVE and real TLS
+COPY, broader profiles/platforms, exact-package LIVE and real TLS
 remain separate work; real TLS is user-deferred and offline TLS tests stay required.
 
 OID large-object acceptance covers create/open/read/write/length/64-bit seek and
@@ -558,7 +554,7 @@ isolation and bound repeated partial-read allocations with per-row/column privat
 decoded buffers. Exact-asset native probes exercise typed bytes/Unicode/NULL and
 legacy BLOB output across physical catalog reloads. These are bounded ordinary
 values at E61: subsequent E62/E64 add network SequentialAccess and Stream/TextReader input; full LOB bounds,
-native MySQL, broader profiles/platforms and exact-package LIVE remain pending.
+broader profiles/platforms and exact-package LIVE remain pending.
 
 
 E62 public streaming cases use SequentialAccess through the public command/Reader,
@@ -623,8 +619,7 @@ wrong catalog layouts, flags/extensions/lengths/trailers/counts, invalid UTF8 an
 boolean values, exact row and column bounds, pre-dispatch rejection, concurrent
 operations, callbacks and close/cancel/deadline revocation. Five exact-package
 consumers add typed int4/text import/export with NULL/empty values over two
-borrowers in all four simulated modes. Numeric/temporal/complex codecs, native
-MySQL wire, exact-package LIVE, other profiles/platforms and real TLS remain
+borrowers in all four simulated modes. Numeric/temporal/complex codecs, exact-package LIVE, other profiles/platforms and real TLS remain
 outside this increment's evidence. Offline TLS tests remain required.
 
 E66 adds seven source-built scenarios in all four PG-wire modes (28 cases):
@@ -655,7 +650,7 @@ numeric Coefficient and Scale separately: numeric equality intentionally
 compares equivalent values across scales. Five exact archive consumers add
 seven-type rows, NULL, fragmented messages and two pooled borrowers in all
 four simulated modes, including the Standard assets. Other base/native/domain/
-complex codecs, field streaming, exact-package LIVE, native MySQL wire and
+complex codecs, field streaming, exact-package LIVE and
 broader platforms/profiles remain open. Real TLS remains user-deferred;
 offline TLS tests remain required.
 
@@ -669,7 +664,7 @@ E67 adds five source-built scenarios in all four PG-wire modes (20 cases):
 - A 1048576-bit varbit value imports and exports exactly, including first/last bits; an independent bit_length query confirms declared length.
 - Explicit transaction rollback and two same-PID pooled borrowers verify ownership/reset and harmless stale importer disposal. SQL Server COUNT returns Int32 on the tested profile; other modes return Int64. The test compares the lossless numeric count without imposing a cross-mode CLR type.
 
-Offline public/codec tests additionally reject unsupported versions, malformed Unicode/NUL, negative/extreme bit counts, wrong lengths, nonzero unused padding and valid oversized output before provider allocation. Invalid local rows stay unsent; output failures after a prior valid row retire the physical connection. Exact archive probes include all four new types, NULL, fragmented rows and two borrowers in four simulated modes. Preserve the existing 1MiB encoded row budget and separate 1048576-bit value bound. This accepts PG catalog base bit/varbit, not native MySQL BIT or SQL Server Boolean BIT. E68 separately adds XML; other codecs and broader profile/platform acceptance remain open. Raw LIVE records and deployment/credential data stay outside Git; real-server TLS remains deferred and offline TLS active.
+Offline public/codec tests additionally reject unsupported versions, malformed Unicode/NUL, negative/extreme bit counts, wrong lengths, nonzero unused padding and valid oversized output before provider allocation. Invalid local rows stay unsent; output failures after a prior valid row retire the physical connection. Exact archive probes include all four new types, NULL, fragmented rows and two borrowers in four simulated modes. Preserve the existing 1MiB encoded row budget and separate 1048576-bit value bound. This accepts PG catalog base bit/varbit, not SQL Server Boolean BIT. E68 separately adds XML; other codecs and broader profile/platform acceptance remain open. Raw LIVE records and deployment/credential data stay outside Git; real-server TLS remains deferred and offline TLS active.
 
 ## XML binary COPY (E68)
 

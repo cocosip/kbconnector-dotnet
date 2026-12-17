@@ -185,9 +185,6 @@ public sealed class PgPhysicalSessionTests
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         var settings = Settings(listener);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PgPhysicalSession.OpenAsync(settings.ConnectionString, cancelled.Token));
-        settings.WireProtocol = KingbaseWireProtocol.MySql;
-        await Assert.ThrowsAsync<NotSupportedException>(() => PgPhysicalSession.OpenAsync(settings.ConnectionString));
-        settings.WireProtocol = KingbaseWireProtocol.PostgreSql;
         settings.SslMode = KingbaseSslMode.VerifyFull; settings.RootCertificate = "private-certificate";
         var error = await Assert.ThrowsAsync<System.Security.Authentication.AuthenticationException>(() => PgPhysicalSession.OpenAsync(settings.ConnectionString));
         Assert.DoesNotContain("private-", error.ToString());

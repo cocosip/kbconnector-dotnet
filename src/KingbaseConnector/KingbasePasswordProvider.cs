@@ -9,12 +9,11 @@ public delegate Task<string> KingbasePasswordProvider(KingbasePasswordContext co
 public sealed class KingbasePasswordContext
 {
     internal KingbasePasswordContext(KingbaseConnectionStringBuilder settings)
-    { Host = settings.Host; Port = settings.Port; Database = settings.Database; Username = settings.Username; WireProtocol = settings.WireProtocol; }
+    { Host = settings.Host; Port = settings.Port; Database = settings.Database; Username = settings.Username; }
     public string Host { get; }
     public int Port { get; }
     public string Database { get; }
     public string Username { get; }
-    public KingbaseWireProtocol WireProtocol { get; }
 }
 
 /// <summary>A password provider failed or returned unusable credentials. Sensitive provider errors are not retained.</summary>

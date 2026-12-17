@@ -2,7 +2,7 @@
 
 KingbaseConnector is an independent, managed ADO.NET driver for KingbaseES. It targets V9.0 and exposes connections, commands, transactions, parameters, readers, batches, DataAdapters and pooling through the standard .NET data APIs.
 
-PG-wire execution covers PostgreSQL, Oracle, MySQL and SQL Server compatibility modes. An explicit native MySQL wire backend is also available for a bounded implementation verified with loopback peers. This is an early development build: package identity and licensing are provisional, and complete server compatibility remains in progress. See the [development progress tracker](docs/kbconnector-development-progress.md) for delivered features, evidence and open limits.
+PG-wire execution covers PostgreSQL, Oracle, MySQL and SQL Server compatibility modes. This is an early development build: package identity and licensing are provisional, and complete server compatibility remains in progress. See the [development progress tracker](docs/kbconnector-development-progress.md) for delivered features, evidence and open limits.
 
 ## Requirements and verification
 
@@ -38,7 +38,7 @@ while (await reader.ReadAsync(cancellationToken))
 
 Use `ExecuteScalarAsync` for a single value and `ExecuteNonQueryAsync` for a statement that returns an affected-row count.
 
-The default wire protocol is PostgreSQL-derived PG-wire in all four compatibility modes. `CompatibilityMode` selects server SQL semantics; `Wire Protocol` selects the client protocol.
+All four compatibility modes use PG-wire; `CompatibilityMode` selects server SQL semantics. See the [protocol note](#protocol-note).
 
 ## DataSource and dependency injection
 
@@ -101,19 +101,13 @@ while (await reader.ReadAsync(cancellationToken))
 await query.UnprepareAsync(cancellationToken);
 ```
 
-`SequentialAccess` reads result rows and fields on demand. For native MySQL Text commands, prepared handles use `COM_STMT_EXECUTE` binary rows; unprepared commands use `COM_QUERY`. `GetStream` and `GetTextReader` can consume large BLOB/text fields incrementally. Scalar getters materialize the current field. Native MySQL stored procedures (including `InputOutput`/`Output` mapping) and sequential batches can stream results on demand; batch procedure output parameters and batch SchemaOnly combinations remain open. Check the [progress tracker](docs/kbconnector-development-progress.md) before relying on mode-specific contracts.
+`SequentialAccess` reads result rows and fields on demand. `GetStream` and `GetTextReader` can consume large BLOB/text fields incrementally; scalar getters materialize the current field. Check the [progress tracker](docs/kbconnector-development-progress.md) before relying on mode-specific contracts.
 
-## Native MySQL wire
+## Protocol note
 
-Select the native backend explicitly:
+KingbaseES does not use the native MySQL client protocol in its four compatibility modes: Oracle, MySQL, PostgreSQL and SQL Server mode instances all speak PG-wire. Use `Compatibility Mode=MySql` when connecting to a MySQL-mode KingbaseES instance. There is no `Wire Protocol` setting and this connector does not implement the native MySQL client protocol.
 
-```csharp
-var connectionString =
-    "Host=127.0.0.1;Port=3306;Database=app;Username=user;Password=secret;" +
-    "Wire Protocol=MySql;SSL Mode=Require";
-```
-
-Native MySQL currently covers handshake/authentication, text and prepared binary execution, parameter binding, transactions, sequential and streaming readers, bounded pooling with warmup, continuous replenishment and Keep Alive heartbeats, stored-procedure user variables, preparation and batches. It is verified with loopback peers only; a real native MySQL server is still required for final acceptance. `Wire Protocol=MySql` requires an explicit `Port`.
+Official Kingbase JDBC (`kingbase8`/PostgreSQL JDBC) and ADO.NET (`Kdbndp`) drivers likewise connect over PG-wire. Some newer KingbaseES MySQL-compatible versions document an optional server-side `kdb_mysql_protocol` plugin on a separate `extension_protocol_port` so standard MySQL clients can connect; that server extension is outside this connector's scope. See the [feature guide](docs/feature-guide.md) for details.
 
 ## Connection string settings
 
@@ -126,7 +120,6 @@ Common settings; all canonical keys are case-insensitive and accept the common a
 | `Database` | required | Database name |
 | `Username` | required | Login user |
 | `Password` | empty | Password; may be supplied by `PGPASSWORD`, a passfile or a password provider |
-| `Wire Protocol` | `PostgreSql` | `PostgreSql` or `MySql` |
 | `Compatibility Mode` | `Auto` | `Auto`, `PostgreSql`, `Oracle`, `MySql` or `SqlServer` |
 | `SSL Mode` | `VerifyFull` | `Disable`, `Require` or `VerifyFull` |
 | `Root Certificate` | empty | Private CA file for `VerifyFull` |

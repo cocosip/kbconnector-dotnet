@@ -95,8 +95,6 @@ internal sealed class PgPhysicalSession : IDisposable
         settings.Validate();
         PgPasswordProvider.Validate(settings, passwordProvider);
         if (prepareForPooling && !settings.Pooling) throw new ArgumentException("Pooling reset initialization requires Pooling=true.");
-        if (settings.WireProtocol != KingbaseWireProtocol.PostgreSql)
-            throw new NotSupportedException("The PG physical session requires PostgreSql wire protocol.");
         var startupMessage = CreateStartupMessage(settings);
         var endpoints = settings.Endpoints();
         var target = settings.TargetSessionAttributes;

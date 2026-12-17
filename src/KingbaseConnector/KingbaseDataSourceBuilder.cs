@@ -14,14 +14,12 @@ public sealed class KingbaseDataSourceBuilder
         PgPasswordProvider.Validate(ConnectionStringBuilder, passwordProvider);
         var snapshot = new KingbaseConnectionStringBuilder(ConnectionStringBuilder.ConnectionString);
         ValidateExecutionSettings(snapshot);
-        if (snapshot.WireProtocol == KingbaseWireProtocol.PostgreSql) PgPhysicalSession.CreateStartupMessage(snapshot);
+        PgPhysicalSession.CreateStartupMessage(snapshot);
         return new KingbaseDataSource(snapshot.ConnectionString, passwordProvider);
     }
 
     internal static void ValidateExecutionSettings(KingbaseConnectionStringBuilder settings)
     {
         settings.Validate();
-        if (settings.WireProtocol is not (KingbaseWireProtocol.PostgreSql or KingbaseWireProtocol.MySql))
-            throw new NotSupportedException("The public execution slice requires a supported wire protocol.");
     }
 }

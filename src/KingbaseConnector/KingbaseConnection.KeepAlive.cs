@@ -38,9 +38,6 @@ public sealed partial class KingbaseConnection
 
     async Task ProbeIdleAsync(CancellationToken token)
     {
-        bool mySql;
-        lock (_sync) mySql = _settings.WireProtocol == KingbaseWireProtocol.MySql;
-        if (mySql) { await ProbeMySqlIdleAsync(token).ConfigureAwait(false); return; }
         using var probeCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var marker = new KingbaseCommand();
         PgPhysicalSession session;
@@ -74,48 +71,6 @@ public sealed partial class KingbaseConnection
                 Monitor.PulseAll(_sync);
             }
             try { RetireIfBroken(session); } catch { }
-        }
-    }
-
-    async Task ProbeMySqlIdleAsync(CancellationToken token)
-    {
-        using var probeCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var marker = new KingbaseCommand();
-        PgMySqlSession session;
-        long generation;
-        lock (_sync)
-        {
-            if (_state != ConnectionState.Open || _command is not null || _reader is not null || _reloading || _closing is not null ||
-                _transaction is not null || _systemEnlistment is not null || _systemTransaction is not null ||
-                _mySqlSession is not { IsUsable: true } mysql) return;
-            try { (session, generation) = BeginMySqlExecution(marker, probeCancel, null, KingbaseTransactionOperation.None); }
-            catch (InvalidOperationException) { return; }
-            _idleProbe = marker;
-        }
-        var aborted = false;
-        try
-        {
-            var seconds = _settings.CommandTimeout > 0 ? _settings.CommandTimeout : 30;
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(probeCancel.Token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(Math.Min(seconds, 86_400)));
-            var results = await session.QueryManyAsync("SELECT 1", deadline.Token).ConfigureAwait(false);
-            if (results.Count != 1 || results[0].Columns.Count != 1 || results[0].RawRows.Count == 0 ||
-                results[0].RawRows[0].Length != 1 || results[0].RawRows[0][0] is not { Length: 1 } value || value[0] != (byte)'1')
-                throw new IOException("Invalid idle MySQL session validation.");
-        }
-        catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException and not AccessViolationException)
-        {
-            aborted = true;
-            AbortMySqlExecution(marker, session, generation);
-        }
-        finally
-        {
-            lock (_sync)
-            {
-                if (ReferenceEquals(_idleProbe, marker)) _idleProbe = null;
-                if (!aborted) EndMySqlExecution(marker, session, generation);
-                Monitor.PulseAll(_sync);
-            }
         }
     }
 

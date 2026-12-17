@@ -32,7 +32,7 @@ public sealed class PasswordProviderExecutionTests
         builder.PasswordProvider = async (context, token) =>
         {
             Assert.Equal("127.0.0.1", context.Host); Assert.Equal(builder.ConnectionStringBuilder.Port, context.Port);
-            Assert.Equal("db", context.Database); Assert.Equal("user", context.Username); Assert.Equal(KingbaseWireProtocol.PostgreSql, context.WireProtocol);
+            Assert.Equal("db", context.Database); Assert.Equal("user", context.Username);
             Assert.True(token.CanBeCanceled); await Task.Yield(); calls++; return "private-dynamic-" + calls;
         };
         using var source = builder.Build(); builder.PasswordProvider = (_, _) => { changedCalls++; return Task.FromResult("wrong"); };

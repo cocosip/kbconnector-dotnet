@@ -10,7 +10,7 @@ public sealed class PasswordProviderTests
     {
         Assert.Empty(typeof(KingbasePasswordContext).GetConstructors());
         var properties = typeof(KingbasePasswordContext).GetProperties();
-        Assert.Equal(new[] { "Database", "Host", "Port", "Username", "WireProtocol" }, properties.Select(p => p.Name).Order().ToArray());
+        Assert.Equal(new[] { "Database", "Host", "Port", "Username" }, properties.Select(p => p.Name).Order().ToArray());
         Assert.All(properties, property => Assert.Null(property.SetMethod));
     }
     const string Configuration = "Host=localhost;Database=app;Username=user";

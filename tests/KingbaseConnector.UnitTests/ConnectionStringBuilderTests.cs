@@ -70,7 +70,6 @@ public class ConnectionStringBuilderTests
         var builder = new KingbaseConnectionStringBuilder();
         Assert.Equal("", builder.ConnectionString);
         Assert.Equal(54321, builder.Port);
-        Assert.Equal(KingbaseWireProtocol.PostgreSql, builder.WireProtocol);
         Assert.Equal(KingbaseCompatibilityMode.Auto, builder.CompatibilityMode);
         Assert.Equal(KingbaseSslMode.VerifyFull, builder.SslMode);
         Assert.True(builder.Pooling);
@@ -120,15 +119,9 @@ public class ConnectionStringBuilderTests
     }
 
     [Theory]
-    [InlineData("WireProtocol=MySql", false)]
-    [InlineData("WireProtocol=MySql;Port=3307", true)]
-    [InlineData("WireProtocol=MySql;Port=54321;CompatibilityMode=MySql", true)]
-    [InlineData("WireProtocol=MySql;Port=3307;CompatibilityMode=Oracle", false)]
-    [InlineData("WireProtocol=MySql;Port=3307;CompatibilityMode=PostgreSql", false)]
-    [InlineData("WireProtocol=MySql;Port=3307;CompatibilityMode=SqlServer", false)]
     [InlineData("CompatibilityMode=MySql", true)]
     [InlineData("CompatibilityMode=Oracle", true)]
-    public void ProtocolAndModeAreIndependentButUnsupportedCombinationsFail(string options, bool valid)
+    public void CompatibilityModesAreAccepted(string options, bool valid)
     {
         var builder = new KingbaseConnectionStringBuilder("Host=host;Database=db;Username=app;" + options);
         if (valid) builder.Validate();
@@ -166,6 +159,7 @@ public class ConnectionStringBuilderTests
     [InlineData("Connection Pruning Interval", "0")]
     [InlineData("Connection Lifetime", "-1")]
     [InlineData("Pooling", "maybe-secret")]
+    [InlineData("Wire Protocol", "MySql")]
     [InlineData("WireProtocol", "Auto")]
     [InlineData("WireProtocol", "1")]
     [InlineData("CompatibilityMode", "5")]
@@ -192,8 +186,7 @@ public class ConnectionStringBuilderTests
         var builder = new KingbaseConnectionStringBuilder();
         Assert.Throws<ArgumentException>(() => builder["Port"] = 42.5);
         Assert.Throws<ArgumentException>(() => builder["Port"] = true);
-        Assert.Throws<ArgumentException>(() => builder["WireProtocol"] = (KingbaseWireProtocol)42);
-        Assert.Throws<ArgumentException>(() => builder["WireProtocol"] = KingbaseCompatibilityMode.Oracle);
+        Assert.Throws<ArgumentException>(() => builder["CompatibilityMode"] = (KingbaseCompatibilityMode)42);
         Assert.Throws<ArgumentException>(() => builder["Pooling"] = 1);
         builder["Port"] = 65535L;
         Assert.Equal(65535, builder.Port);
@@ -256,7 +249,7 @@ public class ConnectionStringBuilderTests
     public void ValuesUseInvariantCultureAndCaseInsensitiveEnumNames()
     {
         var builder = new KingbaseConnectionStringBuilder(
-            "host=h;database=d;username=u;wire protocol=postgresql;compatibility mode=oracle;sslmode=verifyfull;pooling=FALSE");
+            "host=h;database=d;username=u;compatibility mode=oracle;sslmode=verifyfull;pooling=FALSE");
         builder.Validate();
         Assert.Equal(KingbaseCompatibilityMode.Oracle, builder.CompatibilityMode);
         Assert.Equal(KingbaseSslMode.VerifyFull, builder.SslMode);

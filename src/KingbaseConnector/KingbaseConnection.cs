@@ -14,9 +14,6 @@ public sealed partial class KingbaseConnection : DbConnection
     readonly KingbaseDataSource? _owner;
     KingbaseConnectionStringBuilder _settings = new();
     PgPhysicalSession? _session;
-    PgMySqlSession? _mySqlSession;
-    PgMySqlPool.Lease? _mySqlLease;
-    bool _mySqlPoolDirty;
     PgSessionPool.Lease? _lease;
     TaskCompletionSource<object?>? _closing;
     CancellationTokenSource? _opening;
@@ -35,19 +32,14 @@ public sealed partial class KingbaseConnection : DbConnection
     {
         if (connection is null) throw new ArgumentNullException(nameof(connection));
         PgSessionPool? pool;
-        PgMySqlPool? mySqlPool;
-        KingbaseConnectionStringBuilder settings;
         lock (connection._sync)
         {
             if (!connection._settings.Pooling) return;
             pool = connection._lease?.Pool ?? connection._owner?.Pool;
-            mySqlPool = connection._mySqlLease?.Pool ?? connection._owner?.MySqlPool;
-            settings = new KingbaseConnectionStringBuilder(connection._settings.ConnectionString);
         }
-        if (settings.WireProtocol == KingbaseWireProtocol.MySql) { if (mySqlPool is not null) mySqlPool.Clear(); else PgMySqlPoolRegistry.Clear(settings); return; }
-        if (pool is not null) pool.Clear(); else PgPoolRegistry.Clear(settings);
+        if (pool is not null) pool.Clear(); else PgPoolRegistry.Clear(new KingbaseConnectionStringBuilder(connection._settings.ConnectionString));
     }
-    public static void ClearAllPools() { PgPoolRegistry.ClearAll(); PgMySqlPoolRegistry.ClearAll(); }
+    public static void ClearAllPools() { PgPoolRegistry.ClearAll(); }
     internal KingbaseConnection(string connectionString, KingbaseDataSource owner)
     {
         _settings = new KingbaseConnectionStringBuilder(connectionString);
@@ -83,7 +75,6 @@ public sealed partial class KingbaseConnection : DbConnection
         {
             lock (_sync)
             {
-                if (_mySqlSession is not null) return _mySqlSession.ServerVersion;
                 return OpenSession().Identity.Version.RawText;
             }
         }
@@ -94,9 +85,6 @@ public sealed partial class KingbaseConnection : DbConnection
     public override async Task OpenAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        bool mySql;
-        lock (_sync) { ThrowIfDisposed(); mySql = _settings.WireProtocol == KingbaseWireProtocol.MySql; }
-        if (mySql) { await OpenMySqlAsync(cancellationToken).ConfigureAwait(false); return; }
         using var opening = _owner?.CreateOpening(cancellationToken) ?? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         string connectionString;
         KingbaseConnectionStringBuilder snapshot;
@@ -180,87 +168,6 @@ public sealed partial class KingbaseConnection : DbConnection
             lock (_sync) { if (ReferenceEquals(_opening, opening)) _opening = null; }
         }
     }
-    async Task OpenMySqlAsync(CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        using var opening = _owner?.CreateOpening(cancellationToken) ?? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        KingbaseConnectionStringBuilder snapshot;
-        lock (_sync)
-        {
-            ThrowIfDisposed();
-            if (_closing is not null) throw new InvalidOperationException("Kingbase connection cleanup is still active.");
-            if (_state != ConnectionState.Closed) throw new InvalidOperationException("The Kingbase connection is not closed.");
-            snapshot = new KingbaseConnectionStringBuilder(_settings.ConnectionString);
-            snapshot.Validate();
-            _opening = opening;
-            _generation++;
-            _state = ConnectionState.Connecting;
-        }
-        PgMySqlSession? session = null;
-        PgMySqlPool.Lease? mySqlLease = null;
-        SystemTransactionEnlistment? claimedEnlistment = null;
-        PendingMySqlEnlisted? claimedPending = null;
-        var ambient = System.Transactions.Transaction.Current;
-        try
-        {
-            Notify(ConnectionState.Closed, ConnectionState.Connecting);
-            if (ambient is not null)
-                claimedEnlistment = TryClaimPendingMySqlEnlisted(this, ambient, snapshot.GetPoolKey(), out claimedPending);
-            if (claimedPending is not null)
-            {
-                session = claimedPending.Session;
-                mySqlLease = claimedPending.Lease;
-            }
-            else if (snapshot.Pooling)
-            {
-                mySqlLease = _owner?.MySqlPool is { } privatePool
-                    ? await privatePool.RentAsync(opening.Token).ConfigureAwait(false)
-                    : await PgMySqlPoolRegistry.RentAsync(snapshot, opening.Token).ConfigureAwait(false);
-                session = mySqlLease.Session;
-            }
-            else session = await PgMySqlConnector.OpenAsync(snapshot.ConnectionString, opening.Token, _owner?.PasswordProvider).ConfigureAwait(false);
-            lock (_sync)
-            {
-                opening.Token.ThrowIfCancellationRequested();
-                if (!ReferenceEquals(_opening, opening) || _state != ConnectionState.Connecting)
-                    throw new OperationCanceledException("Kingbase opening was closed.", opening.Token);
-                _mySqlSession = session;
-                _mySqlLease = mySqlLease; mySqlLease = null;
-                _mySqlPoolDirty = false;
-                session = null;
-                _state = ConnectionState.Open;
-                _opened = true;
-            }
-            Notify(ConnectionState.Connecting, ConnectionState.Open);
-            if (claimedPending is not null && claimedEnlistment is not null)
-                AttachClaimedMySqlEnlisted(ambient!, claimedEnlistment, claimedPending);
-            else if (System.Transactions.Transaction.Current is { } current) EnlistTransaction(current);
-            if (snapshot.KeepAlive > 0) StartIdleKeepAlive(snapshot.KeepAlive);
-        }
-        catch (Exception error)
-        {
-            if (claimedPending is not null && claimedEnlistment is not null && session is not null &&
-                claimedEnlistment.TryRestoreMySql(claimedPending))
-            {
-                session = null;
-                mySqlLease = null;
-                claimedPending = null;
-                claimedEnlistment = null;
-            }
-            try { await CloseCoreAsync(disposing: false, failedOpening: opening).ConfigureAwait(false); } catch { }
-            cancellationToken.ThrowIfCancellationRequested();
-            throw error is PgMySqlException mysql ? mysql.ToPublicException() : error;
-        }
-        finally
-        {
-            if (session is not null)
-            {
-                if (mySqlLease is not null) await mySqlLease.ReturnAsync(canReset: false).ConfigureAwait(false);
-                else session.Dispose();
-            }
-            lock (_sync) { if (ReferenceEquals(_opening, opening)) _opening = null; }
-        }
-    }
     public override void Close() => CloseCore(disposing: false);
     void CloseCore(bool disposing, CancellationTokenSource? failedOpening = null,
         KingbaseDataReader? expectedReader = null, PgPhysicalSession? expectedSession = null, long expectedGeneration = 0,
@@ -271,9 +178,6 @@ public sealed partial class KingbaseConnection : DbConnection
         KingbaseTransaction? expectedTransaction = null)
     {
         PgPhysicalSession? physical;
-        PgMySqlSession? mySql;
-        PgMySqlPool.Lease? mySqlLease;
-        bool mySqlPoolDirty;
         PgSessionPool.Lease? lease;
         CancellationTokenSource? opening;
         CancellationTokenSource? operationCancel;
@@ -298,7 +202,7 @@ public sealed partial class KingbaseConnection : DbConnection
             // Closing an idle enlisted connection keeps its physical transaction for the system transaction.
             if (failedOpening is null && expectedReader is null && expectedTransaction is null)
             {
-                if (!TryDetachEnlisted(out _) && !TryDetachMySqlEnlisted(out _))
+                if (!TryDetachEnlisted(out _))
                 {
                     if (_systemEnlistment is { } abandoned)
                     {
@@ -309,9 +213,6 @@ public sealed partial class KingbaseConnection : DbConnection
             }
             previous = _state;
             physical = _session; _session = null;
-            mySql = _mySqlSession; _mySqlSession = null;
-            mySqlLease = _mySqlLease; _mySqlLease = null;
-            mySqlPoolDirty = _mySqlPoolDirty; _mySqlPoolDirty = false;
             if (physical is { IsUsable: true }) { physical.Queries.NotificationHandler = null; physical.Queries.NoticeHandler = null; }
             _callbackFailure = null;
             lease = _lease; _lease = null;
@@ -356,9 +257,6 @@ public sealed partial class KingbaseConnection : DbConnection
             {
                 if (lease is not null) await lease.ReturnAsync(reusable).ConfigureAwait(false);
                 else physical?.Dispose();
-                if (mySqlLease is not null)
-                    await mySqlLease.ReturnAsync(reusable && !mySqlPoolDirty && !hadTransaction && mySql?.IsUsable == true).ConfigureAwait(false);
-                else mySql?.Dispose();
             }
             catch (Exception error) { failure ??= error; }
             lock (_sync) { if (ReferenceEquals(_closing, completion)) _closing = null; }
@@ -369,7 +267,6 @@ public sealed partial class KingbaseConnection : DbConnection
     }
     public override void ChangeDatabase(string databaseName)
     {
-        if (IsMySqlConnection) { ChangeMySqlDatabaseAsync(databaseName, CancellationToken.None).GetAwaiter().GetResult(); return; }
         lock (_sync)
         {
             OpenSession();
@@ -384,39 +281,6 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         Close();
         Open();
-    }
-#if !NETSTANDARD2_0
-    public override Task ChangeDatabaseAsync(string databaseName, CancellationToken cancellationToken = default) =>
-        IsMySqlConnection ? ChangeMySqlDatabaseAsync(databaseName, cancellationToken) : base.ChangeDatabaseAsync(databaseName, cancellationToken);
-#endif
-    async Task ChangeMySqlDatabaseAsync(string databaseName, CancellationToken token)
-    {
-        if (databaseName is null) throw new ArgumentNullException(nameof(databaseName));
-        if (databaseName.Length == 0 || databaseName.Length > 64 || databaseName.IndexOf('\0') >= 0)
-            throw new ArgumentException("The MySQL database name must contain 1 to 64 characters without NUL.", nameof(databaseName));
-        lock (_sync)
-        {
-            ThrowIfDisposed();
-            if (_state != ConnectionState.Open || _mySqlSession is null)
-                throw new InvalidOperationException("The Kingbase connection is not open.");
-            if (_owner is not null) throw new InvalidOperationException("A DataSource connection has immutable configuration; create another source.");
-            if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
-            if (_transaction is not null) throw new InvalidOperationException("Cannot change databases while a transaction is active.");
-        }
-        token.ThrowIfCancellationRequested();
-        var quoted = "`" + databaseName.Replace("`", "``") + "`";
-        using (var command = new KingbaseCommand("USE " + quoted, this))
-            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-        lock (_sync)
-        {
-            if (_state == ConnectionState.Open && _mySqlSession is not null)
-            {
-                var settings = new KingbaseConnectionStringBuilder(_settings.ConnectionString) { Database = databaseName };
-                settings.Validate();
-                _settings = settings;
-                _mySqlPoolDirty = true;
-            }
-        }
     }
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => BeginLocalTransactionAsync(isolationLevel, CancellationToken.None).GetAwaiter().GetResult();
     /// <summary>Re-reads the server type catalog, for example after a type was dropped and recreated.</summary>
@@ -482,7 +346,6 @@ public sealed partial class KingbaseConnection : DbConnection
     {
         token.ThrowIfCancellationRequested();
         if (!Enum.IsDefined(typeof(IsolationLevel), isolationLevel)) throw new ArgumentOutOfRangeException(nameof(isolationLevel));
-        if (IsMySqlConnection) return await BeginMySqlTransactionAsync(isolationLevel, token, readOnly).ConfigureAwait(false);
         if (isolationLevel == IsolationLevel.Unspecified) isolationLevel = IsolationLevel.ReadCommitted;
         var isolation = isolationLevel switch
         {
@@ -502,33 +365,6 @@ public sealed partial class KingbaseConnection : DbConnection
         }
         transaction.Start(isolation, readOnly == true);
         return transaction;
-    }
-    async Task<KingbaseTransaction> BeginMySqlTransactionAsync(IsolationLevel isolationLevel, CancellationToken token, bool? readOnly)
-    {
-        if (isolationLevel == IsolationLevel.Unspecified) isolationLevel = IsolationLevel.ReadCommitted;
-        var isolation = isolationLevel switch
-        {
-            IsolationLevel.ReadCommitted => "READ COMMITTED",
-            IsolationLevel.RepeatableRead => "REPEATABLE READ",
-            IsolationLevel.Serializable => "SERIALIZABLE",
-            _ => throw new NotSupportedException("The requested isolation level has no exact supported MySQL mapping.")
-        };
-        var transaction = new KingbaseTransaction(this, isolationLevel) { SavepointNameByteLimit = 64 };
-        try
-        {
-            using (var set = new KingbaseCommand("SET TRANSACTION ISOLATION LEVEL " + isolation, this))
-                await set.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            var start = "START TRANSACTION" + (readOnly switch { true => " READ ONLY", false => " READ WRITE", _ => "" });
-            using (var begin = new KingbaseCommand(start, this, transaction, KingbaseTransactionOperation.Begin))
-                await begin.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-            transaction.Start(isolation, readOnly == true);
-            return transaction;
-        }
-        catch
-        {
-            try { await transaction.CleanupAsync().ConfigureAwait(false); } catch { }
-            throw;
-        }
     }
     internal bool OwnsTransaction(KingbaseTransaction transaction) { lock (_sync) return ReferenceEquals(_transaction, transaction); }
     internal void CloseTransaction(KingbaseTransaction transaction) => CloseCore(disposing: false, expectedTransaction: transaction);

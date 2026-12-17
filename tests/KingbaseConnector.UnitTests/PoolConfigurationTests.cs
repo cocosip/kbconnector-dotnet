@@ -9,7 +9,7 @@ public sealed class PoolConfigurationTests
     {
         var first = new KingbaseConnectionStringBuilder(Configuration);
         var second = new KingbaseConnectionStringBuilder("Pwd=private-key;User ID=user;Database=db;Server=localhost;Pooling=true;" +
-            "Port=54321;Timeout=15;Client Encoding=utf-8;Wire Protocol=postgresql;SSL Mode=verifyfull");
+            "Port=54321;Timeout=15;Client Encoding=utf-8;SSL Mode=verifyfull");
         Assert.Equal(first.GetPoolKey(), second.GetPoolKey());
     }
 
