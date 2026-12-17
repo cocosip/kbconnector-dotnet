@@ -156,4 +156,50 @@ public sealed class MySqlPoolWarmupTests
         releaseAuth.TrySetResult(null);
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task RentRefillsMinimumIdleSessionWhileThePrefilledLeaseIsActive()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var firstReady = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReady = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var authenticated = 0;
+        var handlers = new List<Task>();
+        var accepting = Task.Run(async () =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                var socket = await listener.AcceptTcpClientAsync(guard.Token);
+                handlers.Add(Task.Run(() => HandleAsync(socket, () =>
+                {
+                    var count = Interlocked.Increment(ref authenticated);
+                    if (count == 1) firstReady.TrySetResult(null);
+                    else if (count == 2) secondReady.TrySetResult(null);
+                }, guard.Token), guard.Token));
+            }
+        }, guard.Token);
+        async Task PeerAsync() { await accepting; await Task.WhenAll(handlers); }
+        var peer = PeerAsync();
+        using var dataSource = new KingbaseDataSourceBuilder(
+            $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;" +
+            "Pooling=true;Max Pool Size=2;Minimum Pool Size=1;Application Name=mysql-warmup-refill-test").Build();
+        await firstReady.Task.WaitAsync(guard.Token);
+        await using (var first = await dataSource.OpenConnectionAsync(guard.Token))
+        {
+            await secondReady.Task.WaitAsync(guard.Token);
+            await using (var second = await dataSource.OpenConnectionAsync(guard.Token))
+            {
+                using var command = second.CreateCommand();
+                command.CommandText = "SELECT 2";
+                Assert.Equal(2, Convert.ToInt32(await command.ExecuteScalarAsync(guard.Token)));
+                Assert.False(listener.Pending());
+                await second.CloseAsync();
+            }
+            await first.CloseAsync();
+        }
+        dataSource.ClearPool();
+        await peer.WaitAsync(guard.Token);
+    }
 }

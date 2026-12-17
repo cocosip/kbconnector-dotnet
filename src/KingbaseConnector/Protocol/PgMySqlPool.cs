@@ -39,6 +39,7 @@ internal sealed class PgMySqlPool
     long _generation;
     bool _disposed;
     bool _probing;
+    bool _warming;
 
     internal PgMySqlPool(KingbaseConnectionStringBuilder settings, KingbasePasswordProvider? passwordProvider = null)
     {
@@ -60,32 +61,68 @@ internal sealed class PgMySqlPool
             {
                 if (((WeakReference<PgMySqlPool>)state!).TryGetTarget(out var pool)) pool.Prune();
             }, new WeakReference<PgMySqlPool>(this), TimeSpan.FromSeconds(cadence), TimeSpan.FromSeconds(cadence));
-        if (_minimum > 0) _ = WarmUpAsync(_generation);
+        if (_minimum > 0) StartWarmup();
     }
+
+    void StartWarmup()
+    {
+        long generation;
+        lock (_sync)
+        {
+            if (!NeedsWarmupLocked() || _warming) return;
+            _warming = true;
+            generation = _generation;
+        }
+        _ = WarmUpAsync(generation);
+    }
+
+    bool NeedsWarmupLocked() =>
+        !_disposed && _minimum > 0 && _idle.Count < _minimum && _idle.Count < _slots.CurrentCount;
+
+    bool CanWarmLocked(long generation) =>
+        !_disposed && _generation == generation && _minimum > 0 && _idle.Count < _minimum && _idle.Count < _slots.CurrentCount;
 
     async Task WarmUpAsync(long generation)
     {
-        using var deadline = _timeout > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(_timeout)) : null;
-        var token = deadline?.Token ?? CancellationToken.None;
-        while (true)
+        var failed = false;
+        try
         {
-            lock (_sync)
+            using var deadline = _timeout > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(_timeout)) : null;
+            var token = deadline?.Token ?? CancellationToken.None;
+            while (true)
             {
-                if (_disposed || _generation != generation || _idle.Count >= _minimum || _idle.Count >= _slots.CurrentCount) return;
-            }
-            PgMySqlSession session;
-            try { session = await PgMySqlConnector.OpenAsync(_configuration, token, _passwordProvider).ConfigureAwait(false); }
-            catch { return; }
-            var keep = false;
-            lock (_sync)
-            {
-                if (!_disposed && _generation == generation && _idle.Count < _minimum && _idle.Count < _slots.CurrentCount)
+                lock (_sync)
                 {
-                    _idle.Push(new Entry(generation, session));
-                    keep = true;
+                    if (!CanWarmLocked(generation)) return;
+                }
+                PgMySqlSession session;
+                try { session = await PgMySqlConnector.OpenAsync(_configuration, token, _passwordProvider).ConfigureAwait(false); }
+                catch { failed = true; return; }
+                var keep = false;
+                lock (_sync)
+                {
+                    if (CanWarmLocked(generation))
+                    {
+                        _idle.Push(new Entry(generation, session));
+                        keep = true;
+                    }
+                }
+                if (!keep) { session.Dispose(); return; }
+            }
+        }
+        finally
+        {
+            var restart = false;
+            lock (_sync)
+            {
+                _warming = false;
+                if (!failed && _generation == generation && NeedsWarmupLocked())
+                {
+                    _warming = true;
+                    restart = true;
                 }
             }
-            if (!keep) { session.Dispose(); return; }
+            if (restart) _ = WarmUpAsync(_generation);
         }
     }
 
@@ -137,6 +174,7 @@ internal sealed class PgMySqlPool
                     catch (OperationCanceledException) when (caller.IsCancellationRequested) { entry.Session.Dispose(); throw; }
                     catch { entry.Session.Dispose(); continue; }
                     slotHeld = false;
+                    StartWarmup();
                     return new Lease(this, entry);
                 }
                 var remaining = _timeout <= 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(_timeout) - elapsed.Elapsed;
@@ -158,6 +196,7 @@ internal sealed class PgMySqlPool
                     entry = new Entry(_generation, session);
                 }
                 slotHeld = false;
+                StartWarmup();
                 return new Lease(this, entry);
             }
         }
@@ -192,6 +231,7 @@ internal sealed class PgMySqlPool
         }
         if (dispose) entry.Session.Dispose();
         _slots.Release();
+        StartWarmup();
         await Task.CompletedTask;
     }
 
@@ -217,6 +257,7 @@ internal sealed class PgMySqlPool
     void Prune()
     {
         _ = ProbeIdleAsync();
+        StartWarmup();
         List<Entry>? expired = null;
         List<Entry> toDispose;
         lock (_sync)
@@ -285,7 +326,7 @@ internal sealed class PgMySqlPool
             _probing = false;
             completion!.TrySetResult(null);
         }
-        if (!alive) { try { entry.Session.Dispose(); } catch { } }
+        if (!alive) { try { entry.Session.Dispose(); } catch { } StartWarmup(); }
     }
 
     void RemoveIdle(Entry entry)

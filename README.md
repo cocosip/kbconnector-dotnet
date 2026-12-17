@@ -113,7 +113,7 @@ var connectionString =
     "Wire Protocol=MySql;SSL Mode=Require";
 ```
 
-Native MySQL currently covers handshake/authentication, text and prepared binary execution, parameter binding, transactions, sequential and streaming readers, bounded pooling with warmup and Keep Alive heartbeats, stored-procedure user variables, preparation and batches. It is verified with loopback peers only; a real native MySQL server is still required for final acceptance. `Wire Protocol=MySql` requires an explicit `Port`.
+Native MySQL currently covers handshake/authentication, text and prepared binary execution, parameter binding, transactions, sequential and streaming readers, bounded pooling with warmup, continuous replenishment and Keep Alive heartbeats, stored-procedure user variables, preparation and batches. It is verified with loopback peers only; a real native MySQL server is still required for final acceptance. `Wire Protocol=MySql` requires an explicit `Port`.
 
 ## Connection string settings
 
@@ -132,7 +132,7 @@ Common settings; all canonical keys are case-insensitive and accept the common a
 | `Root Certificate` | empty | Private CA file for `VerifyFull` |
 | `Pooling` | `true` | Enable the provider connection pool |
 | `Maximum Pool Size` | `100` | Maximum concurrent leases / configured pool capacity |
-| `Minimum Pool Size` | `0` | Initial target warmup and retention floor |
+| `Minimum Pool Size` | `0` | Target idle count; warmed and replenished within available capacity |
 | `Timeout` | `15` | Connection/open timeout in seconds; `0` is unlimited |
 | `Command Timeout` | `30` | Default command lifetime in seconds; `0` is unlimited |
 | `Cleanup Timeout` | `5` | Bounded synchronization/retirement budget in seconds |
