@@ -74,10 +74,17 @@ internal sealed class PgTextCodecs
     }
 
     // Network types are dynamic text-coded catalog rows; their provider CLR value is selected by pg_catalog type name.
-    int NetworkFamily(uint oid) =>
-        _catalog.ByOid.TryGetValue(oid, out var type) && type.Namespace == "pg_catalog" && type.Kind == 'b'
-            ? type.Name switch { "inet" or "cidr" => 1, "macaddr" or "macaddr8" => 2, _ => 0 }
-            : 0;
+    int NetworkFamily(uint oid)
+    {
+        for (var depth = 0; depth < 32 && _catalog.ByOid.TryGetValue(oid, out var type); depth++)
+        {
+            if (type.Namespace == "pg_catalog" && type.Kind == 'b')
+                return type.Name switch { "inet" or "cidr" => 1, "macaddr" or "macaddr8" => 2, _ => 0 };
+            if (type.Kind != 'd' || type.BaseTypeOid == 0) return 0;
+            oid = type.BaseTypeOid;
+        }
+        return 0;
+    }
 
     internal object Decode(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)
     {
@@ -242,16 +249,14 @@ internal sealed class PgTextCodecs
         };
         if (value is KingbaseInet inet)
         {
-            var type = _catalog.ByOid[oid];
-            if (type.Namespace != "pg_catalog" || type.Name is not ("inet" or "cidr"))
+            if (NetworkFamily(oid) != 1)
                 throw new InvalidCastException("KingbaseInet input requires an inet or cidr parameter type.");
             ValidateText(inet.Text);
             return inet.Text;
         }
         if (value is KingbaseMacAddress mac)
         {
-            var type = _catalog.ByOid[oid];
-            if (type.Namespace != "pg_catalog" || type.Name is not ("macaddr" or "macaddr8"))
+            if (NetworkFamily(oid) != 2)
                 throw new InvalidCastException("KingbaseMacAddress input requires a macaddr or macaddr8 parameter type.");
             ValidateText(mac.Text);
             return mac.Text;

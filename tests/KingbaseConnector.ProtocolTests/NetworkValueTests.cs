@@ -7,7 +7,7 @@ namespace KingbaseConnector.ProtocolTests;
 /// <summary>E136: provider-specific network values bind to inet/cidr/macaddr types without changing text outputs.</summary>
 public sealed class NetworkValueTests
 {
-    const uint Inet = 8100, Cidr = 8101, MacAddr = 8102, MacAddr8 = 8103;
+    const uint Inet = 8100, Cidr = 8101, MacAddr = 8102, MacAddr8 = 8103, InetDomain = 8110, MacDomain = 8111;
 
     static async Task<PgTypeCatalog> Catalog()
     {
@@ -22,7 +22,9 @@ public sealed class NetworkValueTests
             new(Inet, 90, "inet", -1, 'b', 'U', 0, 0, 0, -1),
             new(Cidr, 90, "cidr", -1, 'b', 'U', 0, 0, 0, -1),
             new(MacAddr, 90, "macaddr", 6, 'b', 'U', 0, 0, 0, -1),
-            new(MacAddr8, 90, "macaddr8", 8, 'b', 'U', 0, 0, 0, -1)
+            new(MacAddr8, 90, "macaddr8", 8, 'b', 'U', 0, 0, 0, -1),
+            new(InetDomain, 100, "myinet", -1, 'd', 'U', Inet, 0, 0, -1, "public"),
+            new(MacDomain, 100, "mymacaddr", 6, 'd', 'U', MacAddr, 0, 0, -1, "public")
         ];
         return await LoadCatalog(types);
     }
@@ -133,6 +135,33 @@ public sealed class NetworkValueTests
         Assert.Equal("192.168.1.5/24", codecs.DecodeStreaming(Inet, "192.168.1.5/24", null, null, provider: false));
         Assert.IsType<KingbaseMacAddress>(codecs.DecodeStreaming(MacAddr8, "08:00:2b:01:02:03:04:05", null, null, provider: true));
         Assert.Throws<FormatException>(() => codecs.DecodeProviderSpecific(MacAddr, "08-00-2b-01-02-zz"));
+    }
+
+    [Fact]
+    public async Task NetworkDomainsAcceptProviderInputAndExposeProviderSpecificResults()
+    {
+        var catalog = await Catalog();
+        var codecs = new PgTextCodecs(catalog);
+        var inet = new KingbaseInet("192.168.1.5/24");
+        var mac = new KingbaseMacAddress("08:00:2b:01:02:03");
+        Assert.Equal("192.168.1.5/24", codecs.Encode(InetDomain, inet));
+        Assert.Equal("08:00:2b:01:02:03", codecs.Encode(MacDomain, mac));
+        Assert.Equal("192.168.1.5/24", codecs.Decode(InetDomain, "192.168.1.5/24"));
+        Assert.IsType<KingbaseInet>(codecs.DecodeProviderSpecific(InetDomain, "192.168.1.5/24"));
+        Assert.IsType<KingbaseMacAddress>(codecs.DecodeProviderSpecific(MacDomain, "08:00:2b:01:02:03"));
+        Assert.Equal(typeof(string), codecs.GetFieldType(InetDomain));
+        Assert.Equal(typeof(KingbaseInet), codecs.GetProviderSpecificFieldType(InetDomain));
+        Assert.Equal(typeof(KingbaseMacAddress), codecs.GetProviderSpecificFieldType(MacDomain));
+        Assert.Throws<InvalidCastException>(() => codecs.Encode(InetDomain, mac));
+        var binding = PgParameterBindings.Create("SELECT :i, :m", new KingbaseParameterCollection
+        {
+            new KingbaseParameter("i", inet) { DataTypeName = "public.myinet" },
+            new KingbaseParameter("m", mac) { DataTypeName = "public.mymacaddr" }
+        }, catalog, KingbaseCompatibilityMode.PostgreSql, true);
+        Assert.Equal(InetDomain, binding.Parameters[0].TypeOid);
+        Assert.Equal(MacDomain, binding.Parameters[1].TypeOid);
+        Assert.Equal(inet, binding.Parameters[0].Value);
+        Assert.Equal(mac, binding.Parameters[1].Value);
     }
 }
 
