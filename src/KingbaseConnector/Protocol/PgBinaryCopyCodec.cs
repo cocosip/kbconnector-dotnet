@@ -32,7 +32,9 @@ internal static class PgBinaryCopyCodec
             // Binary COPY takes base scalar types only, so their own catalog row must not expose an element type.
             // sys.binary/sys.varbinary are native varlena types with the same field layout as bytea.
             // Oracle DATE and MySQL YEAR are native domains, so their own row is accepted with its validated base link.
-            if (!catalog.ByName.TryGetValue(key, out var type) || type.ElementTypeOid != 0 || type.CodecName != name ||
+            // Network types are dynamic pg_catalog base rows whose stored text codec is the explicit string placeholder.
+            var network = name is "inet" or "cidr" or "macaddr" or "macaddr8";
+            if (!catalog.ByName.TryGetValue(key, out var type) || type.ElementTypeOid != 0 || (!network && type.CodecName != name) ||
                 !(type.Kind == 'b' && type.BaseTypeOid == 0 ||
                   key.StartsWith("sys.", StringComparison.Ordinal) && type.Kind == 'd' && type.BaseTypeOid != 0))
                 throw new NotSupportedException("The binary COPY base type is unavailable in the actual catalog.");
@@ -96,6 +98,10 @@ internal static class PgBinaryCopyCodec
         KingbaseDbType.MySqlYear => ("sys.year", "mysql_year"),
         KingbaseDbType.Int128 => ("pg_catalog.int16", "int16"),
         KingbaseDbType.MySqlTimestamp => ("sys.timestamp", "mysql_timestamp"),
+        KingbaseDbType.Inet => ("pg_catalog.inet", "inet"),
+        KingbaseDbType.Cidr => ("pg_catalog.cidr", "cidr"),
+        KingbaseDbType.MacAddr => ("pg_catalog.macaddr", "macaddr"),
+        KingbaseDbType.MacAddr8 => ("pg_catalog.macaddr8", "macaddr8"),
         _ => throw new NotSupportedException("This type has no implemented binary COPY codec.")
     };
 
@@ -136,6 +142,7 @@ internal static class PgBinaryCopyCodec
             if (scaled is < long.MinValue or > long.MaxValue) throw new ArgumentException("Binary COPY money value is outside the 64-bit range.");
             name = "int8"; value = (long)scaled;
         }
+        if (PgBinaryCopyNetwork.Supports(name)) return PgBinaryCopyNetwork.Encode(name, value, budget);
         if (name == "xml") return PgBinaryCopyXml.Encode(value, budget);
         if (name == "numeric") return PgBinaryCopyNumeric.Encode(value, budget);
         if (PgBinaryCopyTemporal.Supports(name)) return PgBinaryCopyTemporal.Encode(name, value, budget);
@@ -189,6 +196,7 @@ internal static class PgBinaryCopyCodec
             if (bytes.Length != 8) throw Invalid();
             return BitConverter.ToInt64(Network((byte[])bytes.Clone()), 0) / (name == "money" ? 100m : 10000m);
         }
+        if (PgBinaryCopyNetwork.Supports(name)) return PgBinaryCopyNetwork.Decode(name, bytes);
         if (name == "numeric") return PgBinaryCopyNumeric.Decode(bytes);
         if (PgBinaryCopyTemporal.Supports(name)) return PgBinaryCopyTemporal.Decode(name, bytes);
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Decode(bytes);

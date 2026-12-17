@@ -163,6 +163,42 @@ public sealed class NetworkValueTests
         Assert.Equal(inet, binding.Parameters[0].Value);
         Assert.Equal(mac, binding.Parameters[1].Value);
     }
+
+    [Fact]
+    public async Task BinaryCopyNetworkSelectorsUseVerifiedBinaryLayouts()
+    {
+        var catalog = await Catalog();
+        Assert.Equal(new[] { "inet", "cidr", "macaddr", "macaddr8" },
+            PgBinaryCopyCodec.Resolve(catalog, [KingbaseDbType.Inet, KingbaseDbType.Cidr, KingbaseDbType.MacAddr, KingbaseDbType.MacAddr8]));
+        var inet = new KingbaseInet("192.168.1.5/24");
+        Assert.Equal(new byte[] { 2, 24, 0, 4, 192, 168, 1, 5 }, PgBinaryCopyCodec.Encode("inet", inet, 1048576));
+        Assert.Equal("192.168.1.5/24", Assert.IsType<KingbaseInet>(PgBinaryCopyCodec.Decode("inet", [2, 24, 0, 4, 192, 168, 1, 5])).Text);
+        Assert.Equal("192.168.1.5", Assert.IsType<KingbaseInet>(PgBinaryCopyCodec.Decode("inet", [2, 32, 0, 4, 192, 168, 1, 5])).Text);
+        var cidr = new KingbaseInet("192.168.1.0/24");
+        Assert.Equal(new byte[] { 2, 24, 1, 4, 192, 168, 1, 0 }, PgBinaryCopyCodec.Encode("cidr", cidr, 1048576));
+        Assert.Equal("192.168.1.0/24", Assert.IsType<KingbaseInet>(PgBinaryCopyCodec.Decode("cidr", [2, 24, 1, 4, 192, 168, 1, 0])).Text);
+        var v6 = new KingbaseInet("2001:db8::1/64");
+        var v6Bytes = System.Net.IPAddress.Parse("2001:db8::1").GetAddressBytes();
+        var expectedV6 = new byte[4 + v6Bytes.Length];
+        expectedV6[0] = 3; expectedV6[1] = 64; expectedV6[2] = 0; expectedV6[3] = (byte)v6Bytes.Length;
+        Buffer.BlockCopy(v6Bytes, 0, expectedV6, 4, v6Bytes.Length);
+        Assert.Equal(expectedV6, PgBinaryCopyCodec.Encode("inet", v6, 1048576));
+        Assert.Equal("2001:db8::1/64", Assert.IsType<KingbaseInet>(PgBinaryCopyCodec.Decode("inet", expectedV6)).Text);
+        var mac6 = new KingbaseMacAddress("08:00:2b:01:02:03");
+        var mac8 = new KingbaseMacAddress("08:00:2b:01:02:03:04:05");
+        Assert.Equal(new byte[] { 8, 0, 0x2b, 1, 2, 3 }, PgBinaryCopyCodec.Encode("macaddr", mac6, 1048576));
+        Assert.Equal(mac6, PgBinaryCopyCodec.Decode("macaddr", [8, 0, 0x2b, 1, 2, 3]));
+        Assert.Equal(new byte[] { 8, 0, 0x2b, 1, 2, 3, 4, 5 }, PgBinaryCopyCodec.Encode("macaddr8", mac8, 1048576));
+        Assert.Equal(mac8, PgBinaryCopyCodec.Decode("macaddr8", [8, 0, 0x2b, 1, 2, 3, 4, 5]));
+        Assert.Null(PgBinaryCopyCodec.Encode("inet", null, 1048576));
+        Assert.Null(PgBinaryCopyCodec.Encode("macaddr8", DBNull.Value, 1048576));
+        Assert.Throws<InvalidCastException>(() => PgBinaryCopyCodec.Encode("inet", mac6, 1048576));
+        Assert.Throws<InvalidCastException>(() => PgBinaryCopyCodec.Encode("macaddr", mac8, 1048576));
+        Assert.Throws<ArgumentException>(() => PgBinaryCopyCodec.Encode("macaddr", mac6, 5));
+        Assert.Throws<IOException>(() => PgBinaryCopyCodec.Decode("inet", [2, 24, 0, 4, 192, 168, 1]));
+        Assert.Throws<IOException>(() => PgBinaryCopyCodec.Decode("inet", [9, 32, 0, 4, 1, 2, 3, 4]));
+        Assert.Throws<IOException>(() => PgBinaryCopyCodec.Decode("macaddr", [1, 2, 3]));
+    }
 }
 
 internal static class NetworkTestExtensions
