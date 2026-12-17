@@ -1,4 +1,3 @@
-#if NET8_0_OR_GREATER
 using System.Diagnostics;
 
 namespace KingbaseConnector;
@@ -38,4 +37,3 @@ internal static class KingbaseActivities
         activity.SetStatus(ActivityStatusCode.Error, sqlState.Length == 0 ? null : sqlState);
     }
 }
-#endif

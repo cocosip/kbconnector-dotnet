@@ -175,9 +175,7 @@ public sealed partial class KingbaseCommand : DbCommand
     async Task<T> AttemptAsync<T>(string kind, Func<Task<T>> execute)
     {
         var elapsed = Stopwatch.StartNew();
-#if NET8_0_OR_GREATER
         var activity = KingbaseActivities.StartCommand(kind);
-#endif
         KingbaseConnectorEventSource.Log.CommandStarted(_id, kind);
         try
         {
@@ -185,10 +183,8 @@ public sealed partial class KingbaseCommand : DbCommand
             KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds,
                 result is KingbaseDataReader reader ? reader.RecordsAffected : -1, "");
             KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
-#if NET8_0_OR_GREATER
             KingbaseActivities.Succeeded(activity);
             KingbaseMetrics.CommandFinished(kind, elapsed.Elapsed.TotalSeconds, "");
-#endif
             return result;
         }
         catch (Exception error)
@@ -196,15 +192,11 @@ public sealed partial class KingbaseCommand : DbCommand
             var state = error is KingbaseException failure ? failure.SqlState ?? "" : error is OperationCanceledException ? "57014" : "";
             KingbaseConnectorEventSource.Log.CommandFinished(_id, kind, elapsed.ElapsedMilliseconds, -1, state);
             KingbaseConnectorEventSource.Log.RecordCommandDuration(elapsed.ElapsedMilliseconds);
-#if NET8_0_OR_GREATER
             KingbaseActivities.Failed(activity, state);
             KingbaseMetrics.CommandFinished(kind, elapsed.Elapsed.TotalSeconds, state);
-#endif
             throw;
         }
-#if NET8_0_OR_GREATER
         finally { activity?.Dispose(); }
-#endif
     }
 
     // A stored-procedure command is a PG-wire function call. The server resolves the overload from the bound

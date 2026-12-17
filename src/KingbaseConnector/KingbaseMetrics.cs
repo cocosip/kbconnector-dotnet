@@ -1,4 +1,3 @@
-#if NET8_0_OR_GREATER
 using System.Diagnostics.Metrics;
 
 namespace KingbaseConnector;
@@ -39,4 +38,3 @@ internal static class KingbaseMetrics
         if (rows >= 0 && CopyRows.Enabled) CopyRows.Record(rows, tags);
     }
 }
-#endif
