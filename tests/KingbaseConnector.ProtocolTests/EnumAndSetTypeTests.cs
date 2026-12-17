@@ -164,6 +164,25 @@ public sealed class EnumAndSetTypeTests
         finally { collection.Clear(); }
     }
 
+    [Fact]
+    public async Task NestedScalarDomainsResolveThroughBoundedBaseChain()
+    {
+        var int4 = Types.Single(type => type.Name == "int4");
+        var intDomain = new PgTypeDescription(First + 15, SchemaNamespace, "my_int", 4, 'd', 'N', int4.Oid, 0, 0, -1, "public");
+        var nestedInt = new PgTypeDescription(First + 16, SchemaNamespace, "my_nested_int", 4, 'd', 'N', intDomain.Oid, 0, 0, -1, "public");
+        var catalog = await LoadWithLabels(new Dictionary<string, string?>(), intDomain, nestedInt);
+        var codecs = new PgTextCodecs(catalog);
+        foreach (var oid in new[] { intDomain.Oid, nestedInt.Oid })
+        {
+            Assert.Equal(typeof(int), codecs.GetFieldType(oid));
+            Assert.Equal(typeof(int), codecs.GetProviderSpecificFieldType(oid));
+            Assert.Equal("42", codecs.Encode(oid, 42));
+            Assert.Equal(42, codecs.Decode(oid, "42"));
+            Assert.Equal(42, codecs.DecodeStreaming(oid, "42", null, null, false));
+            Assert.Throws<FormatException>(() => codecs.Decode(oid, "not-an-int"));
+        }
+    }
+
     [Theory]
     [InlineData("routine_type_enum", 'N', 0, 0)]
     [InlineData("routine_type_enum", 'E', 23, 0)]

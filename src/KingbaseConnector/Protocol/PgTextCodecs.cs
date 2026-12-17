@@ -21,10 +21,15 @@ internal sealed class PgTextCodecs
     // The placeholder marks a catalogued row whose scalar meaning the driver has not proven.
     internal const string PlaceholderText = "string";
     // Only a non-native domain borrows its base codec; a native alias keeps text until its spec proves a codec.
-    internal string EffectiveCodec(PgTypeDescription type) =>
+    // Follow nested domains with the same bounded chain used by label/network resolution so a domain of a domain
+    // exposes the ultimate base codec instead of stopping at the intermediate placeholder.
+    internal string EffectiveCodec(PgTypeDescription type) => EffectiveCodec(type, 0);
+
+    string EffectiveCodec(PgTypeDescription type, int depth) =>
         type.CodecName == PlaceholderText && type.Kind == 'd' && type.Namespace != "sys" &&
         !(type.Namespace == "pg_catalog" && type.Name is "blob" or "clob" or "nclob") &&
-        _catalog.ByOid.TryGetValue(type.BaseTypeOid, out var baseType) ? baseType.CodecName : type.CodecName;
+        depth < 32 && _catalog.ByOid.TryGetValue(type.BaseTypeOid, out var baseType)
+            ? EffectiveCodec(baseType, depth + 1) : type.CodecName;
     internal object DecodeStreaming(uint oid, string? text, string? dateStyle, string? intervalStyle, bool provider)
     {
         if (text is null) return DBNull.Value;
