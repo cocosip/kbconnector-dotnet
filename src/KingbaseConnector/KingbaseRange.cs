@@ -23,8 +23,12 @@ public readonly struct KingbaseRange : IEquatable<KingbaseRange>
         if (upper is not null && !IsBoundText(upper)) throw new ArgumentException("An upper boundary carries a NUL character.", nameof(upper));
     }
 
-    KingbaseRange(bool empty, string? lower, string? upper, bool lowerInclusive, bool upperInclusive)
-    { IsEmpty = empty; Lower = lower; Upper = upper; LowerInclusive = lowerInclusive; UpperInclusive = upperInclusive; }
+    KingbaseRange(bool empty, string? lower, string? upper, bool lowerInclusive, bool upperInclusive,
+        object? lowerValue = null, object? upperValue = null)
+    {
+        IsEmpty = empty; Lower = lower; Upper = upper; LowerInclusive = lowerInclusive; UpperInclusive = upperInclusive;
+        LowerValue = lowerValue; UpperValue = upperValue;
+    }
 
     /// <summary>The empty range, which contains no value and has no boundaries.</summary>
     public static KingbaseRange Empty { get; } = new(true, null, null, false, false);
@@ -35,6 +39,10 @@ public readonly struct KingbaseRange : IEquatable<KingbaseRange>
     public string? Lower { get; }
     /// <summary>Upper boundary text, or null when the upper side is unbounded.</summary>
     public string? Upper { get; }
+    /// <summary>The lower boundary decoded through the catalog range subtype, or null when unbounded/empty/unknown.</summary>
+    public object? LowerValue { get; }
+    /// <summary>The upper boundary decoded through the catalog range subtype, or null when unbounded/empty/unknown.</summary>
+    public object? UpperValue { get; }
     /// <summary>Whether the lower boundary itself belongs to the range.</summary>
     public bool LowerInclusive { get; }
     /// <summary>Whether the upper boundary itself belongs to the range.</summary>
@@ -140,6 +148,9 @@ public readonly struct KingbaseRange : IEquatable<KingbaseRange>
         c is '(' or ')' or '[' or ']' or ',' or '"' or '\\' or ' ' or '\t' or '\n' or '\r' or '\f' or '\v');
 
     static bool IsBoundText(string bound) => bound.IndexOf('\0') < 0;
+
+    internal KingbaseRange WithTypedBounds(object? lowerValue, object? upperValue) =>
+        new(IsEmpty, Lower, Upper, LowerInclusive, UpperInclusive, lowerValue, upperValue);
 
     /// <summary>Compares the empty flag, both boundary texts and both inclusivity flags.</summary>
     public bool Equals(KingbaseRange other) => IsEmpty == other.IsEmpty && Lower == other.Lower && Upper == other.Upper &&

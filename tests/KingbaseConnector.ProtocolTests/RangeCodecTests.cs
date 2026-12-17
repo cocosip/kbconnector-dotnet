@@ -1,5 +1,6 @@
 using KingbaseConnector;
 using KingbaseConnector.Protocol;
+using static KingbaseConnector.ProtocolTests.PgTestPeer;
 using static KingbaseConnector.ProtocolTests.PgTextCodecsTests;
 
 namespace KingbaseConnector.ProtocolTests;
@@ -120,5 +121,54 @@ public sealed class RangeCodecTests
         Assert.Equal("[\"a,b\",c)", value.ToString());
         Assert.True(KingbaseRange.TryParse("[\"a,b\",c)", out var parsed));
         Assert.Equal(value, parsed);
+    }
+
+    [Fact]
+    public async Task RangeSubtypeMetadataExposesTypedBoundaryValues()
+    {
+        const uint intRange = 8100, textRange = 8101;
+        var types = new[]
+        {
+            new PgTypeDescription(8000, 90, "bool", 1, 'b', 'B', 0, 0, 0, -1),
+            new PgTypeDescription(8001, 90, "int2", 2, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(8002, 90, "int4", 4, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(8003, 90, "int8", 8, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(8004, 90, "text", -1, 'b', 'S', 0, 0, 0, -1),
+            new PgTypeDescription(8005, 90, "bytea", -1, 'b', 'U', 0, 0, 0, -1),
+            new PgTypeDescription(intRange, 90, "int4range", -1, 'r', 'R', 0, 0, 0, -1),
+            new PgTypeDescription(textRange, 92, "textrange", -1, 'r', 'R', 0, 0, 0, -1, "public")
+        };
+        var rows = types.Select(type => Row([
+            type.Oid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            type.NamespaceOid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            type.Namespace, type.Name, type.Size.ToString(System.Globalization.CultureInfo.InvariantCulture), type.Kind.ToString(), type.Category.ToString(),
+            "t", type.BaseTypeOid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            type.ElementTypeOid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            type.ArrayTypeOid.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            type.TypeModifier.ToString(System.Globalization.CultureInfo.InvariantCulture), null, null, null,
+            type.Oid == intRange ? "8002" : type.Oid == textRange ? "8004" : null]));
+        var response = Join(Description(16), Join(rows.ToArray()), Complete(), Ready());
+        using var session = new PgQuerySession(new PgWire(new QueryStream(response)),
+            new PgStartupResult(new Dictionary<string, string> { ["client_encoding"] = "UTF8" }, new PgBackendKey(1, 2)));
+        Assert.True(KingbaseProductVersion.TryParse("KingbaseES V009R001C001B0001", out var version));
+        var catalog = await PgTypeCatalog.LoadAsync(session, new PgIdentityResult(version!, "14", KingbaseCompatibilityMode.PostgreSql,
+            KingbaseCompatibilityMode.PostgreSql, null, null));
+        var codecs = new PgTextCodecs(catalog);
+        var intValue = Assert.IsType<KingbaseRange>(codecs.Decode(intRange, "[1,10)"));
+        Assert.Equal(1, intValue.LowerValue);
+        Assert.Equal(10, intValue.UpperValue);
+        Assert.Equal(intValue, codecs.DecodeProviderSpecific(intRange, "[1,10)"));
+        Assert.Equal(1, Assert.IsType<KingbaseRange>(codecs.DecodeStreaming(intRange, "[1,10)", null, null, false)).LowerValue);
+        Assert.Equal(10, Assert.IsType<KingbaseRange>(codecs.DecodeStreaming(intRange, "[1,10)", null, null, true)).UpperValue);
+        var empty = Assert.IsType<KingbaseRange>(codecs.Decode(intRange, "empty"));
+        Assert.True(empty.IsEmpty);
+        Assert.Null(empty.LowerValue);
+        Assert.Null(empty.UpperValue);
+        Assert.Null(Assert.IsType<KingbaseRange>(codecs.Decode(intRange, "(,)")).LowerValue);
+        Assert.Equal(5, Assert.IsType<KingbaseRange>(codecs.Decode(intRange, "(,5]")).UpperValue);
+        var textValue = Assert.IsType<KingbaseRange>(codecs.Decode(textRange, "[\"a,b\",c)"));
+        Assert.Equal("a,b", textValue.LowerValue);
+        Assert.Equal("c", textValue.UpperValue);
+        Assert.Equal(textValue.ToString(), codecs.Encode(textRange, textValue));
     }
 }

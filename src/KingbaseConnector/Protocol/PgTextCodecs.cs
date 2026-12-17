@@ -180,7 +180,7 @@ internal sealed class PgTextCodecs
             case "int2vector": return DecodeInt2Vector(text);
             case "oidvector": return DecodeOidVector(text);
             case "record": return SplitComposite(text);
-            case "range": return KingbaseRange.Parse(text);
+            case "range": return DecodeRange(oid, text, dateStyle, intervalStyle);
             case "bool": return text switch { "t" => true, "f" => false, _ => throw InvalidText() };
             case "sqlserver_bit": return text switch { "1" => true, "0" => false, _ => throw InvalidText() };
             case "bit":
@@ -512,6 +512,16 @@ internal sealed class PgTextCodecs
         };
         if (type.Size != size) throw Unsupported();
         return (codec, clrType);
+    }
+
+    object DecodeRange(uint oid, string text, string? dateStyle, string? intervalStyle)
+    {
+        var range = KingbaseRange.Parse(text);
+        if (range.IsEmpty || !_catalog.ByOid.TryGetValue(oid, out var rangeType) || rangeType.RangeSubtypeOid == 0 ||
+            !_catalog.ByOid.TryGetValue(rangeType.RangeSubtypeOid, out var subtype) || subtype.Kind == 'r') return range;
+        object? lower = range.Lower is null ? null : Decode(subtype.Oid, range.Lower, dateStyle, intervalStyle);
+        object? upper = range.Upper is null ? null : Decode(subtype.Oid, range.Upper, dateStyle, intervalStyle);
+        return range.WithTypedBounds(lower, upper);
     }
 
     // PG array text: {a,"b c",NULL}. A nested brace would be a multi-dimensional value, which one CLR array cannot hold.

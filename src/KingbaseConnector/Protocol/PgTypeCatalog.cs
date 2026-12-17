@@ -6,7 +6,7 @@ namespace KingbaseConnector.Protocol;
 internal sealed class PgTypeDescription(uint oid, uint namespaceOid, string name, short size, char kind,
     char category, uint baseTypeOid, uint elementTypeOid, uint arrayTypeOid, int typeModifier,
     string namespaceName = "pg_catalog", string? codecName = null, string[]? enumLabels = null,
-    PgCompositeField[]? compositeFields = null)
+    PgCompositeField[]? compositeFields = null, uint rangeSubtypeOid = 0)
 {
     internal uint Oid { get; } = oid;
     internal uint NamespaceOid { get; } = namespaceOid;
@@ -14,6 +14,7 @@ internal sealed class PgTypeDescription(uint oid, uint namespaceOid, string name
     internal string CodecName { get; } = codecName ?? name;
     internal string[]? EnumLabels { get; } = enumLabels;
     internal PgCompositeField[]? CompositeFields { get; } = compositeFields;
+    internal uint RangeSubtypeOid { get; } = rangeSubtypeOid;
     internal string Name { get; } = name;
     internal short Size { get; } = size;
     internal char Kind { get; } = kind;
@@ -50,6 +51,7 @@ internal sealed class PgTypeCatalog
         ",(SELECT pg_catalog.array_agg(a.atttypid ORDER BY a.attnum)::pg_catalog.text " +
         "FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) t.typrelid " +
         "AND t.typtype OPERATOR(pg_catalog.=) 'c' AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped) " +
+        ",(SELECT r.rngsubtype FROM sys_catalog.sys_range r WHERE r.rngtypid OPERATOR(pg_catalog.=) t.oid) " +
         "FROM sys_catalog.sys_type AS t JOIN sys_catalog.sys_namespace AS n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace " +
         "WHERE t.typisdefined AND ((n.nspname OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.name AND (" +
         string.Join(" OR ", Names.Select(name => "pg_catalog.nameeq(t.typname,'" + name + "'::pg_catalog.name)")) +
@@ -91,11 +93,12 @@ internal sealed class PgTypeCatalog
             CheckMode(session, identity);
             var results = await session.ExecuteAsync(Sql, cancellationToken, Names.Length + DynamicCapacity).ConfigureAwait(false);
             if (session.TransactionStatus != PgTransactionStatus.Idle || results.Count != 1 ||
-                results[0].Columns.Count is not (12 or 13 or 14 or 15) || results[0].Rows.Count > Names.Length + DynamicCapacity)
+                results[0].Columns.Count is not (12 or 13 or 14 or 15 or 16) || results[0].Rows.Count > Names.Length + DynamicCapacity)
                 throw InvalidCatalog();
             CheckMode(session, identity);
             var hasLabels = results[0].Columns.Count >= 13;
-            var hasCompositeMetadata = results[0].Columns.Count == 15;
+            var hasCompositeMetadata = results[0].Columns.Count >= 15;
+            var hasRangeSubtype = results[0].Columns.Count == 16;
             var byOid = new Dictionary<uint, PgTypeDescription>();
             var byName = new Dictionary<string, PgTypeDescription>(StringComparer.Ordinal);
             uint? namespaceOid = null;
@@ -147,7 +150,13 @@ internal sealed class PgTypeCatalog
                     }
                     type = new PgTypeDescription(type.Oid, type.NamespaceOid, type.Name, type.Size, type.Kind, type.Category,
                         type.BaseTypeOid, type.ElementTypeOid, type.ArrayTypeOid, type.TypeModifier, type.Namespace, type.CodecName,
-                        type.EnumLabels, fields);
+                        type.EnumLabels, fields, type.RangeSubtypeOid);
+                }
+                if (hasRangeSubtype && type.Kind == 'r' && row[15] is { } subtypeText)
+                {
+                    type = new PgTypeDescription(type.Oid, type.NamespaceOid, type.Name, type.Size, type.Kind, type.Category,
+                        type.BaseTypeOid, type.ElementTypeOid, type.ArrayTypeOid, type.TypeModifier, type.Namespace, type.CodecName,
+                        type.EnumLabels, type.CompositeFields, ParseOid(subtypeText, false));
                 }
                 byOid.Add(type.Oid, type);
                 // A dotted name collision between distinct types keeps the first entry; both stay readable by OID.
