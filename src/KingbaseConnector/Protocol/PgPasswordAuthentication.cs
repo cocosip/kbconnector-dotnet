@@ -51,6 +51,10 @@ internal sealed class PgPasswordAuthentication : IDisposable
                     if (message.Payload.Length != 8) throw InvalidExchange();
                     response = Md5Response(username, password, message.Payload);
                     break;
+                case 13:
+                    if (message.Payload.Length != 8) throw InvalidExchange();
+                    response = Sm3Response(username, password, message.Payload);
+                    break;
                 case 10:
                     var mechanism = PgScramSha256.SelectMechanism(message.Payload);
                     _scram = mechanism == "SCRAM-SHA-256" ? new PgScramSha256(username, _clientNonce) : new PgScramSm3(username, _clientNonce);
@@ -115,6 +119,47 @@ internal sealed class PgPasswordAuthentication : IDisposable
             Array.Clear(credentials, 0, credentials.Length);
             Array.Clear(saltedHash, 0, saltedHash.Length);
             if (innerHash is not null) Array.Clear(innerHash, 0, innerHash.Length);
+            if (outerHash is not null) Array.Clear(outerHash, 0, outerHash.Length);
+        }
+    }
+
+    static byte[] Sm3Response(string username, string password, byte[] payload)
+    {
+        var (passwordLength, userLength) = Md5InputLengths(username, password);
+        byte[]? passwordBytes = null;
+        byte[]? usernameBytes = null;
+        byte[]? salt = null;
+        byte[]? innerHash = null;
+        byte[]? innerHex = null;
+        byte[]? outerHash = null;
+        try
+        {
+            passwordBytes = new byte[passwordLength];
+            usernameBytes = new byte[userLength];
+            salt = new byte[4];
+            PgBinary.Utf8.GetBytes(password, 0, password.Length, passwordBytes, 0);
+            PgBinary.Utf8.GetBytes(username, 0, username.Length, usernameBytes, 0);
+            Buffer.BlockCopy(payload, 4, salt, 0, 4);
+            innerHash = PgSm3.Hmac(usernameBytes, passwordBytes);
+            innerHex = new byte[64];
+            WriteHex(innerHash, innerHex, 0);
+            outerHash = PgSm3.Hmac(salt, innerHex);
+            var response = new byte[73];
+            response[0] = (byte)'p';
+            PgBinary.WriteInt32(response, 1, 72);
+            response[5] = (byte)'s';
+            response[6] = (byte)'m';
+            response[7] = (byte)'3';
+            WriteHex(outerHash, response, 8);
+            return response;
+        }
+        finally
+        {
+            if (passwordBytes is not null) Array.Clear(passwordBytes, 0, passwordBytes.Length);
+            if (usernameBytes is not null) Array.Clear(usernameBytes, 0, usernameBytes.Length);
+            if (salt is not null) Array.Clear(salt, 0, salt.Length);
+            if (innerHash is not null) Array.Clear(innerHash, 0, innerHash.Length);
+            if (innerHex is not null) Array.Clear(innerHex, 0, innerHex.Length);
             if (outerHash is not null) Array.Clear(outerHash, 0, outerHash.Length);
         }
     }
