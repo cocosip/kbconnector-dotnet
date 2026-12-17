@@ -14,6 +14,22 @@ public sealed class MoneyTests
     public async Task MoneyTextDecodesTheCurrencyForm(string text, decimal expected) =>
         Assert.Equal(expected, new PgTextCodecs(await LoadAll(KingbaseCompatibilityMode.PostgreSql)).Decode(Oid(await LoadAll(KingbaseCompatibilityMode.PostgreSql), "pg_catalog.money"), text));
 
+    [Theory]
+    [InlineData("1.234,56 €", 1234.56)]
+    [InlineData("-1.234,56 €", -1234.56)]
+    [InlineData("€1.234,56", 1234.56)]
+    [InlineData("(€1.234,56)", -1234.56)]
+    [InlineData("1 234,56 €", 1234.56)]
+    [InlineData("1\u00A0234,56 €", 1234.56)]
+    [InlineData("£1,234.56", 1234.56)]
+    [InlineData("£1.234,56", 1234.56)]
+    [InlineData("1234,56 €", 1234.56)]
+    public async Task MoneyTextDecodesLocalizedCurrencyForms(string text, decimal expected)
+    {
+        var catalog = await LoadAll(KingbaseCompatibilityMode.PostgreSql);
+        Assert.Equal(expected, new PgTextCodecs(catalog).Decode(Oid(catalog, "pg_catalog.money"), text));
+    }
+
     [Fact]
     public async Task MoneyTextCoversTheInt64Range()
     {

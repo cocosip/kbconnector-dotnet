@@ -853,6 +853,7 @@ internal sealed class PgTextCodecs
     // Only that shape is legal, so three-digit groups are enforced instead of silently reinterpreting a foreign locale.
     static decimal DecodeMoney(string text)
     {
+        if (TryDecodeLocalizedMoney(text, out var localized)) return localized;
         var negative = text.StartsWith("-", StringComparison.Ordinal);
         var body = negative ? text.Substring(1) : text;
         if (body.StartsWith("$", StringComparison.Ordinal)) body = body.Substring(1);
@@ -867,6 +868,62 @@ internal sealed class PgTextCodecs
         var plain = integerPart.Replace(",", string.Empty) + (dot >= 0 ? "." + fractionPart : string.Empty);
         if (!decimal.TryParse(plain, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value)) throw InvalidText();
         return negative ? -value : value;
+    }
+
+    // A non-C locale's money_out normally carries its currency symbol (or code symbol such as €/£/¥),
+    // so only accept those forms here; an unmarked "1.234,56" remains ambiguous and rejects.
+    static bool TryDecodeLocalizedMoney(string text, out decimal result)
+    {
+        result = 0;
+        // The dollar-prefixed C form (including its strict spacing rules) belongs to DecodeMoney.
+        if (text.IndexOf('$') >= 0) return false;
+        var trimmed = text.Trim();
+        var negative = false;
+        if (trimmed.Length >= 2 && trimmed[0] == '(' && trimmed[trimmed.Length - 1] == ')')
+        {
+            negative = true;
+            trimmed = trimmed.Substring(1, trimmed.Length - 2).Trim();
+        }
+        var hasCurrency = false;
+        var cleaned = new StringBuilder(trimmed.Length);
+        foreach (var c in trimmed)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.CurrencySymbol) { hasCurrency = true; continue; }
+            if (c is ' ' or '\t' or '\u00A0' or '\u202F' or '\'' or '\u2019') continue;
+            cleaned.Append(c);
+        }
+        if (!hasCurrency || cleaned.Length == 0) return false;
+        var body = cleaned.ToString();
+        if (body.StartsWith("-", StringComparison.Ordinal)) { negative = true; body = body.Substring(1); }
+        if (body.EndsWith("-", StringComparison.Ordinal)) { negative = true; body = body.Substring(0, body.Length - 1); }
+        if (body.Length == 0 || body.IndexOf('-') >= 0 || body.IndexOf('+') >= 0) return false;
+        if (body.Any(c => c is not (>= '0' and <= '9') and not '.' and not ',')) return false;
+        var lastDot = body.LastIndexOf('.'); var lastComma = body.LastIndexOf(',');
+        char? decimalSeparator = null;
+        if (lastDot >= 0 && lastComma >= 0) decimalSeparator = lastDot > lastComma ? '.' : ',';
+        else if (lastDot >= 0 && (body.Split('.').Length == 2 && body.Length - lastDot - 1 != 3)) decimalSeparator = '.';
+        else if (lastComma >= 0 && (body.Split(',').Length == 2 && body.Length - lastComma - 1 != 3)) decimalSeparator = ',';
+        var integerPart = body; var fractionPart = string.Empty;
+        if (decimalSeparator is { } separator)
+        {
+            var cut = separator == '.' ? lastDot : lastComma;
+            if (body.IndexOf(separator, cut + 1) >= 0) return false;
+            integerPart = body.Substring(0, cut); fractionPart = body.Substring(cut + 1);
+            if (integerPart.Length == 0 || fractionPart.Length == 0 || fractionPart.Any(c => c is not (>= '0' and <= '9'))) return false;
+        }
+        var grouping = decimalSeparator == '.' ? ',' : decimalSeparator == ',' ? '.' : '\0';
+        if (integerPart.Any(c => c is not (>= '0' and <= '9') && c != grouping)) return false;
+        if (grouping != '\0' && integerPart.IndexOf(grouping) >= 0)
+        {
+            var groups = integerPart.Split(grouping);
+            if (groups.Length < 2 || groups[0].Length is < 1 or > 3 || groups.Skip(1).Any(g => g.Length != 3)) return false;
+        }
+        if (integerPart.Length == 0 || integerPart.Any(c => c is not (>= '0' and <= '9') && c != grouping)) return false;
+        var plain = integerPart.Replace(grouping == '\0' ? " " : grouping.ToString(), string.Empty) +
+            (fractionPart.Length > 0 ? "." + fractionPart : string.Empty);
+        if (!decimal.TryParse(plain, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value)) return false;
+        result = negative ? -value : value;
+        return true;
     }
 
     // SQL Server mode's sys.money text is its own numeric form with four fractional digits.
