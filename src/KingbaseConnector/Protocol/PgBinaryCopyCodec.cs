@@ -13,6 +13,21 @@ internal static class PgBinaryCopyCodec
         var names = new string[selectors.Count];
         for (var index = 0; index < selectors.Count; index++)
         {
+            if (selectors[index] is KingbaseDbType.Blob or KingbaseDbType.Clob or KingbaseDbType.NClob)
+            {
+                var selector = selectors[index];
+                var lobName = selector == KingbaseDbType.Blob ? "blob" : selector == KingbaseDbType.Clob ? "clob" : "nclob";
+                var layout = selector == KingbaseDbType.Blob ? "bytea" : "text";
+                PgTypeDescription? lob = null;
+                foreach (var schema in new[] { "pg_catalog.", "sys." })
+                    if (catalog.ByName.TryGetValue(schema + lobName, out var candidate) && candidate.CodecName == layout)
+                    { lob = candidate; break; }
+                if (lob is null || lob.ElementTypeOid != 0 || lob.Kind != 'd' || lob.BaseTypeOid == 0)
+                    throw new NotSupportedException("The binary COPY base type is unavailable in the actual catalog.");
+                layouts.GetFieldType(lob.Oid);
+                names[index] = layout;
+                continue;
+            }
             var (key, name) = Selector(selectors[index]);
             // Binary COPY takes base scalar types only, so their own catalog row must not expose an element type.
             // sys.binary/sys.varbinary are native varlena types with the same field layout as bytea.

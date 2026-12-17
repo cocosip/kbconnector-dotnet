@@ -97,6 +97,7 @@ object[]? nextRow = await output.ReadRowAsync(cancellationToken);
 | xml | Unicode String; leading BOM and valid declaration encoding metadata removed before UTF8 transport | String preserving server XML output and its declaration normalization |
 | money / sqlserver_money | Decimal inside the type's 64-bit minor-unit range | Decimal with the type's hundredths (money) or ten-thousandths (sqlserver_money) scale |
 | binary / varbinary | Byte[] with the bytea field layout | Byte[] preserving server padding |
+| native blob / clob / nclob | Byte[] for `Blob`; Unicode String for `Clob`/`NClob` (same binary payload layout as bytea/text; resolved only in Oracle/MySQL catalogs) | Byte[] / String matching the bytea/text payload; SQL NULL remains DBNull |
 
 JSON and JSONB use strict UTF8 and reject literal NUL locally. The server validates JSON syntax and applies JSONB normalization; the client does not parse or reformat it. JSONB binary version must be 1. PG bit/varbit values use a network bit count and MSB-first bytes, with zero trailing padding; empty values and SQL NULL remain distinct. Each bit value is limited to 1,048,576 bits, independently of the encoded row budget. SQL Server Boolean BIT is a separate type. Malformed JSONB versions/UTF8 or bit counts/lengths/padding reject and retire an unfinished export.
 
