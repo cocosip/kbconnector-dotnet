@@ -62,9 +62,6 @@ internal sealed class PgTransport : IDisposable
         {
             if (sslMode != KingbaseSslMode.Disable)
                 throw new NotSupportedException("TLS is not used on a Unix domain socket; set SSL Mode=Disable.");
-#if NETSTANDARD2_0
-            throw new PlatformNotSupportedException("Unix domain sockets require .NET Standard 2.1 or later.");
-#else
             var path = ResolveUnixSocketPath(host, port);
             var unix = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             Stream? unixStream = null;
@@ -72,10 +69,11 @@ internal sealed class PgTransport : IDisposable
             {
                 using (cancellationToken.Register(() => Abort(unix)))
                 {
+                    var endpoint = PgUnixEndpoint.Create(path);
 #if NET8_0_OR_GREATER
-                    await unix.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
+                    await unix.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
 #else
-                    await unix.ConnectAsync(new UnixDomainSocketEndPoint(path)).ConfigureAwait(false);
+                    await unix.ConnectAsync(endpoint).ConfigureAwait(false);
 #endif
                     unixStream = new NetworkStream(unix, ownsSocket: true);
                 }
@@ -89,7 +87,6 @@ internal sealed class PgTransport : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 throw;
             }
-#endif
         }
 
         var client = new TcpClient { NoDelay = true };

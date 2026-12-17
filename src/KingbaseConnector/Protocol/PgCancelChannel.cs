@@ -53,10 +53,6 @@ internal static class PgCancelChannel
 
     static async Task SendUnixAsync(string host, int port, int processId, int secretKey, CancellationToken cancellationToken)
     {
-#if NETSTANDARD2_0
-        await Task.Yield();
-        throw new PlatformNotSupportedException("Unix domain sockets require .NET Standard 2.1 or later.");
-#else
         var path = PgTransport.ResolveUnixSocketPath(host, port);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeoutMilliseconds);
@@ -65,10 +61,11 @@ internal static class PgCancelChannel
         {
             using (deadline.Token.Register(static state => { try { ((Socket)state!).Dispose(); } catch { } }, socket))
             {
+                var endpoint = PgUnixEndpoint.Create(path);
 #if NET8_0_OR_GREATER
-                await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), deadline.Token).ConfigureAwait(false);
+                await socket.ConnectAsync(endpoint, deadline.Token).ConfigureAwait(false);
 #else
-                await socket.ConnectAsync(new UnixDomainSocketEndPoint(path)).ConfigureAwait(false);
+                await socket.ConnectAsync(endpoint).ConfigureAwait(false);
 #endif
                 var message = PgFrontendMessages.CancelRequest(processId, secretKey);
                 using var stream = new NetworkStream(socket, ownsSocket: false);
@@ -82,6 +79,5 @@ internal static class PgCancelChannel
         {
             try { socket.Dispose(); } catch { }
         }
-#endif
     }
 }
