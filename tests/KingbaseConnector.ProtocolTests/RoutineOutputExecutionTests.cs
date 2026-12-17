@@ -14,6 +14,43 @@ public sealed class RoutineOutputExecutionTests
 
     static uint ParseTypeOid(byte[] parse) => (uint)((parse[^4] << 24) | (parse[^3] << 16) | (parse[^2] << 8) | parse[^1]);
 
+    [Fact]
+    public Task RoutineOutputMappingPreservesOriginalValuesWhenALaterColumnIsMissing() => Run(async (stream, token) =>
+    {
+        await ReadExtended(stream, token);
+        await stream.WriteAsync(Join(Frame('1'), Frame('2'), NamedDescription("first", uint.MaxValue, 4),
+            Row(["42"]), Complete(), Ready()), token);
+    }, async (connection, token) =>
+    {
+        using var command = new KingbaseCommand("pg_temp.missing_output", connection) { CommandType = CommandType.StoredProcedure };
+        var first = new KingbaseParameter("first", 7) { Direction = ParameterDirection.Output };
+        var second = new KingbaseParameter("second", 8) { Direction = ParameterDirection.Output };
+        command.Parameters.Add(first); command.Parameters.Add(second);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => command.ExecuteNonQueryAsync(token));
+        Assert.Contains("second", error.Message, StringComparison.Ordinal);
+        Assert.Equal(7, first.Value);
+        Assert.Equal(8, second.Value);
+        Assert.Equal(ConnectionState.Open, connection.State);
+    });
+
+    [Fact]
+    public Task RoutineOutputMappingPreservesOriginalValuesWhenALaterValueFailsToDecode() => Run(async (stream, token) =>
+    {
+        await ReadExtended(stream, token);
+        await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(2, uint.MaxValue, 4),
+            Row(["42", "bad"]), Complete(), Ready()), token);
+    }, async (connection, token) =>
+    {
+        using var command = new KingbaseCommand("pg_temp.bad_output", connection) { CommandType = CommandType.StoredProcedure };
+        var first = new KingbaseParameter("c0", 7) { Direction = ParameterDirection.Output };
+        var second = new KingbaseParameter("c1", 8) { Direction = ParameterDirection.Output };
+        command.Parameters.Add(first); command.Parameters.Add(second);
+        await Assert.ThrowsAsync<FormatException>(() => command.ExecuteNonQueryAsync(token));
+        Assert.Equal(7, first.Value);
+        Assert.Equal(8, second.Value);
+        Assert.Equal(ConnectionState.Open, connection.State);
+    });
+
     static async Task Run(Func<Stream, CancellationToken, Task> server, Func<KingbaseConnection, CancellationToken, Task> client)
     {
         using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));

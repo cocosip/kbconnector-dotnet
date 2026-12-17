@@ -253,22 +253,26 @@ public sealed partial class KingbaseCommand : DbCommand
         var result = results[0];
         var row = result.Rows[0];
         var codecs = new PgTextCodecs(catalog);
-        foreach (var parameter in outputs)
+        var values = new object?[outputs.Count];
+        for (var outputIndex = 0; outputIndex < outputs.Count; outputIndex++)
         {
+            var parameter = outputs[outputIndex];
             var name = (parameter.ParameterName ?? "").TrimStart('@', ':');
             var index = -1;
             for (var i = 0; i < result.Columns.Count; i++)
                 if (string.Equals(result.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
             if (index < 0) throw new InvalidOperationException($"The routine result has no column for the '{name}' output parameter.");
             var typeOid = result.Columns[index].TypeOid;
-            if (row[index] is { } cursorName && connection is not null && session is not null &&
+            values[outputIndex] = row[index] is { } cursorName && connection is not null && session is not null &&
                 catalog.ByOid.TryGetValue(typeOid, out var columnType) &&
                 columnType.Namespace == "pg_catalog" && columnType.Name == "refcursor" &&
-                connection.CreateCursor(session, generation, cursorName) is { } cursor)
-                parameter.Value = cursor;
-            else
-                parameter.Value = row[index] is null ? DBNull.Value : codecs.Decode(typeOid, row[index]);
+                connection.CreateCursor(session, generation, cursorName) is { } cursor
+                ? cursor
+                : row[index] is null ? DBNull.Value : codecs.Decode(typeOid, row[index]);
         }
+        // Publish only after every output name and value decodes, so a failed mapping leaves all caller values intact.
+        for (var outputIndex = 0; outputIndex < outputs.Count; outputIndex++)
+            outputs[outputIndex].Value = values[outputIndex];
     }
 
     async Task<KingbaseDataReader?> OperationCoreAsync(Operation operation, CommandBehavior behavior, CancellationToken caller, bool scalar = false)
