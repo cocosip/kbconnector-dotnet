@@ -52,6 +52,7 @@ internal sealed class PgTextCodecs
         if (_catalog.ByOid.TryGetValue(oid, out var declared) && declared.Kind == 'c' && declared.CompositeFields is not null)
             return typeof(KingbaseComposite);
         if (TryCompositeArray(oid, out _)) return typeof(KingbaseComposite[]);
+        if (TryMoneyArray(oid, out _)) return typeof(decimal?[]);
         var arrayFamily = NetworkArrayFamily(oid);
         if (arrayFamily != 0)
             return (arrayFamily == 1 ? typeof(KingbaseInet?) : typeof(KingbaseMacAddress?)).MakeArrayType();
@@ -101,6 +102,20 @@ internal sealed class PgTextCodecs
             for (var index = 0; index < fields.Length; index++)
                 if (fields[index] is { } field)
                     values[index] = (KingbaseComposite)DecodeProviderSpecific(compositeElement, field, dateStyle, intervalStyle);
+            return values;
+        }
+        if (TryMoneyArray(oid, out var moneyElement))
+        {
+            if (text is null) return DBNull.Value;
+            ValidateText(text);
+            var (body, lower, upper) = StripArrayBounds(text);
+            var fields = SplitArray(body);
+            if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
+                throw InvalidText();
+            var values = new decimal?[fields.Length];
+            for (var index = 0; index < fields.Length; index++)
+                if (fields[index] is { } field)
+                    values[index] = (decimal)Decode(moneyElement, field, dateStyle, intervalStyle);
             return values;
         }
         var family = NetworkFamily(oid);
@@ -163,6 +178,17 @@ internal sealed class PgTextCodecs
         if (!_catalog.ByOid.TryGetValue(oid, out var array) || array.Category != 'A' || array.ElementTypeOid == 0 ||
             !_catalog.ByOid.TryGetValue(array.ElementTypeOid, out var element) ||
             element.Kind != 'c' || element.CompositeFields is null) return false;
+        elementOid = element.Oid;
+        return true;
+    }
+
+    bool TryMoneyArray(uint oid, out uint elementOid)
+    {
+        elementOid = 0;
+        if (!_catalog.ByOid.TryGetValue(oid, out var array) || array.Category != 'A' || array.ElementTypeOid == 0 ||
+            !_catalog.ByOid.TryGetValue(array.ElementTypeOid, out var element)) return false;
+        var (name, clrType) = Resolve(element.Oid);
+        if (name is not ("money" or "sqlserver_money") || clrType != typeof(decimal)) return false;
         elementOid = element.Oid;
         return true;
     }

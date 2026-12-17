@@ -1,4 +1,5 @@
 using KingbaseConnector.Protocol;
+using static KingbaseConnector.ProtocolTests.PgTextCodecsTests;
 
 namespace KingbaseConnector.ProtocolTests;
 
@@ -106,6 +107,49 @@ public sealed class MoneyTests
         Assert.Equal(["sqlserver_money"], PgBinaryCopyCodec.Resolve(catalog, [KingbaseDbType.SqlServerMoney]));
         var withoutNative = await LoadAll(KingbaseCompatibilityMode.MySql);
         Assert.Throws<NotSupportedException>(() => PgBinaryCopyCodec.Resolve(withoutNative, [KingbaseDbType.SqlServerMoney]));
+    }
+
+    [Fact]
+    public async Task MoneyArraysExposeNullableProviderValuesAndEncodeNulls()
+    {
+        const uint money = 8100, array = 8101;
+        var catalog = await LoadCatalog(new[]
+        {
+            new PgTypeDescription(8000, 90, "bool", 1, 'b', 'B', 0, 0, 0, -1),
+            new PgTypeDescription(8001, 90, "int2", 2, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(8002, 90, "int4", 4, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(8003, 90, "int8", 8, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(8004, 90, "text", -1, 'b', 'S', 0, 0, 0, -1),
+            new PgTypeDescription(8005, 90, "bytea", -1, 'b', 'U', 0, 0, 0, -1),
+            new PgTypeDescription(money, 90, "money", 8, 'b', 'N', 0, 0, 0, -1),
+            new PgTypeDescription(array, 90, "_money", -1, 'b', 'A', 0, money, 0, -1)
+        });
+        var codecs = new PgTextCodecs(catalog);
+        Assert.Equal(typeof(decimal[]), codecs.GetFieldType(array));
+        Assert.Equal(typeof(decimal?[]), codecs.GetProviderSpecificFieldType(array));
+        const string text = "{\"$1,234.56\",NULL,\"-$12.50\"}";
+        var decoded = Assert.IsType<decimal?[]>(codecs.DecodeProviderSpecific(array, text));
+        Assert.Equal(new decimal?[] { 1234.56m, null, -12.5m }, decoded);
+        Assert.Equal(decoded, Assert.IsType<decimal?[]>(codecs.DecodeStreaming(array, text, null, null, true)));
+        Assert.Throws<NotSupportedException>(() => codecs.Decode(array, text));
+        var encoded = codecs.Encode(array, decoded);
+        Assert.Equal("{\"1234.56\",NULL,\"-12.50\"}", encoded);
+        Assert.Equal(decoded, Assert.IsType<decimal?[]>(codecs.DecodeProviderSpecific(array, encoded)));
+        using var reader = new KingbaseDataReader(
+            [new PgTextResult([new("prices", 0, 0, array, -1, -1)], [new string?[] { text }], "SELECT 1")], catalog);
+        Assert.True(reader.Read());
+        Assert.Equal(decoded, reader.GetFieldValue<decimal?[]>(0));
+        Assert.Equal(typeof(decimal?[]), reader.GetProviderSpecificFieldType(0));
+        Assert.Throws<NotSupportedException>(() => reader.GetValue(0));
+        var collection = new KingbaseParameterCollection();
+        collection.Add(new KingbaseParameter("p", decoded) { DataTypeName = "pg_catalog._money" });
+        try
+        {
+            var binding = PgParameterBindings.Create("SELECT :p", collection, catalog, KingbaseCompatibilityMode.PostgreSql, true);
+            Assert.Equal(array, Assert.Single(binding.Parameters).TypeOid);
+            Assert.Equal(encoded, codecs.Encode(binding.Parameters[0].TypeOid, binding.Parameters[0].Value));
+        }
+        finally { collection.Clear(); }
     }
 
     [Fact]
