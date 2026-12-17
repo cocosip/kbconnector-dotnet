@@ -2,9 +2,7 @@ using System.Globalization;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
-#if NET8_0_OR_GREATER
 using System.Security.Cryptography.X509Certificates;
-#endif
 
 namespace KingbaseConnector.Protocol;
 
@@ -15,11 +13,12 @@ internal sealed class PgTransport : IDisposable
     readonly Socket _socket;
     readonly Stream _stream;
     readonly PgCertificateTrust? _trust;
+    readonly X509Certificate2? _clientCertificate;
     int _disposed;
 
-    PgTransport(TcpClient client, Stream stream, PgCertificateTrust? trust)
+    PgTransport(TcpClient client, Stream stream, PgCertificateTrust? trust, X509Certificate2? clientCertificate)
     {
-        _client = client; _socket = client.Client; _stream = stream; _trust = trust;
+        _client = client; _socket = client.Client; _stream = stream; _trust = trust; _clientCertificate = clientCertificate;
     }
 
     PgTransport(Socket socket, Stream stream) { _socket = socket; _stream = stream; }
@@ -43,11 +42,14 @@ internal sealed class PgTransport : IDisposable
     }
 
     internal static PgTransport Connect(string host, int port, KingbaseSslMode sslMode,
-        CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false) =>
-        ConnectAsync(host, port, sslMode, cancellationToken, rootCertificate, keepalive).GetAwaiter().GetResult();
+        CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false,
+        string clientCertificate = "", string clientCertificatePassword = "") =>
+        ConnectAsync(host, port, sslMode, cancellationToken, rootCertificate, keepalive, clientCertificate,
+            clientCertificatePassword).GetAwaiter().GetResult();
 
     internal static async Task<PgTransport> ConnectAsync(string host, int port, KingbaseSslMode sslMode,
-        CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false)
+        CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false,
+        string clientCertificate = "", string clientCertificatePassword = "")
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(host) || host.IndexOf('\0') >= 0)
@@ -57,6 +59,10 @@ internal sealed class PgTransport : IDisposable
             throw new ArgumentOutOfRangeException(nameof(sslMode));
         if (rootCertificate.Length != 0 && sslMode != KingbaseSslMode.VerifyFull)
             throw new ArgumentException("Root Certificate requires SSL Mode=VerifyFull.");
+        if (clientCertificate.Length != 0 && sslMode == KingbaseSslMode.Disable)
+            throw new ArgumentException("A client certificate requires TLS.");
+        if (clientCertificatePassword.Length != 0 && clientCertificate.Length == 0)
+            throw new ArgumentException("Client Certificate Password requires Client Certificate.");
 
         if (IsUnixSocketHost(host))
         {
@@ -92,9 +98,12 @@ internal sealed class PgTransport : IDisposable
         var client = new TcpClient { NoDelay = true };
         Stream? connectedStream = null;
         PgCertificateTrust? certificateTrust = null;
+        X509Certificate2? clientCertificateValue = null;
         try
         {
             if (rootCertificate.Length != 0) certificateTrust = await PgCertificateTrust.LoadAsync(rootCertificate, cancellationToken).ConfigureAwait(false);
+            if (clientCertificate.Length != 0)
+                clientCertificateValue = await LoadClientCertificateAsync(clientCertificate, clientCertificatePassword, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             using (cancellationToken.Register(() => Abort(client)))
             {
@@ -119,31 +128,89 @@ internal sealed class PgTransport : IDisposable
                         : certificateTrust is not null ? new SslStream(connectedStream, false, certificateTrust.Validate)
                         : new SslStream(connectedStream, false);
                     connectedStream = ssl;
+                    var clientCertificates = clientCertificateValue is null ? null : new X509CertificateCollection { clientCertificateValue };
 #if NET8_0_OR_GREATER
                     await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                     {
                         TargetHost = host,
                         EnabledSslProtocols = SslProtocols.None,
                         CertificateChainPolicy = certificateTrust?.CreatePolicy(),
-                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                        ClientCertificates = clientCertificates
                     }, cancellationToken).ConfigureAwait(false);
 #else
-                    await ssl.AuthenticateAsClientAsync(host, null, SslProtocols.None, false).ConfigureAwait(false);
+                    await ssl.AuthenticateAsClientAsync(host, clientCertificates, SslProtocols.None, false).ConfigureAwait(false);
 #endif
                     if (!ssl.IsEncrypted || !ssl.IsSigned) throw new IOException("The PG TLS stream is not protected.");
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            return new PgTransport(client, connectedStream, certificateTrust);
+            return new PgTransport(client, connectedStream, certificateTrust, clientCertificateValue);
         }
         catch
         {
             try { connectedStream?.Dispose(); } catch { }
             Abort(client);
             certificateTrust?.Dispose();
+            clientCertificateValue?.Dispose();
             cancellationToken.ThrowIfCancellationRequested();
             throw;
         }
+    }
+
+    static async Task<X509Certificate2> LoadClientCertificateAsync(string path, string password, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        X509Certificate2? certificate = null;
+        try
+        {
+            if (path.IndexOf('\0') >= 0) throw new FormatException();
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (file.Length <= 0 || file.Length > 1048576) throw new FormatException();
+            var data = new byte[(int)file.Length + 1];
+            var count = 0;
+            while (count < data.Length)
+            {
+                var read = await file.ReadAsync(data, count, data.Length - count, token).ConfigureAwait(false);
+                if (read == 0) break;
+                count += read;
+            }
+            token.ThrowIfCancellationRequested();
+            if (count == 0 || count == data.Length) throw new FormatException();
+            Array.Resize(ref data, count);
+            certificate = LoadPkcs12(data, password);
+            Array.Clear(data, 0, data.Length);
+            if (!certificate.HasPrivateKey) throw new FormatException();
+            return certificate;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { certificate?.Dispose(); throw; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or
+            NotSupportedException or System.Security.SecurityException or System.Security.Cryptography.CryptographicException or FormatException)
+        {
+            certificate?.Dispose();
+            token.ThrowIfCancellationRequested();
+            throw new AuthenticationException("The configured client certificate file is invalid or unavailable.");
+        }
+        catch { certificate?.Dispose(); throw; }
+    }
+
+    static X509Certificate2 LoadPkcs12(byte[] data, string password)
+    {
+        var secret = password.Length == 0 ? null : password;
+#if NETSTANDARD2_0
+        return new X509Certificate2(data, secret);
+#else
+        // Windows Schannel cannot use an ephemeral client credential; other platforms keep the key ephemeral.
+        var flags = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
+            ? X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable
+            : X509KeyStorageFlags.EphemeralKeySet;
+#if NET9_0_OR_GREATER
+        return X509CertificateLoader.LoadPkcs12(data, secret, flags);
+#else
+        return new X509Certificate2(data, secret, flags);
+#endif
+#endif
     }
 
     static void Abort(TcpClient client)
@@ -163,7 +230,7 @@ internal sealed class PgTransport : IDisposable
         finally
         {
             try { if (_client is not null) _client.Dispose(); else _socket.Dispose(); }
-            finally { _trust?.Dispose(); }
+            finally { _trust?.Dispose(); _clientCertificate?.Dispose(); }
         }
     }
 }

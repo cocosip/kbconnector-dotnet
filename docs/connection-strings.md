@@ -18,6 +18,8 @@ All KingbaseES compatibility modes connect over PG-wire. `Compatibility Mode=MyS
 | `Compatibility Mode` | `CompatibilityMode` | enum, default `Auto` | Server SQL semantics: `Auto`, `PostgreSql`, `Oracle`, `MySql` or `SqlServer`. `Auto` requires verified server-mode discovery. |
 | `SSL Mode` | `SSLMode` | enum, default `VerifyFull` | `Disable`: unencrypted. `Require`: encrypted transport without certificate verification. `VerifyFull`: encrypted transport with trusted certificate and hostname verification. |
 | `Root Certificate` | `RootCertificate` | string, default empty | Private CA certificate file used as the trust anchor for `VerifyFull`. PEM bundles and DER certificates are supported. An explicit root certificate with any other `SSL Mode` is rejected. |
+| `Client Certificate` | `ClientCertificate`, `Certificate`, `SSL Certificate`, `SSLCertificate` | string, default empty | PKCS#12 (`.pfx`/`.p12`) file containing the client certificate and its private key for mutual TLS. Requires an encrypted `SSL Mode` (`Require` or `VerifyFull`). |
+| `Client Certificate Password` | `ClientCertificatePassword`, `Certificate Password`, `SSL Password`, `SSL Key Pass` | string, default empty | Password for the PKCS#12 client certificate file. Requires `Client Certificate`. Omitted from `ToString()`/`GetRedactedConnectionString()`. |
 | `Pooling` | — | boolean, default `true` | Enables provider-managed pooling. `false` creates dedicated sessions for each open connection. |
 | `Minimum Pool Size` | `Min Pool Size`, `MinPoolSize` | integer, default `0` | Desired number of idle pooled sessions. The pool warms and replenishes to this target within available `Maximum Pool Size` capacity. Must not exceed `Maximum Pool Size`. |
 | `Maximum Pool Size` | `Max Pool Size`, `MaxPoolSize` | integer `>=1`, default `100` | Maximum concurrent pooled leases and configured pool capacity. |
@@ -48,7 +50,7 @@ Enum names are case-insensitive. Values are parsed when assigned and invalid nam
 
 ## Password and credential handling
 
-Resolution order is: explicit `Password`, then `PGPASSWORD`, then the `Passfile`/`PGPASSFILE` entry matching host, port, database and user. `builder.PasswordProvider` overrides credentials supplied through those sources; the provider is invoked for each new physical session and not for ordinary idle reuse. `ToString()` and `GetRedactedConnectionString()` omit the explicit password, but other application values may still be present; use an allowlist if logging configuration.
+Resolution order is: explicit `Password`, then `PGPASSWORD`, then the `Passfile`/`PGPASSFILE` entry matching host, port, database and user. `builder.PasswordProvider` overrides credentials supplied through those sources; the provider is invoked for each new physical session and not for ordinary idle reuse. `ToString()` and `GetRedactedConnectionString()` omit the explicit password and client-certificate password, but other application values may still be present; use an allowlist if logging configuration. Client certificates are loaded from files for each new physical TLS session (pooled reuse keeps its existing TLS session); a missing, malformed or wrong-password file rejects with `AuthenticationException` before TCP connect.
 
 ## Examples
 
@@ -74,6 +76,7 @@ SSL Mode=Disable;Pooling=false
 - A comma-separated `Port` list must match the number of hosts, or a single port is applied to every host.
 - `Minimum Pool Size` cannot exceed `Maximum Pool Size`.
 - `Root Certificate` requires `SSL Mode=VerifyFull`.
+- `Client Certificate` requires `SSL Mode=Require` or `VerifyFull`; `Client Certificate Password` requires `Client Certificate`.
 - `Cleanup Timeout`, `Connection Pruning Interval` and `Auto Prepare Min Usages` must be at least 1 second/usage.
 - `Max Auto Prepare` is restricted to `0..64`.
 - `Port` must be in `1..65535`; a port cannot be specified as zero.

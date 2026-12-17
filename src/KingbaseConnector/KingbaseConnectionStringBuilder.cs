@@ -24,6 +24,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["CompatibilityMode"] = KingbaseCompatibilityMode.Auto,
         ["SSL Mode"] = KingbaseSslMode.VerifyFull,
         ["Root Certificate"] = "",
+        ["Client Certificate"] = "",
+        ["Client Certificate Password"] = "",
         ["Pooling"] = true,
         ["Minimum Pool Size"] = 0,
         ["Maximum Pool Size"] = 100,
@@ -88,6 +90,9 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     public KingbaseCompatibilityMode CompatibilityMode { get => (KingbaseCompatibilityMode)this["CompatibilityMode"]; set => this["CompatibilityMode"] = value; }
     public KingbaseSslMode SslMode { get => (KingbaseSslMode)this["SSL Mode"]; set => this["SSL Mode"] = value; }
     public string RootCertificate { get => (string)this["Root Certificate"]; set => this["Root Certificate"] = value; }
+    /// <summary>PKCS#12 file containing the client certificate and its private key for TLS.</summary>
+    public string ClientCertificate { get => (string)this["Client Certificate"]; set => this["Client Certificate"] = value; }
+    public string ClientCertificatePassword { get => (string)this["Client Certificate Password"]; set => this["Client Certificate Password"] = value; }
     public bool Pooling { get => (bool)this["Pooling"]; set => this["Pooling"] = value; }
     public int MinPoolSize { get => (int)this["Minimum Pool Size"]; set => this["Minimum Pool Size"] = value; }
     public int MaxPoolSize { get => (int)this["Maximum Pool Size"]; set => this["Maximum Pool Size"] = value; }
@@ -142,6 +147,10 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
             throw new ArgumentException("Minimum Pool Size must not exceed Maximum Pool Size.");
         if (RootCertificate.Length != 0 && SslMode != KingbaseSslMode.VerifyFull)
             throw new ArgumentException("Root Certificate requires SSL Mode=VerifyFull.");
+        if (ClientCertificate.Length != 0 && SslMode == KingbaseSslMode.Disable)
+            throw new ArgumentException("A client certificate requires TLS.");
+        if (ClientCertificatePassword.Length != 0 && ClientCertificate.Length == 0)
+            throw new ArgumentException("Client Certificate Password requires Client Certificate.");
     }
 
     /// <summary>Returns a copy of explicitly assigned settings with Password removed.</summary>
@@ -150,7 +159,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     {
         var redacted = new DbConnectionStringBuilder();
         foreach (string key in Keys)
-            if (key != "Password") redacted[key] = this[key];
+            if (key is not ("Password" or "Client Certificate Password")) redacted[key] = this[key];
         return redacted.ConnectionString;
     }
 
@@ -291,6 +300,13 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         keywords["User"] = "Username";
         keywords["UID"] = "Username";
         keywords["Pwd"] = "Password";
+        keywords["Certificate"] = "Client Certificate";
+        keywords["CertificatePassword"] = "Client Certificate Password";
+        keywords["Certificate Password"] = "Client Certificate Password";
+        keywords["SSL Certificate"] = "Client Certificate";
+        keywords["SSLCertificate"] = "Client Certificate";
+        keywords["SSL Password"] = "Client Certificate Password";
+        keywords["SSL Key Pass"] = "Client Certificate Password";
         keywords["Compatibility Mode"] = "CompatibilityMode";
         keywords["Connection Timeout"] = "Timeout";
         keywords["ConnectionTimeout"] = "Timeout";
