@@ -167,21 +167,23 @@ public sealed class MySqlPoolWarmupTests
         var secondReady = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var authenticated = 0;
         var handlers = new List<Task>();
+        using var acceptStop = new CancellationTokenSource();
         var accepting = Task.Run(async () =>
         {
-            for (var i = 0; i < 2; i++)
+            while (!acceptStop.IsCancellationRequested)
             {
-                var socket = await listener.AcceptTcpClientAsync(guard.Token);
-                handlers.Add(Task.Run(() => HandleAsync(socket, () =>
+                TcpClient socket;
+                try { socket = await listener.AcceptTcpClientAsync(acceptStop.Token); }
+                catch (OperationCanceledException) { break; }
+                var handler = Task.Run(() => HandleAsync(socket, () =>
                 {
                     var count = Interlocked.Increment(ref authenticated);
                     if (count == 1) firstReady.TrySetResult(null);
                     else if (count == 2) secondReady.TrySetResult(null);
-                }, guard.Token), guard.Token));
+                }, guard.Token), guard.Token);
+                lock (handlers) handlers.Add(handler);
             }
         }, guard.Token);
-        async Task PeerAsync() { await accepting; await Task.WhenAll(handlers); }
-        var peer = PeerAsync();
         using var dataSource = new KingbaseDataSourceBuilder(
             $"Host=127.0.0.1;Port={port};Database=appdb;Username=user;Password=secret;Wire Protocol=MySql;SSL Mode=Disable;Timeout=5;" +
             "Pooling=true;Max Pool Size=2;Minimum Pool Size=1;Application Name=mysql-warmup-refill-test").Build();
@@ -200,6 +202,10 @@ public sealed class MySqlPoolWarmupTests
             await first.CloseAsync();
         }
         dataSource.ClearPool();
-        await peer.WaitAsync(guard.Token);
+        acceptStop.Cancel();
+        await accepting.WaitAsync(guard.Token);
+        Task[] pending;
+        lock (handlers) pending = handlers.ToArray();
+        await Task.WhenAll(pending).WaitAsync(guard.Token);
     }
 }

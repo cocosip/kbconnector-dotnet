@@ -956,4 +956,57 @@ public sealed class MySqlStreamingReaderTests
         await connection.CloseAsync();
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task SequentialProcedureStreamsRowsAndMapsOutputParameters()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var prelude = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(prelude);
+            Assert.Equal("SET @kb_param_1 = 5", Encoding.UTF8.GetString(prelude!, 1, prelude.Length - 1));
+            await WritePacketAsync(stream, 1, Ok(), guard.Token);
+            var call = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(call);
+            Assert.Equal("CALL proc_io(2, @kb_param_1, @kb_param_2)", Encoding.UTF8.GetString(call!, 1, call.Length - 1));
+            await SendScalarAsync(stream, "7", guard.Token);
+            var output = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(output);
+            Assert.Equal("SELECT @kb_param_1 AS `b`, @kb_param_2 AS `c`", Encoding.UTF8.GetString(output!, 1, output.Length - 1));
+            await WritePacketAsync(stream, 1, new byte[] { 2 }, guard.Token);
+            await WritePacketAsync(stream, 2, Column("b", 3), guard.Token);
+            await WritePacketAsync(stream, 3, Column("c", 15), guard.Token);
+            await WritePacketAsync(stream, 4, Eof(), guard.Token);
+            await WritePacketAsync(stream, 5, Row("6", "done"), guard.Token);
+            await WritePacketAsync(stream, 6, Eof(), guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-proc-outputs")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandType = CommandType.StoredProcedure;
+        command.CommandText = "proc_io";
+        var inout = new KingbaseParameter("b", 5) { Direction = ParameterDirection.InputOutput };
+        var output = new KingbaseParameter("c", null) { Direction = ParameterDirection.Output };
+        command.Parameters.Add(new KingbaseParameter("a", 2));
+        command.Parameters.Add(inout);
+        command.Parameters.Add(output);
+        await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token))
+        {
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(7, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+            Assert.False(await reader.NextResultAsync(guard.Token));
+            Assert.Equal(6, Convert.ToInt32(inout.Value));
+            Assert.Equal("done", output.Value);
+        }
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
 }

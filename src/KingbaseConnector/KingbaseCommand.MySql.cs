@@ -157,6 +157,9 @@ public sealed partial class KingbaseCommand
         string? preparedSql = null;
         PgMySqlSession? preparedOwner = null;
         long preparedGeneration = 0;
+        List<string>? procedurePrelude = null;
+        string? procedureOutputQuery = null;
+        List<KingbaseParameter>? procedureOutputs = null;
         int timeout;
         CancellationTokenSource cancel;
         lock (_sync)
@@ -175,9 +178,7 @@ public sealed partial class KingbaseCommand
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
             if (_type == CommandType.StoredProcedure)
             {
-                BuildMySqlProcedurePlan(_text, _parameters, out text, out var prelude, out var outputQuery, out _);
-                if (prelude is not null || outputQuery is not null)
-                    throw new NotSupportedException("Native MySQL streaming StoredProcedure supports input-only parameters; output parameters are not implemented.");
+                BuildMySqlProcedurePlan(_text, _parameters, out text, out procedurePrelude, out procedureOutputQuery, out procedureOutputs);
             }
             else if (_mySqlStatementId != 0)
             {
@@ -206,17 +207,34 @@ public sealed partial class KingbaseCommand
         try
         {
             (session, generation) = connection.BeginMySqlExecution(this, cancel, _transaction, _transactionOperation);
+            if (procedurePrelude is not null)
+                foreach (var setup in procedurePrelude)
+                    _ = await session.QueryManyAsync(setup, linked.Token).ConfigureAwait(false);
             var usePrepared = preparedCommand is not null && preparedStatementId != 0 &&
                 ReferenceEquals(preparedOwner, session) && preparedGeneration == generation &&
                 preparedSql == preparedCommand.Sql;
-            PgMySqlSession.ResultStream stream;
+            IPgMySqlResultStream stream;
             if (usePrepared)
             {
                 if (preparedCommand!.Parameters.Count != preparedParameterCount)
                     throw new InvalidOperationException("The prepared MySQL statement parameter count changed; call Prepare again.");
                 stream = await session.OpenPreparedStreamAsync(preparedStatementId, preparedCommand.Parameters, linked.Token).ConfigureAwait(false);
             }
-            else stream = await session.OpenTextStreamAsync(text, linked.Token).ConfigureAwait(false);
+            else
+            {
+                IPgMySqlResultStream opened = await session.OpenTextStreamAsync(text, linked.Token).ConfigureAwait(false);
+                if (procedureOutputs is not null)
+                {
+                    var outputs = procedureOutputs;
+                    var outputQuery = procedureOutputQuery!;
+                    stream = new KingbaseMySqlProcedureStream(opened, async token =>
+                    {
+                        var outputResults = await session.QueryManyAsync(outputQuery, token).ConfigureAwait(false);
+                        MapMySqlProcedureOutputs(outputResults, outputs);
+                    });
+                }
+                else stream = opened;
+            }
             var reader = new KingbaseDataReader(stream, PgTypeCatalog.MySqlText(), behavior, timeout, connection.CleanupTimeout, elapsed,
                 r =>
                 {
