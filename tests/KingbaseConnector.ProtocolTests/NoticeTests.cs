@@ -154,6 +154,36 @@ public sealed class NoticeTests
     }
 
     [Fact]
+    public void StructuredNoticeFieldsRemainExplicitAndImmutable()
+    {
+        var payload = "S警告\0VWARNING\0C01000\0Mprivate-notice\0Dprivate-detail\0Hprivate-hint\0" +
+            "sprivate_schema\0tprivate_table\0cprivate_column\0dprivate_type\0nprivate_constraint\0" +
+            "P42\0p7\0qSELECT 1\0Wprivate-where\0Fprivate.c\0L99\0Rprivate_routine\0zextension\0\0";
+        var notice = new KingbaseNotice(PgBackendMessages.ParseError(Encoding.UTF8.GetBytes(payload)));
+        Assert.Equal("01000", notice.SqlState);
+        Assert.Equal("警告", notice.Severity);
+        Assert.Equal("WARNING", notice.InvariantSeverity);
+        Assert.Equal("private-notice", notice.MessageText);
+        Assert.Equal("private-detail", notice.Detail);
+        Assert.Equal("private-hint", notice.Hint);
+        Assert.Equal("private_schema", notice.Schema);
+        Assert.Equal("private_table", notice.Table);
+        Assert.Equal("private_column", notice.Column);
+        Assert.Equal("private_type", notice.DataTypeName);
+        Assert.Equal("private_constraint", notice.Constraint);
+        Assert.Equal("42", notice.Position);
+        Assert.Equal("7", notice.InternalPosition);
+        Assert.Equal("SELECT 1", notice.InternalQuery);
+        Assert.Equal("private-where", notice.Where);
+        Assert.Equal("private.c", notice.File);
+        Assert.Equal("99", notice.Line);
+        Assert.Equal("private_routine", notice.Routine);
+        Assert.Equal("extension", notice.Fields['z']);
+        Assert.DoesNotContain("private", notice.ToString());
+        Assert.Throws<NotSupportedException>(() => ((IDictionary<char, string>)notice.Fields).Add('q', "changed"));
+    }
+
+    [Fact]
     public async Task MalformedNoticeUtf8BreaksTheSession()
     {
         using var session = NotificationTests.Session(new QueryStream(Frame('N', Join(Encoding.ASCII.GetBytes("SNOTICE\0C00000\0M"), [0xFF, 0, 0]))));

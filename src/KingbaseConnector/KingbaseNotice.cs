@@ -21,6 +21,18 @@ public sealed class KingbaseNotice
     public string MessageText => Fields['M'];
     public string? Detail => Get('D');
     public string? Hint => Get('H');
+    public string? Schema => Get('s');
+    public string? Table => Get('t');
+    public string? Column => Get('c');
+    public string? DataTypeName => Get('d');
+    public string? Constraint => Get('n');
+    public string? Position => Get('P');
+    public string? InternalPosition => Get('p');
+    public string? InternalQuery => Get('q');
+    public string? Where => Get('W');
+    public string? File => Get('F');
+    public string? Line => Get('L');
+    public string? Routine => Get('R');
     string? Get(char field) => Fields.TryGetValue(field, out var value) ? value : null;
     public override string ToString() => $"Kingbase server notice (SQLSTATE {SqlState}).";
 }
