@@ -1,10 +1,18 @@
 using System.Data.Common;
+using System.Collections.ObjectModel;
 using KingbaseConnector.Protocol;
 namespace KingbaseConnector;
 public sealed class KingbaseException : DbException
 {
     readonly PgServerError _error;
-    internal KingbaseException(PgServerError error, KingbaseBatchCommand? batchCommand = null) : base($"Kingbase server error (SQLSTATE {error.SqlState}).") { _error = error; BatchCommand = batchCommand; }
+    internal KingbaseException(PgServerError error, KingbaseBatchCommand? batchCommand = null) : base($"Kingbase server error (SQLSTATE {error.SqlState}).")
+    {
+        _error = error;
+        BatchCommand = batchCommand;
+        var fields = new Dictionary<char, string>();
+        foreach (var field in error.Fields) fields.Add((char)field.Key, field.Value);
+        Fields = new ReadOnlyDictionary<char, string>(fields);
+    }
 #if NET6_0_OR_GREATER
     protected override DbBatchCommand? DbBatchCommand => BatchCommand;
     public new KingbaseBatchCommand? BatchCommand { get; }
@@ -29,6 +37,24 @@ public sealed class KingbaseException : DbException
     public string? Detail => _error.Detail;
     /// <summary>Raw server hint, when supplied.</summary>
     public string? Hint => _error.Hint;
+    /// <summary>Raw protocol fields, including unknown server extensions. May contain sensitive application data.</summary>
+    public IReadOnlyDictionary<char, string> Fields { get; }
+    /// <summary>Localized server severity, using the invariant severity when the localized field is absent.</summary>
+    public string Severity => Get('S') ?? Fields['V'];
+    public string? InvariantSeverity => Get('V');
+    public string? Schema => Get('s');
+    public string? Table => Get('t');
+    public string? Column => Get('c');
+    public string? DataTypeName => Get('d');
+    public string? Constraint => Get('n');
+    public string? Position => Get('P');
+    public string? InternalPosition => Get('p');
+    public string? InternalQuery => Get('q');
+    public string? Where => Get('W');
+    public string? File => Get('F');
+    public string? Line => Get('L');
+    public string? Routine => Get('R');
+    string? Get(char field) => Fields.TryGetValue(field, out var value) ? value : null;
 
     /// <summary>Retryable SQLSTATE classes: 08 (connection), 53 (resources), 57P01-57P04 (shutdown), 40001/40P01 and 58030.</summary>
     internal static bool IsTransientState(string? sqlState) => sqlState is not null && sqlState.Length == 5 &&

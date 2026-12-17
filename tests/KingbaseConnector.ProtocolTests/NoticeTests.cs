@@ -117,6 +117,43 @@ public sealed class NoticeTests
     }
 
     [Fact]
+    public void StructuredServerErrorFieldsRemainExplicitAndImmutable()
+    {
+        var payload = "S错误\0VERROR\0C23505\0Mprivate-message\0Dprivate-detail\0Hprivate-hint\0" +
+            "sprivate_schema\0tprivate_table\0cprivate_column\0dprivate_type\0nprivate_constraint\0" +
+            "P42\0p7\0qSELECT 1\0Wprivate-where\0Fprivate.c\0L99\0Rprivate_routine\0zextension\0\0";
+        var error = new KingbaseException(PgBackendMessages.ParseError(Encoding.UTF8.GetBytes(payload)));
+        Assert.Equal("23505", error.SqlState);
+        Assert.Equal("错误", error.Severity);
+        Assert.Equal("ERROR", error.InvariantSeverity);
+        Assert.Equal("private-message", error.MessageText);
+        Assert.Equal("private-detail", error.Detail);
+        Assert.Equal("private-hint", error.Hint);
+        Assert.Equal("private_schema", error.Schema);
+        Assert.Equal("private_table", error.Table);
+        Assert.Equal("private_column", error.Column);
+        Assert.Equal("private_type", error.DataTypeName);
+        Assert.Equal("private_constraint", error.Constraint);
+        Assert.Equal("42", error.Position);
+        Assert.Equal("7", error.InternalPosition);
+        Assert.Equal("SELECT 1", error.InternalQuery);
+        Assert.Equal("private-where", error.Where);
+        Assert.Equal("private.c", error.File);
+        Assert.Equal("99", error.Line);
+        Assert.Equal("private_routine", error.Routine);
+        Assert.Equal("extension", error.Fields['z']);
+        Assert.DoesNotContain("private", error.ToString());
+        Assert.DoesNotContain("private", error.Message);
+        Assert.Throws<NotSupportedException>(() => ((IDictionary<char, string>)error.Fields).Add('q', "changed"));
+        var invariantOnly = new KingbaseException(PgBackendMessages.ParseError(
+            Encoding.ASCII.GetBytes("VWARNING\0C01000\0Mmessage\0\0")));
+        Assert.Equal("WARNING", invariantOnly.Severity);
+        Assert.Equal("WARNING", invariantOnly.InvariantSeverity);
+        Assert.Null(invariantOnly.Schema);
+        Assert.Null(invariantOnly.Detail);
+    }
+
+    [Fact]
     public async Task MalformedNoticeUtf8BreaksTheSession()
     {
         using var session = NotificationTests.Session(new QueryStream(Frame('N', Join(Encoding.ASCII.GetBytes("SNOTICE\0C00000\0M"), [0xFF, 0, 0]))));
