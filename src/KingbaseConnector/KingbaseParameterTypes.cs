@@ -34,12 +34,22 @@ internal static class KingbaseParameterTypes
     };
 
     // An array binds as its element's array type; the element is inferred from the CLR array element type.
-    internal static KingbaseDbType? InferElement(Type element) =>
-        element == typeof(string) ? KingbaseDbType.Text
-        : element == typeof(byte[]) ? KingbaseDbType.Bytea
-        : element == typeof(Guid) ? KingbaseDbType.Uuid
-        : element == typeof(DateTime) ? KingbaseDbType.Timestamp
-        : element.IsValueType ? Infer(Activator.CreateInstance(element)) : null;
+    internal static KingbaseDbType? InferElement(Type element, Array? array = null)
+    {
+        var underlying = Nullable.GetUnderlyingType(element) ?? element;
+        if (underlying == typeof(KingbaseInet)) return KingbaseDbType.Inet;
+        if (underlying == typeof(KingbaseMacAddress))
+        {
+            foreach (var item in array ?? Array.Empty<KingbaseMacAddress>())
+                if (item is KingbaseMacAddress mac) return mac.IsEightByte ? KingbaseDbType.MacAddr8 : KingbaseDbType.MacAddr;
+            return KingbaseDbType.MacAddr;
+        }
+        return underlying == typeof(string) ? KingbaseDbType.Text
+            : underlying == typeof(byte[]) ? KingbaseDbType.Bytea
+            : underlying == typeof(Guid) ? KingbaseDbType.Uuid
+            : underlying == typeof(DateTime) ? KingbaseDbType.Timestamp
+            : underlying.IsValueType ? Infer(Activator.CreateInstance(underlying)) : null;
+    }
 
     internal static string Name(KingbaseDbType type) => type switch
     {

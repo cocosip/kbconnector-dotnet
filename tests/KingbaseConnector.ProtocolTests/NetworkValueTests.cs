@@ -8,7 +8,7 @@ namespace KingbaseConnector.ProtocolTests;
 public sealed class NetworkValueTests
 {
     const uint Inet = 8100, Cidr = 8101, MacAddr = 8102, MacAddr8 = 8103, InetDomain = 8110, MacDomain = 8111,
-        InetArray = 8120, MacArray = 8121;
+        InetArray = 8120, MacArray = 8121, MacArray8 = 8122;
 
     static async Task<PgTypeCatalog> Catalog()
     {
@@ -27,7 +27,8 @@ public sealed class NetworkValueTests
             new(InetDomain, 100, "myinet", -1, 'd', 'U', Inet, 0, 0, -1, "public"),
             new(MacDomain, 100, "mymacaddr", 6, 'd', 'U', MacAddr, 0, 0, -1, "public"),
             new(InetArray, 90, "inet_array", -1, 'b', 'A', 0, Inet, 0, -1),
-            new(MacArray, 90, "macaddr_array", -1, 'b', 'A', 0, MacAddr, 0, -1)
+            new(MacArray, 90, "macaddr_array", -1, 'b', 'A', 0, MacAddr, 0, -1),
+            new(MacArray8, 90, "macaddr8_array", -1, 'b', 'A', 0, MacAddr8, 0, -1)
         ];
         return await LoadCatalog(types);
     }
@@ -202,6 +203,16 @@ public sealed class NetworkValueTests
             Assert.Equal(inetArray, Assert.IsType<KingbaseInet?[]>(parameter.Value));
         }
         finally { collection.Clear(); }
+        var inferredCollection = new KingbaseParameterCollection();
+        inferredCollection.Add(new KingbaseParameter("i", inetArray));
+        inferredCollection.Add(new KingbaseParameter("m", new KingbaseMacAddress?[] { null, new("08:00:2b:01:02:03:04:05") }));
+        try
+        {
+            var inferred = PgParameterBindings.Create("SELECT :i, :m", inferredCollection, catalog, KingbaseCompatibilityMode.PostgreSql, true);
+            Assert.Equal(InetArray, inferred.Parameters[0].TypeOid);
+            Assert.Equal(MacArray8, inferred.Parameters[1].TypeOid);
+        }
+        finally { inferredCollection.Clear(); }
     }
 
     [Fact]

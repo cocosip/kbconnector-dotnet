@@ -109,16 +109,16 @@ internal sealed class PgParameterBindings
         }
         // byte[] is an Array but its codec is bytea, so only other one-dimensional arrays infer an element type.
         if (selected is null && p.Value is Array array && array is not byte[] && array.Rank == 1 && array.GetType().GetElementType() is { } element)
-            selected = LookupArray(element, catalog);
+            selected = LookupArray(element, catalog, array);
         if (selected is not null) return selected;
         if (p.Value is null or DBNull) throw new ArgumentException("SQL NULL requires an explicit parameter type.");
         var inferred = KingbaseParameterTypes.Infer(p.Value) ?? throw KingbaseParameterTypes.Unsupported();
         return Lookup(inferred, catalog);
     }
 
-    static PgTypeDescription LookupArray(Type element, PgTypeCatalog catalog)
+    static PgTypeDescription LookupArray(Type element, PgTypeCatalog catalog, Array? array = null)
     {
-        var elementType = KingbaseParameterTypes.InferElement(element) is { } inferred ? Lookup(inferred, catalog) : null;
+        var elementType = KingbaseParameterTypes.InferElement(element, array) is { } inferred ? Lookup(inferred, catalog) : null;
         if (elementType is null || !catalog.ByElement.TryGetValue(elementType.Oid, out var arrayType))
             throw KingbaseParameterTypes.Unsupported();
         return arrayType;
