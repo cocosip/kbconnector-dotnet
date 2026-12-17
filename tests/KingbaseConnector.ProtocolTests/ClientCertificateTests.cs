@@ -24,6 +24,12 @@ public sealed class ClientCertificateTests
             "Host=localhost;Database=app;Username=user;SSL Mode=VerifyFull;SSLCertificate=client.pfx;SSL Key Pass=secret");
         Assert.Equal("client.pfx", aliases.ClientCertificate);
         Assert.Equal("secret", aliases.ClientCertificatePassword);
+        var pem = new KingbaseConnectionStringBuilder(
+            "Host=localhost;Database=app;Username=user;SSL Mode=Require;Certificate=client.pem;SSL Key=client.key");
+        Assert.Equal("client.pem", pem.ClientCertificate);
+        Assert.Equal("client.key", pem.ClientKey);
+        Assert.Throws<ArgumentException>(() =>
+            new KingbaseConnectionStringBuilder("Host=localhost;Database=app;Username=user;SSL Mode=Require;SSL Key=client.key").Validate());
         Assert.Throws<ArgumentException>(() =>
             new KingbaseConnectionStringBuilder("Host=localhost;Database=app;Username=user;SSL Mode=Disable;Certificate=client.pfx").Validate());
         Assert.Throws<ArgumentException>(() =>
@@ -97,6 +103,52 @@ public sealed class ClientCertificateTests
         }
     }
 
+    [Fact]
+    public async Task MutualTlsHandshakePresentsSeparatePemCertificateAndKey()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var serverCertificate = ServerCertificate();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var (certPem, keyPem) = ClientPem();
+        var certPath = Path.Combine(Path.GetTempPath(), "kbconnector-client-" + Guid.NewGuid().ToString("N") + ".pem");
+        var keyPath = Path.Combine(Path.GetTempPath(), "kbconnector-client-" + Guid.NewGuid().ToString("N") + ".key");
+        await File.WriteAllTextAsync(certPath, certPem, guard.Token);
+        await File.WriteAllTextAsync(keyPath, keyPem, guard.Token);
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var peer = Task.Run(async () =>
+            {
+                using var accepted = await listener.AcceptTcpClientAsync(guard.Token);
+                using var network = accepted.GetStream();
+                var request = new byte[8];
+                await network.ReadExactlyAsync(request, guard.Token);
+                await network.WriteAsync(new byte[] { (byte)'S' }, guard.Token);
+                using var ssl = new SslStream(network, leaveInnerStreamOpen: true);
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = serverCertificate,
+                    ClientCertificateRequired = true,
+                    RemoteCertificateValidationCallback = (_, certificate, _, _) => certificate is not null
+                }, guard.Token);
+                Assert.NotNull(ssl.RemoteCertificate);
+                var bytes = new byte[3];
+                await ssl.ReadExactlyAsync(bytes, guard.Token);
+                Assert.Equal(new byte[] { 6, 7, 8 }, bytes);
+            }, guard.Token);
+            using var transport = await PgTransport.ConnectAsync("localhost", port, KingbaseSslMode.Require, guard.Token,
+                clientCertificate: certPath, clientKey: keyPath);
+            await transport.Stream.WriteAsync(new byte[] { 6, 7, 8 }, guard.Token);
+            await peer.WaitAsync(guard.Token);
+        }
+        finally
+        {
+            try { File.Delete(certPath); } catch { }
+            try { File.Delete(keyPath); } catch { }
+        }
+    }
+
     static byte[] ClientPfx(string password)
     {
         using var rsa = RSA.Create(2048);
@@ -104,6 +156,15 @@ public sealed class ClientCertificateTests
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
         using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
         return generated.Export(X509ContentType.Pfx, password);
+    }
+
+    static (string Cert, string Key) ClientPem()
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=kbconnector-pem-client", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        return (generated.ExportCertificatePem(), rsa.ExportPkcs8PrivateKeyPem());
     }
 
     static X509Certificate2 ServerCertificate()

@@ -26,6 +26,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["Root Certificate"] = "",
         ["Client Certificate"] = "",
         ["Client Certificate Password"] = "",
+        ["Client Key"] = "",
         ["Pooling"] = true,
         ["Minimum Pool Size"] = 0,
         ["Maximum Pool Size"] = 100,
@@ -93,6 +94,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     /// <summary>PKCS#12 file containing the client certificate and its private key for TLS.</summary>
     public string ClientCertificate { get => (string)this["Client Certificate"]; set => this["Client Certificate"] = value; }
     public string ClientCertificatePassword { get => (string)this["Client Certificate Password"]; set => this["Client Certificate Password"] = value; }
+    /// <summary>Optional PEM private-key file paired with a PEM Client Certificate; empty means the certificate file contains both.</summary>
+    public string ClientKey { get => (string)this["Client Key"]; set => this["Client Key"] = value; }
     public bool Pooling { get => (bool)this["Pooling"]; set => this["Pooling"] = value; }
     public int MinPoolSize { get => (int)this["Minimum Pool Size"]; set => this["Minimum Pool Size"] = value; }
     public int MaxPoolSize { get => (int)this["Maximum Pool Size"]; set => this["Maximum Pool Size"] = value; }
@@ -151,6 +154,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
             throw new ArgumentException("A client certificate requires TLS.");
         if (ClientCertificatePassword.Length != 0 && ClientCertificate.Length == 0)
             throw new ArgumentException("Client Certificate Password requires Client Certificate.");
+        if (ClientKey.Length != 0 && ClientCertificate.Length == 0)
+            throw new ArgumentException("Client Key requires Client Certificate.");
     }
 
     /// <summary>Returns a copy of explicitly assigned settings with Password removed.</summary>
@@ -305,6 +310,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         keywords["Certificate Password"] = "Client Certificate Password";
         keywords["SSL Certificate"] = "Client Certificate";
         keywords["SSLCertificate"] = "Client Certificate";
+        keywords["SSL Key"] = "Client Key";
+        keywords["SSLKey"] = "Client Key";
         keywords["SSL Password"] = "Client Certificate Password";
         keywords["SSL Key Pass"] = "Client Certificate Password";
         keywords["Compatibility Mode"] = "CompatibilityMode";

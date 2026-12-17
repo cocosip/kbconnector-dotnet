@@ -43,13 +43,13 @@ internal sealed class PgTransport : IDisposable
 
     internal static PgTransport Connect(string host, int port, KingbaseSslMode sslMode,
         CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false,
-        string clientCertificate = "", string clientCertificatePassword = "") =>
+        string clientCertificate = "", string clientCertificatePassword = "", string clientKey = "") =>
         ConnectAsync(host, port, sslMode, cancellationToken, rootCertificate, keepalive, clientCertificate,
-            clientCertificatePassword).GetAwaiter().GetResult();
+            clientCertificatePassword, clientKey).GetAwaiter().GetResult();
 
     internal static async Task<PgTransport> ConnectAsync(string host, int port, KingbaseSslMode sslMode,
         CancellationToken cancellationToken = default, string rootCertificate = "", bool keepalive = false,
-        string clientCertificate = "", string clientCertificatePassword = "")
+        string clientCertificate = "", string clientCertificatePassword = "", string clientKey = "")
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(host) || host.IndexOf('\0') >= 0)
@@ -63,6 +63,8 @@ internal sealed class PgTransport : IDisposable
             throw new ArgumentException("A client certificate requires TLS.");
         if (clientCertificatePassword.Length != 0 && clientCertificate.Length == 0)
             throw new ArgumentException("Client Certificate Password requires Client Certificate.");
+        if (clientKey.Length != 0 && clientCertificate.Length == 0)
+            throw new ArgumentException("Client Key requires Client Certificate.");
 
         if (IsUnixSocketHost(host))
         {
@@ -103,7 +105,7 @@ internal sealed class PgTransport : IDisposable
         {
             if (rootCertificate.Length != 0) certificateTrust = await PgCertificateTrust.LoadAsync(rootCertificate, cancellationToken).ConfigureAwait(false);
             if (clientCertificate.Length != 0)
-                clientCertificateValue = await LoadClientCertificateAsync(clientCertificate, clientCertificatePassword, cancellationToken).ConfigureAwait(false);
+                clientCertificateValue = await LoadClientCertificateAsync(clientCertificate, clientCertificatePassword, clientKey, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             using (cancellationToken.Register(() => Abort(client)))
             {
@@ -158,31 +160,48 @@ internal sealed class PgTransport : IDisposable
         }
     }
 
-    static async Task<X509Certificate2> LoadClientCertificateAsync(string path, string password, CancellationToken token)
+    static async Task<X509Certificate2> LoadClientCertificateAsync(string path, string password, string keyPath, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         X509Certificate2? certificate = null;
         try
         {
             if (path.IndexOf('\0') >= 0) throw new FormatException();
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
-                4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            if (file.Length <= 0 || file.Length > 1048576) throw new FormatException();
-            var data = new byte[(int)file.Length + 1];
-            var count = 0;
-            while (count < data.Length)
+            var data = await ReadBoundedAsync(path, token).ConfigureAwait(false);
+            try
             {
-                var read = await file.ReadAsync(data, count, data.Length - count, token).ConfigureAwait(false);
-                if (read == 0) break;
-                count += read;
+                if (data[0] == 0x30) certificate = LoadPkcs12(data, password);
+                else
+                {
+#if NET8_0_OR_GREATER
+                    var certText = new System.Text.UTF8Encoding(false, true).GetString(data);
+                    var keyData = keyPath.Length == 0 ? data : await ReadBoundedAsync(keyPath, token).ConfigureAwait(false);
+                    try
+                    {
+                        var keyText = new System.Text.UTF8Encoding(false, true).GetString(keyData);
+                        if (!certText.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal) ||
+                            !keyText.Contains("-----BEGIN", StringComparison.Ordinal)) throw new FormatException();
+                        var pemCertificate = certText.Contains("ENCRYPTED PRIVATE KEY", StringComparison.Ordinal) ||
+                            keyText.Contains("ENCRYPTED PRIVATE KEY", StringComparison.Ordinal)
+                            ? X509Certificate2.CreateFromEncryptedPem(certText, keyText, password)
+                            : X509Certificate2.CreateFromPem(certText, keyText);
+                        try
+                        {
+                            var pkcs12 = pemCertificate.Export(X509ContentType.Pfx, (string?)null);
+                            try { certificate = LoadPkcs12(pkcs12, ""); }
+                            finally { Array.Clear(pkcs12, 0, pkcs12.Length); }
+                        }
+                        finally { pemCertificate.Dispose(); }
+                    }
+                    finally { Array.Clear(keyData, 0, keyData.Length); }
+#else
+                    throw new FormatException();
+#endif
+                }
+                if (!certificate.HasPrivateKey) throw new FormatException();
+                return certificate;
             }
-            token.ThrowIfCancellationRequested();
-            if (count == 0 || count == data.Length) throw new FormatException();
-            Array.Resize(ref data, count);
-            certificate = LoadPkcs12(data, password);
-            Array.Clear(data, 0, data.Length);
-            if (!certificate.HasPrivateKey) throw new FormatException();
-            return certificate;
+            finally { Array.Clear(data, 0, data.Length); }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { certificate?.Dispose(); throw; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or
@@ -193,6 +212,26 @@ internal sealed class PgTransport : IDisposable
             throw new AuthenticationException("The configured client certificate file is invalid or unavailable.");
         }
         catch { certificate?.Dispose(); throw; }
+    }
+
+    static async Task<byte[]> ReadBoundedAsync(string path, CancellationToken token)
+    {
+        if (path.IndexOf('\0') >= 0) throw new FormatException();
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+            4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (file.Length <= 0 || file.Length > 1048576) throw new FormatException();
+        var data = new byte[(int)file.Length + 1];
+        var count = 0;
+        while (count < data.Length)
+        {
+            var read = await file.ReadAsync(data, count, data.Length - count, token).ConfigureAwait(false);
+            if (read == 0) break;
+            count += read;
+        }
+        token.ThrowIfCancellationRequested();
+        if (count == 0 || count == data.Length) throw new FormatException();
+        Array.Resize(ref data, count);
+        return data;
     }
 
     static X509Certificate2 LoadPkcs12(byte[] data, string password)
