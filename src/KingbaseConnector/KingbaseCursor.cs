@@ -1,10 +1,11 @@
+using System.Data;
 using KingbaseConnector.Protocol;
 
 namespace KingbaseConnector;
 
 /// <summary>
-/// A refcursor resource bound to the connection session and transaction that produced it. Fetching is buffered;
-/// closing the parent reader is required before a cursor on the same connection can fetch.
+/// A refcursor resource bound to the connection session and transaction that produced it. FetchAsync buffers rows;
+/// FetchStreamingAsync uses sequential network reads. Closing the parent reader is required before fetching on the same connection.
 /// </summary>
 public sealed class KingbaseCursor
 {
@@ -35,10 +36,17 @@ public sealed class KingbaseCursor
     {
         if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
         if (!IsValid) throw new InvalidOperationException("The Kingbase refcursor is no longer valid on this connection.");
-        var sql = (count == 0 ? "FETCH FORWARD ALL" : "FETCH FORWARD " + count.ToString(System.Globalization.CultureInfo.InvariantCulture)) +
-            " FROM \"" + Name.Replace("\"", "\"\"") + "\"";
-        using var command = new KingbaseCommand(sql, _connection);
+        using var command = new KingbaseCommand(FetchSql(count), _connection);
         return await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Fetches forward rows into a sequential-access reader; zero fetches all remaining rows.</summary>
+    public async Task<KingbaseDataReader> FetchStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
+    {
+        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
+        if (!IsValid) throw new InvalidOperationException("The Kingbase refcursor is no longer valid on this connection.");
+        using var command = new KingbaseCommand(FetchSql(count), _connection);
+        return await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Closes the server cursor when it is still valid; an already invalid cursor is a no-op.</summary>
@@ -52,4 +60,8 @@ public sealed class KingbaseCursor
     }
 
     public override string ToString() => Name;
+
+    string FetchSql(int count) =>
+        (count == 0 ? "FETCH FORWARD ALL" : "FETCH FORWARD " + count.ToString(System.Globalization.CultureInfo.InvariantCulture)) +
+        " FROM \"" + Name.Replace("\"", "\"\"") + "\"";
 }
