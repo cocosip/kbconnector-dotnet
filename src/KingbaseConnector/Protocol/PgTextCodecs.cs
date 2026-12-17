@@ -36,6 +36,7 @@ internal sealed class PgTextCodecs
             if (text.IndexOf('\0') >= 0) throw InvalidText();
             try { _ = PgBinary.Utf8.GetByteCount(text); } catch (EncoderFallbackException) { throw InvalidText(); }
             if (name == "char") ValidateInternalChar(text);
+            ValidateDeclaredLabels(oid, text);
             return name == "bytea" ? DecodeBytes(text) : text;
         }
         return provider ? DecodeProviderSpecific(oid, text, dateStyle, intervalStyle) : Decode(oid, text, dateStyle, intervalStyle);
@@ -83,6 +84,7 @@ internal sealed class PgTextCodecs
         var (name, _) = Resolve(oid);
         if (text is null) return DBNull.Value;
         ValidateText(text);
+        ValidateDeclaredLabels(oid, text);
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Decode(name, text, dateStyle, provider: false);
         switch (name)
         {
@@ -160,6 +162,8 @@ internal sealed class PgTextCodecs
     {
         var (name, clrType) = Resolve(oid);
         if (value is null || value is DBNull) return null;
+        if (value is string label && _catalog.ByOid.TryGetValue(oid, out var declared) && declared.Kind is 'e' or 's')
+            ValidateDeclaredLabels(declared, label);
         if (name == "array") return EncodeArray(oid, value);
         if (name == "record")
         {
@@ -501,7 +505,25 @@ internal sealed class PgTextCodecs
         }
     }
 
-    static string?[] SplitArray(string text)
+    void ValidateDeclaredLabels(uint oid, string text)
+    {
+        if (_catalog.ByOid.TryGetValue(oid, out var type) && type.Kind is 'e' or 's') ValidateDeclaredLabels(type, text);
+    }
+
+    static void ValidateDeclaredLabels(PgTypeDescription type, string text)
+    {
+        if (type.EnumLabels is not { } labels) return;
+        if (type.Kind == 's')
+        {
+            if (text.Length == 0) return;
+            foreach (var label in text.Split(','))
+                if (Array.IndexOf(labels, label) < 0) throw InvalidText();
+            return;
+        }
+        if (Array.IndexOf(labels, text) < 0) throw InvalidText();
+    }
+
+    internal static string?[] SplitArray(string text)
     {
         if (text.Length < 2 || text[0] != '{' || text[text.Length - 1] != '}') throw InvalidText();
         if (text.Length == 2) return [];

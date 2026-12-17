@@ -5,12 +5,13 @@ namespace KingbaseConnector.Protocol;
 
 internal sealed class PgTypeDescription(uint oid, uint namespaceOid, string name, short size, char kind,
     char category, uint baseTypeOid, uint elementTypeOid, uint arrayTypeOid, int typeModifier,
-    string namespaceName = "pg_catalog", string? codecName = null)
+    string namespaceName = "pg_catalog", string? codecName = null, string[]? enumLabels = null)
 {
     internal uint Oid { get; } = oid;
     internal uint NamespaceOid { get; } = namespaceOid;
     internal string Namespace { get; } = namespaceName;
     internal string CodecName { get; } = codecName ?? name;
+    internal string[]? EnumLabels { get; } = enumLabels;
     internal string Name { get; } = name;
     internal short Size { get; } = size;
     internal char Kind { get; } = kind;
@@ -32,6 +33,8 @@ internal sealed class PgTypeCatalog
     internal const int DynamicCapacity = 8192;
     static readonly string Sql = "SELECT t.oid, t.typnamespace, n.nspname, t.typname, t.typlen, t.typtype, " +
         "t.typcategory, t.typisdefined, t.typbasetype, t.typelem, t.typarray, t.typtypmod " +
+        ",(SELECT pg_catalog.array_agg(e.enumlabel ORDER BY e.enumsortorder)::pg_catalog.text " +
+        "FROM pg_catalog.pg_enum e WHERE e.enumtypid OPERATOR(pg_catalog.=) t.oid) " +
         "FROM sys_catalog.sys_type AS t JOIN sys_catalog.sys_namespace AS n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace " +
         "WHERE t.typisdefined AND ((n.nspname OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.name AND (" +
         string.Join(" OR ", Names.Select(name => "pg_catalog.nameeq(t.typname,'" + name + "'::pg_catalog.name)")) +
@@ -73,16 +76,17 @@ internal sealed class PgTypeCatalog
             CheckMode(session, identity);
             var results = await session.ExecuteAsync(Sql, cancellationToken, Names.Length + DynamicCapacity).ConfigureAwait(false);
             if (session.TransactionStatus != PgTransactionStatus.Idle || results.Count != 1 ||
-                results[0].Columns.Count != 12 || results[0].Rows.Count > Names.Length + DynamicCapacity)
+                results[0].Columns.Count is not (12 or 13) || results[0].Rows.Count > Names.Length + DynamicCapacity)
                 throw InvalidCatalog();
             CheckMode(session, identity);
+            var hasLabels = results[0].Columns.Count == 13;
             var byOid = new Dictionary<uint, PgTypeDescription>();
             var byName = new Dictionary<string, PgTypeDescription>(StringComparer.Ordinal);
             uint? namespaceOid = null;
             var seenOids = new HashSet<uint>(); var seenNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in results[0].Rows)
             {
-                if (row.Count != 12) throw InvalidCatalog();
+                if (row.Count != (hasLabels ? 13 : 12)) throw InvalidCatalog();
                 // A same-named type outside pg_catalog is a user type, not the built-in one it resembles.
                 var fixedName = Names.Contains(row[3], StringComparer.Ordinal) && row[2] == "pg_catalog";
                 if (!fixedName && row[5] is not ("e" or "s" or "b" or "d" or "c" or "r" or "m")) throw InvalidCatalog();
@@ -106,6 +110,14 @@ internal sealed class PgTypeCatalog
                     if (type.Name == "tinyint") type = ReadType(row, "pg_catalog", "sbyte");
                 }
                 if (fixedName && type.Name is "bit" or "varbit" && (type.Kind != 'b' || type.Category != 'V' || type.Size != -1 || type.BaseTypeOid != 0 || type.ElementTypeOid != 0)) continue;
+                if (hasLabels && type.Kind is 'e' or 's' && row[12] is { } labelText)
+                {
+                    var labels = PgTextCodecs.SplitArray(labelText);
+                    if (labels.Any(label => label is null)) throw InvalidCatalog();
+                    type = new PgTypeDescription(type.Oid, type.NamespaceOid, type.Name, type.Size, type.Kind, type.Category,
+                        type.BaseTypeOid, type.ElementTypeOid, type.ArrayTypeOid, type.TypeModifier, type.Namespace, type.CodecName,
+                        labels.Select(label => label!).ToArray());
+                }
                 byOid.Add(type.Oid, type);
                 // A dotted name collision between distinct types keeps the first entry; both stay readable by OID.
                 if (!byName.ContainsKey(name)) byName.Add(name, type);

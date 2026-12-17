@@ -63,6 +63,34 @@ public sealed class EnumAndSetTypeTests
         Assert.Throws<InvalidCastException>(() => codecs.Encode(Oid(name), 1));
     }
 
+    [Fact]
+    public async Task OrderedEnumAndSetLabelsValidateTextWhenCatalogProvidesThem()
+    {
+        var catalog = await LoadWithLabels(new Dictionary<string, string?>
+        {
+            ["public_mood"] = "{sad,ok,\"very happy, indeed\",\"\"}",
+            ["sql_mode_set"] = "{STRICT_TRANS_TABLES,NO_ZERO_DATE}"
+        });
+        var mood = catalog.ByName["public.public_mood"];
+        var set = catalog.ByName["information_schema.sql_mode_set"];
+        Assert.Equal(new[] { "sad", "ok", "very happy, indeed", "" }, mood.EnumLabels);
+        Assert.Equal(new[] { "STRICT_TRANS_TABLES", "NO_ZERO_DATE" }, set.EnumLabels);
+        var codecs = new PgTextCodecs(catalog);
+        Assert.Equal("ok", codecs.Encode(mood.Oid, "ok"));
+        Assert.Equal("", codecs.Encode(mood.Oid, ""));
+        Assert.Equal("ok", codecs.Decode(mood.Oid, "ok"));
+        Assert.Equal("", codecs.DecodeStreaming(mood.Oid, "", null, null, false));
+        Assert.Throws<FormatException>(() => codecs.Encode(mood.Oid, "NOT_A_LABEL"));
+        Assert.Throws<FormatException>(() => codecs.Decode(mood.Oid, "NOT_A_LABEL"));
+        Assert.Throws<FormatException>(() => codecs.DecodeStreaming(mood.Oid, "NOT_A_LABEL", null, null, false));
+        Assert.Equal("", codecs.Encode(set.Oid, ""));
+        Assert.Equal("NO_ZERO_DATE,STRICT_TRANS_TABLES", codecs.Encode(set.Oid, "NO_ZERO_DATE,STRICT_TRANS_TABLES"));
+        Assert.Equal("STRICT_TRANS_TABLES,NO_ZERO_DATE", codecs.Decode(set.Oid, "STRICT_TRANS_TABLES,NO_ZERO_DATE"));
+        Assert.Throws<FormatException>(() => codecs.Encode(set.Oid, "STRICT_TRANS_TABLES,BOGUS"));
+        Assert.Throws<FormatException>(() => codecs.Decode(set.Oid, "BOGUS"));
+        Assert.Null(codecs.Encode(mood.Oid, null));
+    }
+
     [Theory]
     [InlineData("routine_type_enum", 'N', 0, 0)]
     [InlineData("routine_type_enum", 'E', 23, 0)]
@@ -189,6 +217,19 @@ public sealed class EnumAndSetTypeTests
         return await PgTypeCatalog.LoadAsync(session, Identity());
     }
 
+    static async Task<PgTypeCatalog> LoadWithLabels(IReadOnlyDictionary<string, string?> labels)
+    {
+        var response = Join(Description(13), Join(Types.Select(type => Row([
+            type.Oid.ToString(CultureInfo.InvariantCulture), type.NamespaceOid.ToString(CultureInfo.InvariantCulture),
+            type.Namespace, type.Name, type.Size.ToString(CultureInfo.InvariantCulture), type.Kind.ToString(), type.Category.ToString(),
+            "t", type.BaseTypeOid.ToString(CultureInfo.InvariantCulture), type.ElementTypeOid.ToString(CultureInfo.InvariantCulture),
+            type.ArrayTypeOid.ToString(CultureInfo.InvariantCulture), type.TypeModifier.ToString(CultureInfo.InvariantCulture),
+            labels.TryGetValue(type.Name, out var value) ? value : null])).ToArray()), Complete(), Ready());
+        using var session = new PgQuerySession(new PgWire(new QueryStream(response)),
+            new PgStartupResult(new Dictionary<string, string> { ["client_encoding"] = "UTF8" }, new PgBackendKey(1, 2)));
+        return await PgTypeCatalog.LoadAsync(session, Identity());
+    }
+
     static PgIdentityResult Identity()
     {
         Assert.True(KingbaseProductVersion.TryParse("KingbaseES V009R001C001B0001", out var version));
@@ -196,5 +237,4 @@ public sealed class EnumAndSetTypeTests
             KingbaseCompatibilityMode.PostgreSql, null, null);
     }
 }
-
 

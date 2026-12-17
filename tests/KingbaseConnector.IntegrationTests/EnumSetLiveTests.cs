@@ -66,8 +66,7 @@ public sealed class EnumSetLiveTests
             command.Parameters[0].Value = "PRI";
             Assert.Equal("PRI", await command.ExecuteScalarAsync(token));
             command.Parameters[0].Value = "NOT_A_KEY";
-            var error = await Assert.ThrowsAsync<KingbaseException>(() => command.ExecuteScalarAsync(token));
-            Assert.Equal("22P02", error.SqlState);
+            await Assert.ThrowsAsync<FormatException>(() => command.ExecuteScalarAsync(token));
         }
         using (var command = new KingbaseCommand(
             "SELECT NULL::information_schema.column_key_enum AS missing, NULL::information_schema.sql_mode_set AS modes", connection))
@@ -94,10 +93,9 @@ public sealed class EnumSetLiveTests
             command.Parameters.Add(parameter);
             await command.PrepareAsync(token);
             Assert.IsType<string>(await command.ExecuteScalarAsync(token));
-            // The server owns the label vocabulary: an unknown label fails as a data exception, not client-side.
+            // The loaded catalog labels reject an unknown label before the bind reaches the server.
             parameter.Value = "NOT_A_LABEL";
-            var error = await Assert.ThrowsAsync<KingbaseException>(() => command.ExecuteScalarAsync(token));
-            Assert.Equal("22P02", error.SqlState);
+            await Assert.ThrowsAsync<FormatException>(() => command.ExecuteScalarAsync(token));
             parameter.Value = "PROCEDURE";
             using (var reader = await command.ExecuteReaderAsync(token))
                 while (reader.Read()) Assert.IsType<string>(reader.GetValue(0));
