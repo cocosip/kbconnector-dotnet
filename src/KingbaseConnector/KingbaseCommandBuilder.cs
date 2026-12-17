@@ -202,11 +202,16 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
             .OrderBy(row => Convert.ToInt32(row["ORDINAL_POSITION"], CultureInfo.InvariantCulture))
             .Where(row => row["PARAMETER_MODE"] as string is not ("OUT" or "TABLE"))
             .ToArray();
-        if (callArguments.Length != argumentTypes.Length) return false;
-        for (var index = 0; index < callArguments.Length; index++)
+        if (argumentTypes.Length > callArguments.Length) return false;
+        for (var index = 0; index < argumentTypes.Length; index++)
             if (!TypeNameMatches(callArguments[index]["UDT_NAME"] as string, argumentTypes[index])) return false;
+        for (var index = argumentTypes.Length; index < callArguments.Length; index++)
+            if (!HasParameterDefault(callArguments[index])) return false;
         return true;
     }
+
+    static bool HasParameterDefault(DataRow row) =>
+        row.Table.Columns.Contains("PARAMETER_DEFAULT") && row["PARAMETER_DEFAULT"] is string { Length: > 0 };
 
     static bool TypeNameMatches(string? actual, string expected) =>
         actual is not null && NormalizeTypeName(actual) == NormalizeTypeName(expected);

@@ -12,11 +12,12 @@ public sealed class DeriveParametersTests
         table.Columns.Add("PARAMETER_NAME", typeof(string));
         table.Columns.Add("PARAMETER_MODE", typeof(string));
         table.Columns.Add("UDT_NAME", typeof(string));
+        table.Columns.Add("PARAMETER_DEFAULT", typeof(string));
         return table;
     }
 
-    static void Add(DataTable table, int ordinal, string? name, string mode, string? udt) =>
-        table.Rows.Add(ordinal, name, mode, udt);
+    static void Add(DataTable table, int ordinal, string? name, string mode, string? udt, string? defaultValue = null) =>
+        table.Rows.Add(ordinal, name, mode, udt, defaultValue);
 
     static DataTable Functions(params string[] specifics)
     {
@@ -118,5 +119,52 @@ public sealed class DeriveParametersTests
         Assert.Null(missingSpecific);
         Assert.Throws<InvalidOperationException>(() =>
             KingbaseCommandBuilder.FindMatchingOverload(functions, ["int4", "text"], name => parameters[name], out _));
+    }
+
+    [Fact]
+    public void TrailingDefaultedArgumentsMayBeOmittedButRequiredArgumentsMayNot()
+    {
+        var table = Table();
+        Add(table, 1, "required", "IN", "int4");
+        Add(table, 2, "optional", "IN", "text", "'fallback'::text");
+        Add(table, 3, "out", "OUT", "int4");
+        var functions = Functions("f_defaults");
+        var parameters = new Dictionary<string, DataTable> { ["f_defaults"] = table };
+
+        var one = KingbaseCommandBuilder.FindMatchingOverload(functions, ["integer"], name => parameters[name], out var oneSpecific);
+        Assert.Same(table, one);
+        Assert.Equal("f_defaults", oneSpecific);
+        var two = KingbaseCommandBuilder.FindMatchingOverload(functions, ["int4", "text"], name => parameters[name], out var twoSpecific);
+        Assert.Same(table, two);
+        Assert.Equal("f_defaults", twoSpecific);
+        Assert.Null(KingbaseCommandBuilder.FindMatchingOverload(functions, [], name => parameters[name], out _));
+        Assert.Null(KingbaseCommandBuilder.FindMatchingOverload(functions, ["int4", "int4"], name => parameters[name], out _));
+        Assert.Null(KingbaseCommandBuilder.FindMatchingOverload(functions,
+            ["int4", "text", "int4"], name => parameters[name], out _));
+
+        var allDefaulted = Table();
+        Add(allDefaulted, 1, "optional", "IN", "int4", "42");
+        Assert.Same(allDefaulted, KingbaseCommandBuilder.FindMatchingOverload(Functions("f_zero"),
+            [], _ => allDefaulted, out var zeroSpecific));
+        Assert.Equal("f_zero", zeroSpecific);
+    }
+
+    [Fact]
+    public void MissingDefaultMetadataDoesNotAllowOmissionAndDefaultedOverloadsStayAmbiguous()
+    {
+        var noDefault = Table();
+        Add(noDefault, 1, "first", "IN", "int4");
+        Add(noDefault, 2, "second", "IN", "int4");
+        Assert.Null(KingbaseCommandBuilder.FindMatchingOverload(Functions("f_required"), ["int4"],
+            _ => noDefault, out _));
+
+        var exact = Table();
+        Add(exact, 1, "value", "IN", "int4");
+        var defaulted = Table();
+        Add(defaulted, 1, "value", "IN", "int4");
+        Add(defaulted, 2, "extra", "IN", "int4", "0");
+        var overloads = Functions("f_exact", "f_defaulted");
+        Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.FindMatchingOverload(overloads, ["int4"],
+            name => name == "f_exact" ? exact : defaulted, out _));
     }
 }
