@@ -80,8 +80,7 @@ internal static class PgBinaryCopyCodec
         KingbaseDbType.MySqlTime => ("sys.time", "mysql_time"),
         KingbaseDbType.MySqlYear => ("sys.year", "mysql_year"),
         KingbaseDbType.Int128 => ("pg_catalog.int16", "int16"),
-        KingbaseDbType.MySqlTimestamp => throw new NotSupportedException(
-            "Binary COPY cannot carry mysql_timestamp: its binary field is a UTC instant while the text value is the session calendar."),
+        KingbaseDbType.MySqlTimestamp => ("sys.timestamp", "mysql_timestamp"),
         _ => throw new NotSupportedException("This type has no implemented binary COPY codec.")
     };
 

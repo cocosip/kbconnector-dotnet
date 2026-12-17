@@ -9,7 +9,7 @@ internal static class PgBinaryCopyTemporal
 
     internal static bool Supports(string name) => name is "date" or "time" or "timetz" or "timestamp" or "timestamptz" or "interval" or
         "oracle_date" or "sqlserver_date" or "sqlserver_datetime" or "sqlserver_datetime2" or "sqlserver_smalldatetime" or
-        "sqlserver_time" or "mysql_date" or "mysql_datetime" or "mysql_time" or "mysql_year";
+        "sqlserver_time" or "mysql_date" or "mysql_datetime" or "mysql_timestamp" or "mysql_time" or "mysql_year";
     // The native calendar types share the PG epoch: 2000-01-01 for days and microseconds. SQL Server TIME carries 100 ns
     // ticks below one day, MySQL TIME carries signed microseconds as a duration, and YEAR is a native int4 domain.
 
@@ -36,7 +36,8 @@ internal static class PgBinaryCopyTemporal
                 PgBinary.WriteInt32(bytes, 8, -(int)(timeTz.Offset.Ticks / TimeSpan.TicksPerSecond)); break;
             case "timestamp":
                 WriteInt64(bytes, 0, Timestamp(value is KingbaseTimestamp timestamp ? timestamp : value is DateTime clrTimestamp ? KingbaseTimestamp.FromDateTime(clrTimestamp) : throw WrongInput())); break;
-            case "timestamptz":
+            case "timestamptz" or "mysql_timestamp":
+                // Both binary fields carry an explicit UTC instant; mysql_timestamp's text form is session wall-clock.
                 var instant = value switch { KingbaseTimestampTz exact => exact, DateTime clr => KingbaseTimestampTz.FromDateTime(clr),
                     DateTimeOffset offset => KingbaseTimestampTz.FromDateTimeOffset(offset), _ => throw WrongInput() };
                 WriteInt64(bytes, 0, Timestamp(instant.UtcValue)); break;
@@ -84,7 +85,7 @@ internal static class PgBinaryCopyTemporal
                 if (secondsWest is <= -57600 or >= 57600) throw Invalid();
                 return new KingbaseTimeTz(ReadTime(bytes), TimeSpan.FromTicks(-(long)secondsWest * TimeSpan.TicksPerSecond));
             case "timestamp": return ReadTimestamp(bytes);
-            case "timestamptz": return new KingbaseTimestampTz(ReadTimestamp(bytes));
+            case "timestamptz" or "mysql_timestamp": return new KingbaseTimestampTz(ReadTimestamp(bytes));
             case "interval": return new KingbaseInterval(PgBinary.ReadInt32(bytes, 12), PgBinary.ReadInt32(bytes, 8), ReadInt64(bytes));
             case "oracle_date":
                 var oracle = ReadTimestamp(bytes);

@@ -1,4 +1,3 @@
-using System.Data;
 using System.Numerics;
 using KingbaseConnector.Protocol;
 
@@ -140,18 +139,31 @@ public sealed class NativeTemporalCopyLiveTests
         Assert.Null(await export.ReadRowAsync(token));
     });
 
-    // mysql_timestamp keeps a UTC-instant binary field, so its selector refuses to claim the text contract.
+    // mysql_timestamp's binary field is an explicit UTC instant; its text form remains the session calendar.
     [LiveTheory(true)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
-    public Task MySqlTimestampSelectorIsRefusedBeforeTheCopyStarts(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    public Task MySqlTimestampRoundTripsThroughBinaryCopyAsUtcInstant(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
     {
         await using var connection = await Open(settings, token);
-        var error = await Assert.ThrowsAsync<NotSupportedException>(() => connection.BeginBinaryImportAsync(
-            "COPY kb_absent(a) FROM STDIN (FORMAT binary)", [KingbaseDbType.MySqlTimestamp], token));
-        Assert.Contains("UTC instant", error.Message, StringComparison.Ordinal);
-        Assert.Equal(ConnectionState.Open, connection.State);
-        await Assert.ThrowsAsync<NotSupportedException>(() => connection.BeginBinaryExportAsync(
-            "COPY (SELECT 1) TO STDOUT (FORMAT binary)", [KingbaseDbType.MySqlTimestamp], token));
+        await Execute(connection, "CREATE TEMPORARY TABLE kb_mysql_timestamp(ts sys.timestamp(6))", token);
+        KingbaseDbType[] selectors = [KingbaseDbType.MySqlTimestamp];
+        var instant = KingbaseTimestampTz.Parse("2024-05-06 07:08:09.123456+00");
+        await using (var import = await connection.BeginBinaryImportAsync(
+            "COPY kb_mysql_timestamp(ts) FROM STDIN (FORMAT binary)", selectors, token))
+        {
+            await import.WriteRowAsync([instant], token);
+            await import.WriteRowAsync([null], token);
+            Assert.Equal(2UL, await import.CompleteAsync(token));
+        }
+        await using var export = await connection.BeginBinaryExportAsync(
+            "COPY (SELECT ts FROM kb_mysql_timestamp) TO STDOUT (FORMAT binary)", selectors, token);
+        var row = await export.ReadRowAsync(token);
+        Assert.NotNull(row);
+        Assert.Equal(instant, Assert.IsType<KingbaseTimestampTz>(row![0]));
+        var empty = await export.ReadRowAsync(token);
+        Assert.NotNull(empty);
+        Assert.Equal(DBNull.Value, Assert.Single(empty!));
+        Assert.Null(await export.ReadRowAsync(token));
     });
 
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)

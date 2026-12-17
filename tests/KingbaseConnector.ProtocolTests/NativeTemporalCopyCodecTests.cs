@@ -130,6 +130,31 @@ public sealed class NativeTemporalCopyCodecTests
     }
 
     [Fact]
+    public void MySqlTimestampBinaryCopyCarriesAnExplicitUtcInstant()
+    {
+        var expected = Convert.FromHexString("0002BAC280198840");
+        var utc = new DateTimeOffset(2024, 5, 6, 7, 8, 9, TimeSpan.Zero);
+        Assert.Equal(expected, PgBinaryCopyCodec.Encode("mysql_timestamp", utc, expected.Length)!);
+        Assert.Equal(expected, PgBinaryCopyCodec.Encode("mysql_timestamp",
+            new DateTimeOffset(2024, 5, 6, 12, 38, 9, TimeSpan.FromMinutes(330)), expected.Length)!);
+        Assert.Equal(expected, PgBinaryCopyCodec.Encode("mysql_timestamp",
+            new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc), expected.Length)!);
+        Assert.Equal(expected, PgBinaryCopyCodec.Encode("mysql_timestamp",
+            KingbaseTimestampTz.Parse("2024-05-06 07:08:09+00"), expected.Length)!);
+        var decoded = Assert.IsType<KingbaseTimestampTz>(PgBinaryCopyCodec.Decode("mysql_timestamp", expected));
+        Assert.Equal(KingbaseTimestampTz.Parse("2024-05-06 07:08:09+00"), decoded);
+        Assert.Equal(TimeSpan.Zero, decoded.ToDateTimeOffset().Offset);
+
+        Assert.Throws<InvalidCastException>(() => PgBinaryCopyCodec.Encode("mysql_timestamp",
+            new DateTime(2024, 5, 6, 7, 8, 9), expected.Length));
+        Assert.Throws<InvalidCastException>(() => PgBinaryCopyCodec.Encode("mysql_timestamp",
+            KingbaseMySqlDateTime.Parse("2024-05-06 07:08:09"), expected.Length));
+        Assert.Throws<ArgumentException>(() => PgBinaryCopyCodec.Encode("mysql_timestamp", utc, expected.Length - 1));
+        Assert.Throws<IOException>(() => PgBinaryCopyCodec.Decode("mysql_timestamp", new byte[4]));
+        Assert.Throws<IOException>(() => PgBinaryCopyCodec.Decode("mysql_timestamp", Convert.FromHexString("7FFFFFFFFFFFFFFE")));
+    }
+
+    [Fact]
     public async Task NativeTemporalSelectorsResolveThroughTheirOwnCatalogIdentities()
     {
         var sqlServer = await NativeTemporalTests.Load(KingbaseCompatibilityMode.SqlServer);
@@ -145,11 +170,10 @@ public sealed class NativeTemporalCopyCodecTests
         var mySql = await NativeTemporalTests.Load(KingbaseCompatibilityMode.MySql);
         Assert.Equal(["mysql_date"], PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.MySqlDate]));
         Assert.Equal(["mysql_datetime"], PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.MySqlDateTime]));
+        Assert.Equal(["mysql_timestamp"], PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.MySqlTimestamp]));
         Assert.Equal(["mysql_time"], PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.MySqlTime]));
         Assert.Equal(["mysql_year"], PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.MySqlYear]));
         Assert.Throws<NotSupportedException>(() => PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.SqlServerDate]));
-        var timestamp = Assert.Throws<NotSupportedException>(() => PgBinaryCopyCodec.Resolve(mySql, [KingbaseDbType.MySqlTimestamp]));
-        Assert.Contains("UTC instant", timestamp.Message, StringComparison.Ordinal);
 
         var oracle = await NativeTemporalTests.Load(KingbaseCompatibilityMode.Oracle);
         Assert.Equal(["oracle_date"], PgBinaryCopyCodec.Resolve(oracle, [KingbaseDbType.OracleDate]));
