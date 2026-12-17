@@ -286,6 +286,39 @@ internal static class PgMySqlBinary
     static bool IsUnsigned(PgMySqlColumn column) => (column.Flags & PgMySqlTypeMap.UnsignedFlag) != 0;
     static byte[] Ascii(PgMySqlColumn column, string text) => Encoding.ASCII.GetBytes(text);
 
+    internal static string DecodeNumericText(PgMySqlColumn column, byte[] raw)
+    {
+        var offset = 0;
+        switch (column.TypeCode)
+        {
+            case 0x01: return (IsUnsigned(column) ? ReadByte(raw, ref offset).ToString(CultureInfo.InvariantCulture)
+                : unchecked((sbyte)ReadByte(raw, ref offset)).ToString(CultureInfo.InvariantCulture));
+            case 0x02: return (IsUnsigned(column) ? ReadUInt16(raw, ref offset).ToString(CultureInfo.InvariantCulture)
+                : unchecked((short)ReadUInt16(raw, ref offset)).ToString(CultureInfo.InvariantCulture));
+            case 0x0D: return ReadUInt16(raw, ref offset).ToString(CultureInfo.InvariantCulture);
+            case 0x03:
+            case 0x09: return (IsUnsigned(column) ? ReadUInt32(raw, ref offset).ToString(CultureInfo.InvariantCulture)
+                : unchecked((int)ReadUInt32(raw, ref offset)).ToString(CultureInfo.InvariantCulture));
+            case 0x08: return (IsUnsigned(column) ? ReadUInt64(raw, ref offset).ToString(CultureInfo.InvariantCulture)
+                : unchecked((long)ReadUInt64(raw, ref offset)).ToString(CultureInfo.InvariantCulture));
+            case 0x04:
+                Require(raw, 0, 4);
+                return BitConverter.ToSingle(raw, 0).ToString("R", CultureInfo.InvariantCulture);
+            case 0x05:
+                Require(raw, 0, 8);
+                return BitConverter.ToDouble(raw, 0).ToString("R", CultureInfo.InvariantCulture);
+            default: throw new IOException("Unsupported fixed-width MySQL binary column type.");
+        }
+    }
+
+    internal static string DecodeTemporalText(byte type, byte[] encoded)
+    {
+        var offset = 0;
+        var text = type is 0x0B or 0x13 ? ReadTime(encoded, ref offset) : ReadDateTime(type, encoded, ref offset);
+        if (offset != encoded.Length) throw new IOException("Trailing MySQL binary temporal bytes.");
+        return text;
+    }
+
     static byte ReadByte(byte[] packet, ref int offset)
     { Require(packet, offset, 1); return packet[offset++]; }
 

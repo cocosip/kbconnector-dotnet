@@ -90,21 +90,24 @@ internal sealed class PgMySqlStreamShape
     internal IReadOnlyList<string?> ConvertRow(IReadOnlyList<byte[]?> raw)
     {
         var row = new string?[Definitions.Length];
-        for (var column = 0; column < row.Length; column++)
-        {
-            var value = PgMySqlValueConverter.Convert(Definitions[column], raw[column]);
-            if (value is null) continue;
-            var type = _types[column];
-            var converted = type.Name switch
-            {
-                "int2" => (object)System.Convert.ToInt16(value, CultureInfo.InvariantCulture),
-                "int4" => System.Convert.ToInt32(value, CultureInfo.InvariantCulture),
-                "int8" => System.Convert.ToInt64(value, CultureInfo.InvariantCulture),
-                "numeric" => value is ulong unsigned ? (decimal)unsigned : System.Convert.ToDecimal(value, CultureInfo.InvariantCulture),
-                _ => value
-            };
-            row[column] = _codecs.Encode(type.Oid, converted);
-        }
+        for (var column = 0; column < row.Length; column++) row[column] = ConvertScalar(column, raw[column]);
         return row;
+    }
+
+    internal string? ConvertScalar(int column, byte[]? raw)
+    {
+        if (raw is null) return null;
+        var value = PgMySqlValueConverter.Convert(Definitions[column], raw);
+        if (value is null) return null;
+        var type = _types[column];
+        var converted = type.Name switch
+        {
+            "int2" => (object)System.Convert.ToInt16(value, CultureInfo.InvariantCulture),
+            "int4" => System.Convert.ToInt32(value, CultureInfo.InvariantCulture),
+            "int8" => System.Convert.ToInt64(value, CultureInfo.InvariantCulture),
+            "numeric" => value is ulong unsigned ? (decimal)unsigned : System.Convert.ToDecimal(value, CultureInfo.InvariantCulture),
+            _ => value
+        };
+        return _codecs.Encode(type.Oid, converted);
     }
 }

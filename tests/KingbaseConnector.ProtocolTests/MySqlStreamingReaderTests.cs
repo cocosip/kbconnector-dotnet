@@ -82,6 +82,11 @@ public sealed class MySqlStreamingReaderTests
         var header = new byte[] { (byte)payload.Length, (byte)(payload.Length >> 8), (byte)(payload.Length >> 16), (byte)seq };
         await stream.WriteAsync(header, token); await stream.WriteAsync(payload, token); await stream.FlushAsync(token);
     }
+    static async Task WriteRawPacketHeaderAsync(Stream stream, int length, int seq, CancellationToken token)
+    {
+        var header = new byte[] { (byte)length, (byte)(length >> 8), (byte)(length >> 16), (byte)seq };
+        await stream.WriteAsync(header, token); await stream.FlushAsync(token);
+    }
     static async Task<int> SendHeaderAsync(Stream stream, int seq, params (string Name, byte Type)[] columns)
     {
         await WritePacketAsync(stream, seq++, LenEnc(columns.Length), default);
@@ -444,6 +449,209 @@ public sealed class MySqlStreamingReaderTests
             await reader.CloseAsync();
         }
         Assert.Equal(ConnectionState.Closed, connection.State);
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task SequentialReaderStreamsLargeBlobBytesBeforeTheRowPacketCompletes()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var blob = Enumerable.Range(0, 300_000).Select(i => (byte)(i % 251)).ToArray();
+        const int firstChunk = 32_768;
+        var firstChunkSent = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendRest = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var query = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(query);
+            Assert.Equal("SELECT id, payload FROM t", Encoding.UTF8.GetString(query!, 1, query!.Length - 1));
+            var seq = await SendHeaderAsync(stream, 1, ("id", 3), ("payload", 252));
+            var prefix = new byte[] { 1, (byte)'1' }.Concat(LenEnc(blob.Length)).ToArray();
+            var rowLength = prefix.Length + blob.Length;
+            await WriteRawPacketHeaderAsync(stream, rowLength, seq, guard.Token);
+            await stream.WriteAsync(prefix, guard.Token);
+            await stream.WriteAsync(blob.AsMemory(0, firstChunk), guard.Token);
+            await stream.FlushAsync(guard.Token);
+            firstChunkSent.TrySetResult(null);
+            await sendRest.Task.WaitAsync(guard.Token);
+            await stream.WriteAsync(blob.AsMemory(firstChunk), guard.Token);
+            await stream.FlushAsync(guard.Token);
+            await WritePacketAsync(stream, seq + 1, Eof(), guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-blob-fields")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id, payload FROM t";
+        var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await firstChunkSent.Task.WaitAsync(guard.Token);
+        Assert.True(await reader.ReadAsync(guard.Token));
+        Assert.Equal(1, reader.GetInt32(0));
+        await using (var field = reader.GetStream(1))
+        {
+            var received = new byte[blob.Length];
+            var total = 0;
+            while (total < firstChunk)
+            {
+                var count = await field.ReadAsync(received.AsMemory(total), guard.Token);
+                if (count == 0) break;
+                total += count;
+            }
+            Assert.Equal(firstChunk, total);
+            Assert.True(received.AsSpan(0, firstChunk).SequenceEqual(blob.AsSpan(0, firstChunk)));
+            sendRest.TrySetResult(null);
+            while (total < received.Length)
+            {
+                var count = await field.ReadAsync(received.AsMemory(total), guard.Token);
+                if (count == 0) break;
+                total += count;
+            }
+            Assert.Equal(received.Length, total);
+            Assert.True(received.AsSpan().SequenceEqual(blob));
+        }
+        Assert.False(await reader.ReadAsync(guard.Token));
+        await reader.CloseAsync();
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task SequentialReaderStreamsLargeJsonTextIncrementallyThroughTextReader()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var expected = "{\"text\":\"" + new string('汉', 20_000) + "\"}";
+        var body = Encoding.UTF8.GetBytes(expected);
+        var firstChunk = 8_193;
+        var firstChunkSent = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sendRest = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var query = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(query);
+            Assert.Equal("SELECT id, body FROM t", Encoding.UTF8.GetString(query!, 1, query!.Length - 1));
+            var seq = await SendHeaderAsync(stream, 1, ("id", 3), ("body", 245));
+            var prefix = new byte[] { 1, (byte)'1' }.Concat(LenEnc(body.Length)).ToArray();
+            await WriteRawPacketHeaderAsync(stream, prefix.Length + body.Length, seq, guard.Token);
+            await stream.WriteAsync(prefix, guard.Token);
+            await stream.WriteAsync(body.AsMemory(0, firstChunk), guard.Token);
+            await stream.FlushAsync(guard.Token);
+            firstChunkSent.TrySetResult(null);
+            await sendRest.Task.WaitAsync(guard.Token);
+            await stream.WriteAsync(body.AsMemory(firstChunk), guard.Token);
+            await stream.FlushAsync(guard.Token);
+            await WritePacketAsync(stream, seq + 1, Eof(), guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-json-fields")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id, body FROM t";
+        var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        await firstChunkSent.Task.WaitAsync(guard.Token);
+        Assert.True(await reader.ReadAsync(guard.Token));
+        Assert.Equal(1, reader.GetInt32(0));
+        using (var text = reader.GetTextReader(1))
+        {
+            var result = new StringBuilder();
+            var buffer = new char[512];
+            while (result.Length < 200)
+            {
+                var count = await text.ReadAsync(buffer, 0, buffer.Length);
+                Assert.True(count > 0);
+                result.Append(buffer, 0, count);
+            }
+            Assert.Equal(expected.Substring(0, result.Length), result.ToString());
+            sendRest.TrySetResult(null);
+            while (true)
+            {
+                var count = await text.ReadAsync(buffer, 0, buffer.Length);
+                if (count == 0) break;
+                result.Append(buffer, 0, count);
+            }
+            Assert.Equal(expected, result.ToString());
+        }
+        Assert.False(await reader.ReadAsync(guard.Token));
+        await reader.CloseAsync();
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task SequentialReaderSupportsFieldOffsetsForBytesAndChars()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var query = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(query);
+            var seq = await SendHeaderAsync(stream, 1, ("s", 252), ("t", 253));
+            await WritePacketAsync(stream, seq++, Row("héllo", "abcdef"), guard.Token);
+            await WritePacketAsync(stream, seq++, Eof(), guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-field-offsets")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT s, t FROM x";
+        var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        Assert.True(await reader.ReadAsync(guard.Token));
+        Assert.Equal(6, reader.GetBytes(0, 0, null, 0, 0));
+        var bytes = new byte[2];
+        Assert.Equal(2, reader.GetBytes(0, 1, bytes, 0, 2));
+        Assert.Equal(new byte[] { 0xC3, 0xA9 }, bytes);
+        Assert.Throws<InvalidOperationException>(() => reader.GetBytes(0, 0, new byte[1], 0, 1));
+        Assert.Equal(6, reader.GetChars(1, 0, null, 0, 0));
+        var chars = new char[2];
+        Assert.Equal(2, reader.GetChars(1, 2, chars, 0, 2));
+        Assert.Equal("cd", new string(chars));
+        Assert.Throws<InvalidOperationException>(() => reader.GetChars(1, 0, new char[1], 0, 1));
+        Assert.False(await reader.ReadAsync(guard.Token));
+        await reader.CloseAsync();
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task TruncatedFieldPayloadThrowsAndBreaksTheConnection()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var query = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(query);
+            var seq = await SendHeaderAsync(stream, 1, ("s", 253));
+            await WriteRawPacketHeaderAsync(stream, 10, seq, guard.Token);
+            await stream.WriteAsync(new byte[] { 10, (byte)'a', (byte)'b', (byte)'c' }, guard.Token);
+            await stream.FlushAsync(guard.Token);
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-truncated-field")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT s FROM t";
+        var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
+        Assert.True(await reader.ReadAsync(guard.Token));
+        await Assert.ThrowsAsync<IOException>(() => reader.GetFieldValueAsync<string>(0, guard.Token));
+        Assert.Equal(ConnectionState.Broken, connection.State);
         await peer.WaitAsync(guard.Token);
     }
 }

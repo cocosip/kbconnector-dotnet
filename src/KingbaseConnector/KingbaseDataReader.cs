@@ -28,6 +28,9 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     readonly int _mySqlTimeout;
     readonly int _mySqlCleanupTimeout;
     readonly Stopwatch _mySqlElapsed = new();
+    bool _mySqlOnRow;
+    bool _mySqlRowUnread;
+    bool _mySqlHasRows;
 
     internal KingbaseDataReader(KingbaseReaderExecution execution, PgTypeCatalog catalog, CommandBehavior behavior, Action<KingbaseDataReader> onClose)
         : this(new[] { execution.Header! }, catalog, behavior, onClose) => _streaming = execution;
@@ -90,8 +93,7 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         {
             EnsureOpen();
             if (_streaming is not null) return _streaming.HasRowsAsync().GetAwaiter().GetResult();
-            if (_mySqlStreaming is not null)
-                return Current!.Rows.Count > 0 || PeekMySqlStreamRowAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (_mySqlStreaming is not null) return HasMySqlRowsAsync(CancellationToken.None).GetAwaiter().GetResult();
             return Current?.Rows.Count > 0;
         }
     }
@@ -141,9 +143,24 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     public override string GetDataTypeName(int ordinal) => _catalog.ByOid[Column(ordinal).TypeOid].Name;
     public override Type GetFieldType(int ordinal) => _codecs.GetFieldType(Column(ordinal).TypeOid);
     public override Type GetProviderSpecificFieldType(int ordinal) => _codecs.GetProviderSpecificFieldType(Column(ordinal).TypeOid);
-    public override object GetValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, false, CancellationToken.None).GetAwaiter().GetResult() : _codecs.Decode(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
-    public override object GetProviderSpecificValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, true, CancellationToken.None).GetAwaiter().GetResult() : _codecs.DecodeProviderSpecific(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
+    public override object GetValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, false, CancellationToken.None).GetAwaiter().GetResult()
+        : _mySqlStreaming is not null ? MySqlValueAsync(ordinal, false, CancellationToken.None).GetAwaiter().GetResult()
+        : _codecs.Decode(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
+    public override object GetProviderSpecificValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, true, CancellationToken.None).GetAwaiter().GetResult()
+        : _mySqlStreaming is not null ? MySqlValueAsync(ordinal, true, CancellationToken.None).GetAwaiter().GetResult()
+        : _codecs.DecodeProviderSpecific(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
     Task<object> StreamingValueAsync(int ordinal, bool provider, CancellationToken token) { Column(ordinal); return _streaming!.ValueAsync(ordinal, _codecs, provider, token); }
+    async Task<object> MySqlValueAsync(int ordinal, bool provider, CancellationToken token)
+    {
+        EnsureOpen();
+        EnsureRow();
+        Column(ordinal);
+        var text = await MySqlStreamCallAsync(t => _mySqlStreaming!.GetScalarTextAsync(ordinal, t), token).ConfigureAwait(false);
+        var current = Current!;
+        return provider
+            ? _codecs.DecodeProviderSpecific(current.Columns[ordinal].TypeOid, text, current.DateStyle, current.IntervalStyle)
+            : _codecs.Decode(current.Columns[ordinal].TypeOid, text, current.DateStyle, current.IntervalStyle);
+    }
     public override T GetFieldValue<T>(int ordinal)
     {
         var type = _catalog.ByOid[Column(ordinal).TypeOid];
@@ -181,7 +198,9 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         for (var i = 0; i < count; i++) values[i] = provider ? GetProviderSpecificValue(i) : GetValue(i);
         return count;
     }
-    public override bool IsDBNull(int ordinal) => _streaming is not null ? IsDBNullAsync(ordinal, CancellationToken.None).GetAwaiter().GetResult() : RawValue(ordinal) is null;
+    public override bool IsDBNull(int ordinal) => _streaming is not null ? IsDBNullAsync(ordinal, CancellationToken.None).GetAwaiter().GetResult()
+        : _mySqlStreaming is not null ? IsMySqlNullAsync(ordinal, CancellationToken.None).GetAwaiter().GetResult()
+        : RawValue(ordinal) is null;
     public override bool GetBoolean(int ordinal) => GetFieldValue<bool>(ordinal);
     public override byte GetByte(int ordinal) => GetFieldValue<byte>(ordinal);
     public override char GetChar(int ordinal) => GetFieldValue<char>(ordinal);
@@ -199,6 +218,12 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length)
     {
         if (_streaming is not null) { Column(ordinal); ValidateSlice(dataOffset, buffer, bufferOffset, length); return _streaming.CopyBytesAsync(ordinal, dataOffset, buffer, bufferOffset, length, _codecs).GetAwaiter().GetResult(); }
+        if (_mySqlStreaming is not null)
+        {
+            Column(ordinal);
+            ValidateSlice(dataOffset, buffer, bufferOffset, length);
+            return CopyMySqlBytesAsync(ordinal, dataOffset, buffer, bufferOffset, length, CancellationToken.None).GetAwaiter().GetResult();
+        }
         var source = PartialValue<byte[]>(ordinal);
         ValidateSlice(dataOffset, buffer, bufferOffset, length);
         if (buffer is null) return source.Length;
@@ -210,6 +235,12 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     public override long GetChars(int ordinal, long dataOffset, char[]? buffer, int bufferOffset, int length)
     {
         if (_streaming is not null) { Column(ordinal); ValidateSlice(dataOffset, buffer, bufferOffset, length); return _streaming.CopyCharsAsync(ordinal, dataOffset, buffer, bufferOffset, length, _codecs).GetAwaiter().GetResult(); }
+        if (_mySqlStreaming is not null)
+        {
+            Column(ordinal);
+            ValidateSlice(dataOffset, buffer, bufferOffset, length);
+            return CopyMySqlCharsAsync(ordinal, dataOffset, buffer, bufferOffset, length, CancellationToken.None).GetAwaiter().GetResult();
+        }
         var source = PartialValue<string>(ordinal);
         ValidateSlice(dataOffset, buffer, bufferOffset, length);
         if (buffer is null) return source.Length;
@@ -217,8 +248,32 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         if (count != 0) source.CopyTo((int)dataOffset, buffer, bufferOffset, count);
         return count;
     }
-    public override Stream GetStream(int ordinal) { Column(ordinal); return _streaming is not null ? _streaming.StreamAsync(ordinal, _codecs).GetAwaiter().GetResult() : new MemoryStream(GetFieldValue<byte[]>(ordinal), writable: false); }
-    public override TextReader GetTextReader(int ordinal) { Column(ordinal); return _streaming is not null ? _streaming.TextReaderAsync(ordinal, _codecs).GetAwaiter().GetResult() : new StringReader(GetString(ordinal)); }
+    public override Stream GetStream(int ordinal)
+    {
+        Column(ordinal);
+        if (_streaming is not null) return _streaming.StreamAsync(ordinal, _codecs).GetAwaiter().GetResult();
+        if (_mySqlStreaming is not null)
+        {
+            EnsureOpen();
+            EnsureRow();
+            MySqlStreamCallAsync(t => _mySqlStreaming.EnsureFieldAsync(ordinal, true, t), CancellationToken.None).GetAwaiter().GetResult();
+            return new MySqlFieldStream(this, ordinal);
+        }
+        return new MemoryStream(GetFieldValue<byte[]>(ordinal), writable: false);
+    }
+    public override TextReader GetTextReader(int ordinal)
+    {
+        Column(ordinal);
+        if (_streaming is not null) return _streaming.TextReaderAsync(ordinal, _codecs).GetAwaiter().GetResult();
+        if (_mySqlStreaming is not null)
+        {
+            EnsureOpen();
+            EnsureRow();
+            MySqlStreamCallAsync(t => _mySqlStreaming.EnsureFieldAsync(ordinal, false, t), CancellationToken.None).GetAwaiter().GetResult();
+            return new MySqlFieldTextReader(this, ordinal);
+        }
+        return new StringReader(GetString(ordinal));
+    }
     T PartialValue<T>(int ordinal) where T : class
     {
         EnsureRow();
@@ -346,10 +401,31 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         if (_mySqlStreaming is not null) return NextMySqlResultAsync(cancellationToken);
         return BufferedAsync(NextResult, cancellationToken);
     }
-    public override Task<bool> IsDBNullAsync(int ordinal, CancellationToken cancellationToken) { if (_streaming is null) return BufferedAsync(() => IsDBNull(ordinal), cancellationToken); Column(ordinal); return _streaming.IsDBNullAsync(ordinal, cancellationToken); }
-    public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken) => _streaming is null ? BufferedAsync(() => GetFieldValue<T>(ordinal), cancellationToken) : StreamingFieldValueAsync<T>(ordinal, cancellationToken);
+    public override Task<bool> IsDBNullAsync(int ordinal, CancellationToken cancellationToken)
+    {
+        if (_streaming is not null) { Column(ordinal); return _streaming.IsDBNullAsync(ordinal, cancellationToken); }
+        if (_mySqlStreaming is not null) return IsMySqlNullAsync(ordinal, cancellationToken);
+        return BufferedAsync(() => IsDBNull(ordinal), cancellationToken);
+    }
+    public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken)
+    {
+        if (_streaming is not null) return StreamingFieldValueAsync<T>(ordinal, cancellationToken);
+        if (_mySqlStreaming is not null) return MySqlTypedValueAsync<T>(ordinal, cancellationToken);
+        return BufferedAsync(() => GetFieldValue<T>(ordinal), cancellationToken);
+    }
     Task<T> StreamingFieldValueAsync<T>(int ordinal, CancellationToken token) =>
         _streaming!.TypedValueAsync<T>(ordinal, _codecs, _catalog.ByOid[Column(ordinal).TypeOid], token);
+    async Task<T> MySqlTypedValueAsync<T>(int ordinal, CancellationToken token)
+    {
+        EnsureOpen();
+        EnsureRow();
+        var type = _catalog.ByOid[Column(ordinal).TypeOid];
+        var text = await MySqlStreamCallAsync(t => _mySqlStreaming!.GetScalarTextAsync(ordinal, t), token).ConfigureAwait(false);
+        var current = Current!;
+        return ConvertFieldValue<T>(type, provider => provider
+            ? _codecs.DecodeProviderSpecific(current.Columns[ordinal].TypeOid, text, current.DateStyle, current.IntervalStyle)
+            : _codecs.Decode(current.Columns[ordinal].TypeOid, text, current.DateStyle, current.IntervalStyle));
+    }
     static Task<T> BufferedAsync<T>(Func<T> operation, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<T>(cancellationToken);
@@ -357,29 +433,102 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         catch (Exception e) { return Task.FromException<T>(e); }
     }
 
+    async Task<bool> HasMySqlRowsAsync(CancellationToken token)
+    {
+        EnsureOpen();
+        if (_mySqlHasRows) return true;
+        var has = await MySqlStreamCallAsync(t => _mySqlStreaming!.TryReadRowAsync(t), token).ConfigureAwait(false);
+        if (!has) return false;
+        _mySqlHasRows = true;
+        _mySqlOnRow = true;
+        _mySqlRowUnread = true;
+        _rowIndex = -1;
+        return true;
+    }
     async Task<bool> ReadMySqlStreamRowAsync(CancellationToken token)
     {
         EnsureOpen();
         _partialValues = null;
-        if (_singleRow && _rowIndex >= 0) return false;
-        var current = Current!;
-        if (_rowIndex + 1 >= current.Rows.Count)
+        if (_singleRow && _rowIndex >= 0 && !_mySqlRowUnread) return false;
+        if (_mySqlOnRow)
         {
-            if (!await PeekMySqlStreamRowAsync(token).ConfigureAwait(false)) return false;
+            if (_mySqlRowUnread)
+            {
+                _mySqlRowUnread = false;
+                _rowIndex = 0;
+                return true;
+            }
+            var next = await MySqlStreamCallAsync(t => _mySqlStreaming!.TryReadRowAsync(t), token).ConfigureAwait(false);
+            if (!next)
+            {
+                _mySqlOnRow = false;
+                _rowIndex = -1;
+                return false;
+            }
+            _mySqlHasRows = true;
+            _mySqlRowUnread = false;
+            _rowIndex = 0;
+            return true;
         }
-        _rowIndex++;
+        var started = await MySqlStreamCallAsync(t => _mySqlStreaming!.TryReadRowAsync(t), token).ConfigureAwait(false);
+        if (!started)
+        {
+            _rowIndex = -1;
+            return false;
+        }
+        _mySqlOnRow = true;
+        _mySqlHasRows = true;
+        _mySqlRowUnread = false;
+        _rowIndex = 0;
         return true;
     }
-    Task<bool> PeekMySqlStreamRowAsync(CancellationToken token) =>
-        MySqlStreamCallAsync(t => _mySqlStreaming!.TryReadRowAsync(t), token);
     async Task<bool> NextMySqlResultAsync(CancellationToken token)
     {
         EnsureOpen();
         _partialValues = null;
         if (_singleResult) return false;
         var next = await MySqlStreamCallAsync(t => _mySqlStreaming!.NextResultAsync(t), token).ConfigureAwait(false);
+        _mySqlOnRow = false;
+        _mySqlRowUnread = false;
+        _mySqlHasRows = false;
         _rowIndex = -1;
         return next;
+    }
+    async Task<bool> IsMySqlNullAsync(int ordinal, CancellationToken token)
+    {
+        EnsureOpen();
+        EnsureRow();
+        Column(ordinal);
+        return await MySqlStreamCallAsync(t => _mySqlStreaming!.IsNullAsync(ordinal, t), token).ConfigureAwait(false);
+    }
+    async Task<long> CopyMySqlBytesAsync(int ordinal, long position, byte[]? buffer, int offset, int count, CancellationToken token)
+    {
+        EnsureOpen();
+        EnsureRow();
+        return await MySqlStreamCallAsync(t => _mySqlStreaming!.CopyBytesAsync(ordinal, position, buffer, offset, count, t), token).ConfigureAwait(false);
+    }
+    async Task<long> CopyMySqlCharsAsync(int ordinal, long position, char[]? buffer, int offset, int count, CancellationToken token)
+    {
+        EnsureOpen();
+        EnsureRow();
+        return await MySqlStreamCallAsync(t => _mySqlStreaming!.CopyCharsAsync(ordinal, position, buffer, offset, count, t), token).ConfigureAwait(false);
+    }
+    async Task<int> ReadMySqlFieldBytesAsync(int ordinal, byte[] buffer, int offset, int count, CancellationToken token)
+    {
+        EnsureMySqlField(ordinal);
+        return await MySqlStreamCallAsync(t => _mySqlStreaming!.ReadCurrentFieldAsync(ordinal, buffer, offset, count, t), token).ConfigureAwait(false);
+    }
+    async Task<int> ReadMySqlFieldCharsAsync(int ordinal, char[] buffer, int offset, int count, CancellationToken token)
+    {
+        EnsureMySqlField(ordinal);
+        return await MySqlStreamCallAsync(t => _mySqlStreaming!.ReadCurrentFieldCharsAsync(ordinal, buffer, offset, count, t), token).ConfigureAwait(false);
+    }
+    void EnsureMySqlField(int ordinal)
+    {
+        EnsureOpen();
+        EnsureRow();
+        if (_mySqlStreaming!.CurrentOrdinal != ordinal)
+            throw new InvalidOperationException("The sequential field reader is no longer current.");
     }
     async Task<T> MySqlStreamCallAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken caller)
     {
@@ -407,12 +556,14 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
             AbortMySqlStream();
             throw error.ToPublicException();
         }
-        catch
+        catch (IOException)
         {
             AbortMySqlStream();
             throw;
         }
     }
+    Task MySqlStreamCallAsync(Func<CancellationToken, Task> operation, CancellationToken caller) =>
+        MySqlStreamCallAsync<bool>(async t => { await operation(t).ConfigureAwait(false); return true; }, caller);
     void AbortMySqlStream()
     {
         try { _mySqlAbort?.Invoke(); } catch { }
@@ -503,9 +654,83 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         return current.Columns[ordinal];
     }
     string? RawValue(int ordinal) { Column(ordinal); EnsureRow(); return Current!.Rows[_rowIndex][ordinal]; }
+    sealed class MySqlFieldStream(KingbaseDataReader owner, int ordinal) : Stream
+    {
+        bool _disposed;
+        public override bool CanRead => !_disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(MySqlFieldStream));
+            if (buffer is null) throw new ArgumentNullException(nameof(buffer));
+            if (offset < 0 || count < 0 || offset > buffer.Length - count) throw new ArgumentOutOfRangeException(nameof(count));
+            return owner.ReadMySqlFieldBytesAsync(ordinal, buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(MySqlFieldStream));
+            if (buffer is null) throw new ArgumentNullException(nameof(buffer));
+            if (offset < 0 || count < 0 || offset > buffer.Length - count) throw new ArgumentOutOfRangeException(nameof(count));
+            return owner.ReadMySqlFieldBytesAsync(ordinal, buffer, offset, count, cancellationToken);
+        }
+        protected override void Dispose(bool disposing) { if (disposing) _disposed = true; base.Dispose(disposing); }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+    sealed class MySqlFieldTextReader(KingbaseDataReader owner, int ordinal) : TextReader
+    {
+        bool _disposed;
+        int _peek = -1;
+        public override int Peek()
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(MySqlFieldTextReader));
+            if (_peek >= 0) return _peek;
+            var buffer = new char[1];
+            var count = owner.ReadMySqlFieldCharsAsync(ordinal, buffer, 0, 1, CancellationToken.None).GetAwaiter().GetResult();
+            _peek = count == 0 ? -1 : buffer[0];
+            return _peek;
+        }
+        public override int Read()
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(MySqlFieldTextReader));
+            if (_peek >= 0) { var value = _peek; _peek = -1; return value; }
+            var buffer = new char[1];
+            var count = owner.ReadMySqlFieldCharsAsync(ordinal, buffer, 0, 1, CancellationToken.None).GetAwaiter().GetResult();
+            return count == 0 ? -1 : buffer[0];
+        }
+        public override int Read(char[] buffer, int index, int count)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(MySqlFieldTextReader));
+            if (buffer is null) throw new ArgumentNullException(nameof(buffer));
+            if (index < 0 || count < 0 || index > buffer.Length - count) throw new ArgumentOutOfRangeException(nameof(count));
+            if (count == 0) return 0;
+            if (_peek >= 0)
+            {
+                buffer[index] = (char)_peek;
+                _peek = -1;
+                if (count == 1) return 1;
+                return 1 + owner.ReadMySqlFieldCharsAsync(ordinal, buffer, index + 1, count - 1, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            return owner.ReadMySqlFieldCharsAsync(ordinal, buffer, index, count, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        public override Task<int> ReadAsync(char[] buffer, int index, int count) => Task.FromResult(Read(buffer, index, count));
+        protected override void Dispose(bool disposing) { if (disposing) _disposed = true; base.Dispose(disposing); }
+    }
     void EnsureRow()
     {
         if (_streaming is not null) { EnsureOpen(); if (!_streaming.OnRow) throw new InvalidOperationException("The Kingbase reader is not positioned on a row."); return; }
+        if (_mySqlStreaming is not null)
+        {
+            EnsureOpen();
+            if (!_mySqlOnRow || _mySqlRowUnread || _rowIndex < 0)
+                throw new InvalidOperationException("The Kingbase reader is not positioned on a row.");
+            return;
+        }
         var current = Current;
         if (current is null || _rowIndex < 0 || _rowIndex >= current.Rows.Count || (_singleRow && _rowIndex >= 1))
             throw new InvalidOperationException("The Kingbase reader is not positioned on a row.");

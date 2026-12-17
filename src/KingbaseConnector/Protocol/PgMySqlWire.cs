@@ -67,6 +67,123 @@ internal sealed class PgMySqlPackets
         }
     }
 
+    /// <summary>Starts one logical MySQL payload whose physical packets can be consumed progressively.</summary>
+    internal async Task<Payload> ReadPayloadAsync(CancellationToken token, int maximum = 64 * 1024 * 1024)
+    {
+        var header = new byte[4];
+        await ReadExactAsync(header, token).ConfigureAwait(false);
+        var length = header[0] | (header[1] << 8) | (header[2] << 16);
+        if (_sequence != header[3]) throw new IOException("Unexpected MySQL packet sequence id.");
+        _sequence = (_sequence + 1) & 0xFF;
+        return new Payload(this, length, maximum);
+    }
+
+    internal sealed class Payload : IDisposable
+    {
+        readonly PgMySqlPackets _owner;
+        readonly byte[] _buffer = new byte[16 * 1024];
+        readonly int _maximum;
+        int _bufferPosition;
+        int _bufferCount;
+        long _packetRemaining;
+        long _total;
+        bool _continuePhysical;
+        bool _disposed;
+        internal int FirstPacketLength { get; }
+        internal bool IsSinglePacket { get; }
+
+        internal Payload(PgMySqlPackets owner, int firstLength, int maximum)
+        {
+            _owner = owner;
+            _maximum = maximum;
+            _packetRemaining = firstLength;
+            _continuePhysical = firstLength == MaxPacketSize;
+            FirstPacketLength = firstLength;
+            IsSinglePacket = !_continuePhysical;
+        }
+
+        async Task<bool> FillAsync(CancellationToken token)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(Payload));
+            if (_bufferPosition < _bufferCount) return true;
+            _bufferPosition = 0;
+            _bufferCount = 0;
+            while (_packetRemaining == 0)
+            {
+                if (!_continuePhysical) return false;
+                var header = new byte[4];
+                await _owner.ReadExactAsync(header, token).ConfigureAwait(false);
+                if (_owner._sequence != header[3]) throw new IOException("Unexpected MySQL packet sequence id.");
+                _owner._sequence = (_owner._sequence + 1) & 0xFF;
+                var length = header[0] | (header[1] << 8) | (header[2] << 16);
+                _packetRemaining = length;
+                _continuePhysical = length == MaxPacketSize;
+                if (length == 0) return false;
+            }
+            var wanted = (int)Math.Min(_buffer.Length, _packetRemaining);
+            if (_total + wanted > _maximum) throw new IOException("MySQL packet exceeds the configured limit.");
+            var read = await _owner._stream.ReadAsync(_buffer, 0, wanted, token).ConfigureAwait(false);
+            if (read == 0) throw new IOException("MySQL packet stream ended unexpectedly.");
+            _packetRemaining -= read;
+            _total += read;
+            _bufferCount = read;
+            return true;
+        }
+
+        internal async Task<int> ReadByteAsync(CancellationToken token)
+        {
+            if (!await FillAsync(token).ConfigureAwait(false)) return -1;
+            return _buffer[_bufferPosition++];
+        }
+
+        internal async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            if (count == 0) return 0;
+            if (!await FillAsync(token).ConfigureAwait(false)) return 0;
+            var copied = Math.Min(count, _bufferCount - _bufferPosition);
+            Buffer.BlockCopy(_buffer, _bufferPosition, buffer, offset, copied);
+            _bufferPosition += copied;
+            return copied;
+        }
+
+        internal async Task SkipExactAsync(long count, CancellationToken token)
+        {
+            while (count > 0)
+            {
+                if (!await FillAsync(token).ConfigureAwait(false)) throw new IOException("Truncated MySQL payload.");
+                var skipped = (int)Math.Min(count, _bufferCount - _bufferPosition);
+                _bufferPosition += skipped;
+                count -= skipped;
+            }
+        }
+
+        internal async Task<byte[]> ReadAllAsync(CancellationToken token, int maximum = 64 * 1024)
+        {
+            using var output = new MemoryStream();
+            while (await FillAsync(token).ConfigureAwait(false))
+            {
+                var count = _bufferCount - _bufferPosition;
+                if (output.Length + count > maximum) throw new IOException("MySQL control packet exceeds the configured limit.");
+                output.Write(_buffer, _bufferPosition, count);
+                _bufferPosition = _bufferCount;
+            }
+            return output.ToArray();
+        }
+
+        internal async Task DrainAsync(CancellationToken token)
+        {
+            while (await FillAsync(token).ConfigureAwait(false)) _bufferPosition = _bufferCount;
+        }
+
+        internal async Task EnsureEndAsync(CancellationToken token)
+        {
+            if (!await FillAsync(token).ConfigureAwait(false)) return;
+            throw new IOException("Trailing MySQL row bytes.");
+        }
+
+        public void Dispose() => _disposed = true;
+    }
+
     async Task ReadExactAsync(byte[] buffer, CancellationToken token)
     {
         var offset = 0;
@@ -551,23 +668,44 @@ internal sealed class PgMySqlSession : IDisposable
         return value;
     }
 
-    /// <summary>Reads one result set's rows on demand and advances across result continuations.</summary>
+    /// <summary>Streams result rows field-by-field so large BLOB/string values are not materialized as a whole row.</summary>
     internal sealed class ResultStream : IDisposable
     {
         readonly PgMySqlSession _session;
         readonly bool _binary;
+        readonly byte[] _discard = new byte[8192];
+        readonly byte[] _decodeInput = new byte[4096];
+        readonly char[] _decodeChars = new char[4096];
         PgMySqlStreamShape? _shape;
         PgTextResult? _current;
+        byte[]? _nullBitmap;
+        PgMySqlPackets.Payload? _row;
+        bool _rowActive;
         bool _ended;
         bool _moreResults;
         bool _disposed;
         int _recordsAffected = -1;
+        int _pendingFirst = -1;
+        int _ordinal = -1;
+        bool _fieldSelected;
+        long _fieldLength;
+        long _fieldPosition;
+        long _fieldRemaining;
+        byte[]? _fieldContent;
+        bool _scalarCached;
+        string? _scalarText;
+        Decoder? _fieldDecoder;
+        bool _fieldDecoderFlushed;
+        int _charPosition;
+        int _charCount;
+        long _charRead;
 
         ResultStream(PgMySqlSession session, bool binary) { _session = session; _binary = binary; }
 
         internal PgTextResult CurrentResult => _current ?? throw new InvalidOperationException("The MySQL result stream is not positioned on a result.");
         internal int RecordsAffected => _recordsAffected;
         internal bool IsDisposed => _disposed;
+        internal int CurrentOrdinal => _rowActive && _fieldSelected ? _ordinal : -1;
 
         internal static async Task<ResultStream> StartAsync(PgMySqlSession session, byte[] first, bool binary, CancellationToken token)
         {
@@ -580,6 +718,7 @@ internal sealed class PgMySqlSession : IDisposable
         {
             if (first.Length == 0) throw new IOException("Empty MySQL query response.");
             if (first[0] == 0xFF) throw ParseError(first, _session._capabilities);
+            ResetRowState();
             if (first[0] == 0x00)
             {
                 var ok = _session.ParseOk(first, Array.Empty<string>(), Array.Empty<string?[]>());
@@ -612,37 +751,438 @@ internal sealed class PgMySqlSession : IDisposable
             return (int)total;
         }
 
+        void ResetRowState()
+        {
+            _row?.Dispose();
+            _row = null;
+            _rowActive = false;
+            _nullBitmap = null;
+            _pendingFirst = -1;
+            _ordinal = -1;
+            ClearFieldState();
+        }
+
+        void ClearFieldState()
+        {
+            _fieldSelected = false;
+            _fieldLength = 0;
+            _fieldPosition = 0;
+            _fieldRemaining = 0;
+            _fieldContent = null;
+            _scalarCached = false;
+            _scalarText = null;
+            _fieldDecoder = null;
+            _fieldDecoderFlushed = false;
+            _charPosition = 0;
+            _charCount = 0;
+            _charRead = 0;
+        }
+
         internal async Task<bool> TryReadRowAsync(CancellationToken token)
         {
             if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
             if (_ended || _shape is null) return false;
-            var packet = await _session._packets.ReadAsync(token).ConfigureAwait(false);
-            if (packet.Length == 0) throw new IOException("Empty MySQL row packet.");
-            if (packet[0] == 0xFF) throw ParseError(packet, _session._capabilities);
-            if (IsTerminator(packet))
+            if (_rowActive) await DrainCurrentRowAsync(token).ConfigureAwait(false);
+            var payload = await _session._packets.ReadPayloadAsync(token).ConfigureAwait(false);
+            try
             {
-                _ended = true;
-                _moreResults = ParseEof(packet).MoreResults;
-                return false;
+                var first = await payload.ReadByteAsync(token).ConfigureAwait(false);
+                if (first < 0) throw new IOException("Empty MySQL row packet.");
+                if (first == 0xFF)
+                {
+                    var rest = await payload.ReadAllAsync(token).ConfigureAwait(false);
+                    var error = new byte[rest.Length + 1];
+                    error[0] = 0xFF;
+                    Buffer.BlockCopy(rest, 0, error, 1, rest.Length);
+                    throw ParseError(error, _session._capabilities);
+                }
+                if (first == 0xFE && payload.IsSinglePacket && payload.FirstPacketLength < 9)
+                {
+                    var rest = await payload.ReadAllAsync(token).ConfigureAwait(false);
+                    var eof = new byte[rest.Length + 1];
+                    eof[0] = 0xFE;
+                    Buffer.BlockCopy(rest, 0, eof, 1, rest.Length);
+                    _ended = true;
+                    _moreResults = ParseEof(eof).MoreResults;
+                    payload.Dispose();
+                    return false;
+                }
+                if (_binary)
+                {
+                    if (first != 0x00) throw new IOException("Invalid MySQL binary row header.");
+                    var bitmapLength = (_shape.Definitions.Length + 7 + 2) / 8;
+                    var bitmap = new byte[bitmapLength];
+                    var got = 0;
+                    while (got < bitmap.Length)
+                    {
+                        var count = await payload.ReadAsync(bitmap, got, bitmap.Length - got, token).ConfigureAwait(false);
+                        if (count == 0) throw new IOException("Truncated MySQL binary row null bitmap.");
+                        got += count;
+                    }
+                    _nullBitmap = bitmap;
+                }
+                else _pendingFirst = first;
+                _row = payload;
+                _rowActive = true;
+                _ordinal = -1;
+                ClearFieldState();
+                return true;
             }
-            byte[]?[] raw;
-            if (_binary) raw = PgMySqlBinary.DecodeRow(_shape.Definitions, packet);
+            catch
+            {
+                payload.Dispose();
+                throw;
+            }
+        }
+
+        async Task DrainCurrentRowAsync(CancellationToken token)
+        {
+            if (!_rowActive) return;
+            var count = _shape!.Definitions.Length;
+            while (_ordinal + 1 < count)
+            {
+                await SelectColumnAsync(_ordinal + 1, token).ConfigureAwait(false);
+                await SkipCurrentFieldAsync(token).ConfigureAwait(false);
+            }
+            await SkipCurrentFieldAsync(token).ConfigureAwait(false);
+            await _row!.EnsureEndAsync(token).ConfigureAwait(false);
+            ResetRowState();
+        }
+
+        internal async Task<int> SelectColumnAsync(int ordinal, CancellationToken token)
+        {
+            if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
+            if (!_rowActive) throw new InvalidOperationException("The MySQL reader is not positioned on a row.");
+            var count = _shape!.Definitions.Length;
+            if (ordinal < 0 || ordinal >= count) throw new IndexOutOfRangeException("Invalid MySQL result column ordinal.");
+            if (ordinal < _ordinal) throw new InvalidOperationException("Sequential columns cannot move backwards.");
+            if (ordinal == _ordinal && _fieldSelected) return (int)_fieldLength;
+            if (_fieldSelected) await SkipCurrentFieldAsync(token).ConfigureAwait(false);
+            while (_ordinal + 1 < ordinal)
+            {
+                _ordinal++;
+                ClearFieldState();
+                await SelectCurrentFieldAsync(_ordinal, token).ConfigureAwait(false);
+                await SkipCurrentFieldAsync(token).ConfigureAwait(false);
+            }
+            _ordinal = ordinal;
+            ClearFieldState();
+            await SelectCurrentFieldAsync(ordinal, token).ConfigureAwait(false);
+            return (int)_fieldLength;
+        }
+
+        async Task SelectCurrentFieldAsync(int ordinal, CancellationToken token)
+        {
+            var definition = _shape!.Definitions[ordinal];
+            _fieldSelected = true;
+            if (_binary)
+            {
+                var bit = (ordinal + 2) >> 3;
+                if ((_nullBitmap![bit] & (1 << ((ordinal + 2) & 7))) != 0)
+                {
+                    _fieldLength = -1;
+                    _fieldRemaining = 0;
+                    _fieldPosition = 0;
+                    _fieldContent = null;
+                    return;
+                }
+                var type = definition.TypeCode;
+                int width;
+                switch (type)
+                {
+                    case 0x01: width = 1; break;
+                    case 0x02:
+                    case 0x0D: width = 2; break;
+                    case 0x03:
+                    case 0x09:
+                    case 0x04: width = 4; break;
+                    case 0x08:
+                    case 0x05: width = 8; break;
+                    case 0x07:
+                    case 0x0A:
+                    case 0x0C:
+                    case 0x11:
+                    case 0x12:
+                    case 0x0B:
+                    case 0x13:
+                        {
+                            var lengthByte = await _row!.ReadByteAsync(token).ConfigureAwait(false);
+                            if (lengthByte is < 0 or > 12) throw new IOException("Invalid MySQL binary temporal length.");
+                            var encoded = new byte[lengthByte + 1];
+                            encoded[0] = (byte)lengthByte;
+                            if (lengthByte > 0) await ReadRowExactAsync(encoded, 1, lengthByte, token).ConfigureAwait(false);
+                            var text = PgMySqlBinary.DecodeTemporalText(type, encoded);
+                            var bytes = Encoding.ASCII.GetBytes(text);
+                            _fieldContent = bytes;
+                            _fieldLength = bytes.Length;
+                            _fieldPosition = 0;
+                            _fieldRemaining = bytes.Length;
+                            return;
+                        }
+                    case 0x00:
+                    case 0xF6:
+                    case 0x0F:
+                    case 0x10:
+                    case 0xF5:
+                    case 0xF7:
+                    case 0xF8:
+                    case 0xF9:
+                    case 0xFA:
+                    case 0xFB:
+                    case 0xFC:
+                    case 0xFD:
+                    case 0xFE:
+                    case 0xFF:
+                        _fieldLength = await ReadLengthEncodedLengthAsync(token).ConfigureAwait(false);
+                        if (_fieldLength < 0) _fieldLength = 0;
+                        _fieldPosition = 0;
+                        _fieldRemaining = _fieldLength;
+                        _fieldContent = null;
+                        return;
+                    case 0x06:
+                        _fieldLength = -1;
+                        _fieldRemaining = 0;
+                        _fieldPosition = 0;
+                        _fieldContent = null;
+                        return;
+                    default:
+                        throw new IOException("Unsupported MySQL binary column type " + type.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+                }
+                var raw = new byte[width];
+                await ReadRowExactAsync(raw, 0, width, token).ConfigureAwait(false);
+                var numeric = Encoding.ASCII.GetBytes(PgMySqlBinary.DecodeNumericText(definition, raw));
+                _fieldContent = numeric;
+                _fieldLength = numeric.Length;
+                _fieldPosition = 0;
+                _fieldRemaining = numeric.Length;
+                return;
+            }
             else
             {
-                raw = new byte[]?[_shape.Definitions.Length];
-                var position = 0;
-                for (var i = 0; i < raw.Length; i++) raw[i] = ReadLenEncBytes(packet, ref position);
-                if (position != packet.Length) throw new IOException("Trailing MySQL row bytes.");
+                var length = await ReadLengthEncodedLengthAsync(token).ConfigureAwait(false);
+                _fieldLength = length;
+                _fieldPosition = 0;
+                _fieldRemaining = length < 0 ? 0 : length;
+                _fieldContent = null;
             }
-            _shape.Rows.Add(_shape.ConvertRow(raw));
-            return true;
+        }
+
+        async Task ReadRowExactAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            while (count > 0)
+            {
+                var read = await _row!.ReadAsync(buffer, offset, count, token).ConfigureAwait(false);
+                if (read == 0) throw new IOException("Truncated MySQL field value.");
+                offset += read;
+                count -= read;
+            }
+        }
+
+        async Task<int> ReadLengthEncodedLengthAsync(CancellationToken token)
+        {
+            int first;
+            if (_pendingFirst >= 0) { first = _pendingFirst; _pendingFirst = -1; }
+            else first = await _row!.ReadByteAsync(token).ConfigureAwait(false);
+            if (first < 0) throw new IOException("Truncated MySQL length-encoded value.");
+            if (first < 0xFB) return first;
+            if (first == 0xFB) return -1;
+            var count = first == 0xFC ? 2 : first == 0xFD ? 3 : first == 0xFE ? 8 : -1;
+            if (count < 0) throw new IOException("Invalid MySQL length-encoded value.");
+            var bytes = new byte[count];
+            await ReadRowExactAsync(bytes, 0, count, token).ConfigureAwait(false);
+            if (count == 2) return bytes[0] | (bytes[1] << 8);
+            if (count == 3) return bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
+            ulong wide = 0;
+            for (var i = 0; i < 8; i++) wide |= (ulong)bytes[i] << (i * 8);
+            if (wide > int.MaxValue) throw new IOException("MySQL length-encoded value exceeds the supported size.");
+            return (int)wide;
+        }
+
+        internal async Task<string?> GetScalarTextAsync(int ordinal, CancellationToken token)
+        {
+            await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (_scalarCached) return _scalarText;
+            if (_fieldLength < 0)
+            {
+                _scalarCached = true;
+                _scalarText = null;
+                return null;
+            }
+            var raw = await MaterializeCurrentFieldAsync(ordinal, token).ConfigureAwait(false);
+            _scalarText = _shape!.ConvertScalar(ordinal, raw);
+            _scalarCached = true;
+            return _scalarText;
+        }
+
+        internal async Task<bool> IsNullAsync(int ordinal, CancellationToken token) =>
+            await SelectColumnAsync(ordinal, token).ConfigureAwait(false) < 0;
+
+        internal async Task<byte[]?> MaterializeCurrentFieldAsync(int ordinal, CancellationToken token)
+        {
+            await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (_fieldLength < 0) return null;
+            if (_fieldPosition > 0) throw new InvalidOperationException("A partially consumed sequential field cannot be materialized.");
+            if (_fieldContent is not null) return _fieldContent;
+            var bytes = new byte[checked((int)_fieldLength)];
+            var offset = 0;
+            while (offset < bytes.Length)
+            {
+                var read = await _row!.ReadAsync(bytes, offset, bytes.Length - offset, token).ConfigureAwait(false);
+                if (read == 0) throw new IOException("Truncated MySQL field value.");
+                offset += read;
+            }
+            _fieldContent = bytes;
+            _fieldPosition = 0;
+            _fieldRemaining = _fieldLength;
+            return bytes;
+        }
+
+        async Task SkipCurrentFieldAsync(CancellationToken token)
+        {
+            if (!_fieldSelected || _fieldLength < 0) return;
+            if (_fieldContent is not null)
+            {
+                _fieldPosition = _fieldLength;
+                _fieldRemaining = 0;
+                return;
+            }
+            while (_fieldRemaining > 0)
+            {
+                var read = await _row!.ReadAsync(_discard, 0, (int)Math.Min(_discard.Length, _fieldRemaining), token).ConfigureAwait(false);
+                if (read == 0) throw new IOException("Truncated MySQL field value.");
+                _fieldPosition += read;
+                _fieldRemaining -= read;
+            }
+        }
+
+        internal async Task EnsureFieldAsync(int ordinal, bool bytes, CancellationToken token)
+        {
+            var length = await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            var clr = PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]);
+            if (clr != (bytes ? typeof(byte[]) : typeof(string)))
+                throw new InvalidCastException("This column does not support the requested field reader.");
+            if (length < 0) throw new InvalidCastException("A NULL column has no field reader.");
+        }
+
+        internal async Task<long> CopyBytesAsync(int ordinal, long position, byte[]? buffer, int offset, int count, CancellationToken token)
+        {
+            var length = await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]) != typeof(byte[]))
+                throw new InvalidCastException("This column does not support the requested field reader.");
+            if (length < 0) throw new InvalidCastException("A NULL column has no field reader.");
+            if (buffer is null)
+            {
+                var raw = await MaterializeCurrentFieldAsync(ordinal, token).ConfigureAwait(false);
+                return raw!.Length;
+            }
+            if (position < _fieldPosition) throw new InvalidOperationException("Sequential field offsets cannot move backwards.");
+            var skip = position - _fieldPosition;
+            while (skip > 0)
+            {
+                var read = await ReadCurrentFieldAsync(ordinal, _discard, 0, (int)Math.Min(skip, _discard.Length), token).ConfigureAwait(false);
+                if (read == 0) return 0;
+                skip -= read;
+            }
+            return await ReadCurrentFieldAsync(ordinal, buffer, offset, count, token).ConfigureAwait(false);
+        }
+
+        internal async Task<long> CopyCharsAsync(int ordinal, long position, char[]? buffer, int offset, int count, CancellationToken token)
+        {
+            var length = await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]) != typeof(string))
+                throw new InvalidCastException("This column does not support the requested field reader.");
+            if (length < 0) throw new InvalidCastException("A NULL column has no field reader.");
+            if (buffer is null)
+            {
+                if (_charRead == 0 && _fieldPosition == 0 && _charPosition == _charCount)
+                {
+                    var raw = await MaterializeCurrentFieldAsync(ordinal, token).ConfigureAwait(false);
+                    return Encoding.UTF8.GetString(raw!).Length;
+                }
+                var scratch = new char[4096];
+                while (await ReadCurrentFieldCharsAsync(ordinal, scratch, 0, scratch.Length, token).ConfigureAwait(false) != 0) { }
+                return _charRead;
+            }
+            if (position < _charRead) throw new InvalidOperationException("Sequential field offsets cannot move backwards.");
+            var skip = position - _charRead;
+            while (skip > 0)
+            {
+                var read = await ReadCurrentFieldCharsAsync(ordinal, _decodeChars, 0, (int)Math.Min(skip, _decodeChars.Length), token).ConfigureAwait(false);
+                if (read == 0) return 0;
+                skip -= read;
+            }
+            return await ReadCurrentFieldCharsAsync(ordinal, buffer, offset, count, token).ConfigureAwait(false);
+        }
+
+        internal async Task<int> ReadCurrentFieldAsync(int ordinal, byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (count == 0 || _fieldLength < 0 || _fieldRemaining == 0) return 0;
+            var take = (int)Math.Min(count, _fieldRemaining);
+            if (_fieldContent is not null)
+            {
+                Buffer.BlockCopy(_fieldContent, (int)_fieldPosition, buffer, offset, take);
+                _fieldPosition += take;
+                _fieldRemaining -= take;
+                return take;
+            }
+            var read = await _row!.ReadAsync(buffer, offset, take, token).ConfigureAwait(false);
+            if (read == 0) throw new IOException("Truncated MySQL field value.");
+            _fieldPosition += read;
+            _fieldRemaining -= read;
+            return read;
+        }
+
+        internal async Task<int> ReadCurrentFieldCharsAsync(int ordinal, char[] buffer, int offset, int count, CancellationToken token)
+        {
+            await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]) != typeof(string))
+                throw new InvalidCastException("This column does not support the requested field reader.");
+            if (_fieldLength < 0) throw new InvalidCastException("A NULL column has no field reader.");
+            if (count == 0) return 0;
+            if (_charPosition < _charCount)
+            {
+                var copied = Math.Min(count, _charCount - _charPosition);
+                Array.Copy(_decodeChars, _charPosition, buffer, offset, copied);
+                _charPosition += copied;
+                _charRead += copied;
+                return copied;
+            }
+            if (_fieldDecoderFlushed) return 0;
+            _fieldDecoder ??= Encoding.UTF8.GetDecoder();
+            while (_charPosition == _charCount)
+            {
+                var raw = await ReadCurrentFieldAsync(ordinal, _decodeInput, 0, _decodeInput.Length, token).ConfigureAwait(false);
+                if (raw == 0)
+                {
+                    _fieldDecoder.Convert(_decodeInput, 0, 0, _decodeChars, 0, _decodeChars.Length, true, out _, out var tail, out _);
+                    _charPosition = 0;
+                    _charCount = tail;
+                    _fieldDecoderFlushed = true;
+                    if (tail == 0) return 0;
+                }
+                else
+                {
+                    _fieldDecoder.Convert(_decodeInput, 0, raw, _decodeChars, 0, _decodeChars.Length, false, out _, out var chars, out _);
+                    _charPosition = 0;
+                    _charCount = chars;
+                }
+            }
+            var took = Math.Min(count, _charCount - _charPosition);
+            Array.Copy(_decodeChars, _charPosition, buffer, offset, took);
+            _charPosition += took;
+            _charRead += took;
+            return took;
         }
 
         internal async Task<bool> NextResultAsync(CancellationToken token)
         {
             if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
             if (_current is null) throw new InvalidOperationException("The MySQL result stream has not started.");
-            while (!_ended) _ = await TryReadRowAsync(token).ConfigureAwait(false);
+            while (!_ended)
+            {
+                if (await TryReadRowAsync(token).ConfigureAwait(false)) continue;
+            }
             if (!_moreResults) return false;
             var first = await _session._packets.ReadAsync(token).ConfigureAwait(false);
             _moreResults = false;
@@ -655,7 +1195,10 @@ internal sealed class PgMySqlSession : IDisposable
             if (_disposed) return;
             while (true)
             {
-                while (!_ended) _ = await TryReadRowAsync(token).ConfigureAwait(false);
+                while (!_ended)
+                {
+                    if (await TryReadRowAsync(token).ConfigureAwait(false)) continue;
+                }
                 if (!_moreResults) return;
                 var first = await _session._packets.ReadAsync(token).ConfigureAwait(false);
                 _moreResults = false;
@@ -663,7 +1206,7 @@ internal sealed class PgMySqlSession : IDisposable
             }
         }
 
-        public void Dispose() => _disposed = true;
+        public void Dispose() { _row?.Dispose(); _row = null; _disposed = true; }
     }
 
     public void Dispose()
