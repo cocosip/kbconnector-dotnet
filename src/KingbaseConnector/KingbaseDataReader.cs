@@ -153,6 +153,7 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
         return (T)(typeof(T) == typeof(KingbaseNumeric) || typeof(T) == typeof(KingbaseDate) || typeof(T) == typeof(KingbaseMySqlDate) || typeof(T) == typeof(KingbaseMySqlDateTime) ||
             typeof(T) == typeof(KingbaseTimestamp) || typeof(T) == typeof(KingbaseTimestampTz) || typeof(T) == typeof(KingbaseInet) ||
             typeof(T) == typeof(KingbaseMacAddress) || typeof(T) == typeof(KingbaseComposite) ||
+            typeof(T) == typeof(KingbaseComposite[]) ||
             typeof(T) == typeof(KingbaseInet?[]) || typeof(T) == typeof(KingbaseMacAddress?[]) ? value(true) : value(false));
     }
     public override int GetValues(object[] values) => CopyValues(values, provider: false);

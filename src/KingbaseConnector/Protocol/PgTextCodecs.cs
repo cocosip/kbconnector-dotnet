@@ -51,6 +51,7 @@ internal sealed class PgTextCodecs
     {
         if (_catalog.ByOid.TryGetValue(oid, out var declared) && declared.Kind == 'c' && declared.CompositeFields is not null)
             return typeof(KingbaseComposite);
+        if (TryCompositeArray(oid, out _)) return typeof(KingbaseComposite[]);
         var arrayFamily = NetworkArrayFamily(oid);
         if (arrayFamily != 0)
             return (arrayFamily == 1 ? typeof(KingbaseInet?) : typeof(KingbaseMacAddress?)).MakeArrayType();
@@ -87,6 +88,20 @@ internal sealed class PgTextCodecs
                 values[index] = new KingbaseCompositeField(field.Name, typeName, raw, value);
             }
             return new KingbaseComposite(values);
+        }
+        if (TryCompositeArray(oid, out var compositeElement))
+        {
+            if (text is null) return DBNull.Value;
+            ValidateText(text);
+            var (body, lower, upper) = StripArrayBounds(text);
+            var fields = SplitArray(body);
+            if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
+                throw InvalidText();
+            var values = new KingbaseComposite?[fields.Length];
+            for (var index = 0; index < fields.Length; index++)
+                if (fields[index] is { } field)
+                    values[index] = (KingbaseComposite)DecodeProviderSpecific(compositeElement, field, dateStyle, intervalStyle);
+            return values;
         }
         var family = NetworkFamily(oid);
         if (family != 0)
@@ -140,6 +155,16 @@ internal sealed class PgTextCodecs
     {
         if (!_catalog.ByOid.TryGetValue(oid, out var type) || type.Category != 'A' || type.ElementTypeOid == 0) return 0;
         return NetworkFamily(type.ElementTypeOid);
+    }
+
+    bool TryCompositeArray(uint oid, out uint elementOid)
+    {
+        elementOid = 0;
+        if (!_catalog.ByOid.TryGetValue(oid, out var array) || array.Category != 'A' || array.ElementTypeOid == 0 ||
+            !_catalog.ByOid.TryGetValue(array.ElementTypeOid, out var element) ||
+            element.Kind != 'c' || element.CompositeFields is null) return false;
+        elementOid = element.Oid;
+        return true;
     }
 
     internal object Decode(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)

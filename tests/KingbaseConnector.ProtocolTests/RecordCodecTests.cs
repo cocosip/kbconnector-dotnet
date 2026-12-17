@@ -76,7 +76,7 @@ public sealed class RecordCodecTests
     {
         var catalog = await CompositeCatalog();
         var codecs = new PgTextCodecs(catalog);
-        const uint pair = 8006;
+        const uint pair = 8006, pairArray = 8007;
         Assert.Equal(typeof(string[]), codecs.GetFieldType(pair));
         Assert.Equal(typeof(KingbaseComposite), codecs.GetProviderSpecificFieldType(pair));
         Assert.Equal(typeof(string[]), codecs.GetProviderSpecificFieldType(PgTextCodecs.RecordOid));
@@ -103,11 +103,27 @@ public sealed class RecordCodecTests
         var encoded = codecs.Encode(pair, composite);
         Assert.Equal("(\"42\",\"a,b\",\"(7,x)\")", encoded);
         Assert.Equal(composite, Assert.IsType<KingbaseComposite>(codecs.DecodeProviderSpecific(pair, encoded)));
+        Assert.Equal(typeof(string[][]), codecs.GetFieldType(pairArray));
+        Assert.Equal(typeof(KingbaseComposite[]), codecs.GetProviderSpecificFieldType(pairArray));
+        var array = new[] { composite, null };
+        var arrayText = codecs.Encode(pairArray, array);
+        Assert.Contains("NULL", arrayText);
+        Assert.IsType<string[][]>(codecs.Decode(pairArray, arrayText));
+        var decodedArray = Assert.IsType<KingbaseComposite[]>(codecs.DecodeProviderSpecific(pairArray, arrayText));
+        Assert.Equal(2, decodedArray.Length);
+        Assert.Equal(composite, decodedArray[0]);
+        Assert.Null(decodedArray[1]);
+        Assert.Equal(decodedArray, Assert.IsType<KingbaseComposite[]>(codecs.DecodeStreaming(pairArray, arrayText, null, null, true)));
         using var reader = new KingbaseDataReader(
             [new PgTextResult([new("pair", 0, 0, pair, -1, -1)], [new string?[] { text }], "SELECT 1")], catalog);
         Assert.True(reader.Read());
         Assert.Equal(composite, reader.GetFieldValue<KingbaseComposite>(0));
         Assert.Equal(new[] { "42", "a,b", "(7,x)" }, Assert.IsType<string[]>(reader.GetValue(0)));
+        using var arrayReader = new KingbaseDataReader(
+            [new PgTextResult([new("pairs", 0, 0, pairArray, -1, -1)], [new string?[] { arrayText }], "SELECT 1")], catalog);
+        Assert.True(arrayReader.Read());
+        Assert.Equal(decodedArray, arrayReader.GetFieldValue<KingbaseComposite[]>(0));
+        Assert.IsType<string[][]>(arrayReader.GetValue(0));
         var collection = new KingbaseParameterCollection();
         collection.Add(new KingbaseParameter("p", composite) { DataTypeName = "pg_catalog.pair" });
         try
@@ -129,6 +145,7 @@ public sealed class RecordCodecTests
             new PgTypeDescription(8004, 90, "text", -1, 'b', 'S', 0, 0, 0, -1),
             new PgTypeDescription(8005, 90, "bytea", -1, 'b', 'U', 0, 0, 0, -1),
             new PgTypeDescription(PgTextCodecs.RecordOid, 90, "record", -1, 'p', 'P', 0, 0, 0, -1),
+            new PgTypeDescription(8007, 90, "pair_array", -1, 'b', 'A', 0, 8006, 0, -1),
             new PgTypeDescription(8006, 90, "pair", -1, 'c', 'C', 0, 0, 0, -1, "pg_catalog", null, null,
                 [new("id", 8002), new("label", 8004), new("nested", 8008)]),
             new PgTypeDescription(8008, 90, "nested", -1, 'c', 'C', 0, 0, 0, -1, "pg_catalog", null, null,
