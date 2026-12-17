@@ -267,20 +267,36 @@ public sealed partial class KingbaseConnection : DbConnection
     }
     public override void ChangeDatabase(string databaseName)
     {
-        lock (_sync)
-        {
-            OpenSession();
-            if (_owner is not null) throw new InvalidOperationException("A DataSource connection has immutable configuration; create another source.");
-            WaitForIdleProbe();
-            if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
-            if (_transaction is not null || _session!.Queries.TransactionStatus != PgTransactionStatus.Idle)
-                throw new InvalidOperationException("Cannot change databases while a transaction is active.");
-            var settings = new KingbaseConnectionStringBuilder(_settings.ConnectionString) { Database = databaseName };
-            settings.Validate();
-            _settings = settings;
-        }
+        lock (_sync) _settings = PrepareDatabaseChange(databaseName);
         Close();
         Open();
+    }
+#if !NETSTANDARD2_0
+    public override Task ChangeDatabaseAsync(string databaseName, CancellationToken cancellationToken = default) =>
+        ChangeDatabaseCoreAsync(databaseName, cancellationToken);
+#else
+    public Task ChangeDatabaseAsync(string databaseName, CancellationToken cancellationToken = default) =>
+        ChangeDatabaseCoreAsync(databaseName, cancellationToken);
+#endif
+    KingbaseConnectionStringBuilder PrepareDatabaseChange(string databaseName)
+    {
+        OpenSession();
+        if (_owner is not null) throw new InvalidOperationException("A DataSource connection has immutable configuration; create another source.");
+        WaitForIdleProbe();
+        if (_command is not null || _reader is not null || _reloading) throw ActiveOperation();
+        if (_transaction is not null || _session!.Queries.TransactionStatus != PgTransactionStatus.Idle)
+            throw new InvalidOperationException("Cannot change databases while a transaction is active.");
+        var settings = new KingbaseConnectionStringBuilder(_settings.ConnectionString) { Database = databaseName };
+        settings.Validate();
+        return settings;
+    }
+    async Task ChangeDatabaseCoreAsync(string databaseName, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_sync) _settings = PrepareDatabaseChange(databaseName);
+        await CloseAsync().ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        await OpenAsync(cancellationToken).ConfigureAwait(false);
     }
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => BeginLocalTransactionAsync(isolationLevel, CancellationToken.None).GetAwaiter().GetResult();
     /// <summary>Re-reads the server type catalog, for example after a type was dropped and recreated.</summary>

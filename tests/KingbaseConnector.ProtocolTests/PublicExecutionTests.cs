@@ -476,6 +476,41 @@ public sealed class PublicExecutionTests
         connection.Close(); await peer.WaitAsync(guard.Token);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangeDatabaseAsyncReinitializesOrLeavesClosedWithNewConfiguration(bool fail)
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using (var client = await listener.AcceptTcpClientAsync(guard.Token))
+            {
+                using var stream = client.GetStream(); await Initialize(stream, guard.Token);
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            using var next = await listener.AcceptTcpClientAsync(guard.Token);
+            using var nextStream = next.GetStream();
+            var startup = await ReadStartupAsync(nextStream, guard.Token);
+            Assert.Contains("database\0other\0", Encoding.UTF8.GetString(startup));
+            if (fail) await nextStream.WriteAsync(Frame('E', Encoding.UTF8.GetBytes("SFATAL\0C3D000\0Mmissing\0\0")), guard.Token);
+            else await Initialize(nextStream, guard.Token, readStartup: false);
+            Assert.Equal(0, await nextStream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var canceled = new CancellationTokenSource(); canceled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connection.ChangeDatabaseAsync("never", canceled.Token));
+        Assert.Equal(ConnectionState.Open, connection.State);
+        Assert.NotEqual("never", connection.Database);
+        if (fail) await Assert.ThrowsAsync<KingbaseException>(() => connection.ChangeDatabaseAsync("other", guard.Token));
+        else await connection.ChangeDatabaseAsync("other", guard.Token);
+        Assert.Equal("other", connection.Database);
+        Assert.Equal(fail ? ConnectionState.Closed : ConnectionState.Open, connection.State);
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
     [Fact]
     public async Task SynchronizedMalformedAffectedCountPreservesReadySession()
     {
