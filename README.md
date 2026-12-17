@@ -101,7 +101,7 @@ while (await reader.ReadAsync(cancellationToken))
 await query.UnprepareAsync(cancellationToken);
 ```
 
-`SequentialAccess` reads result rows and fields on demand. For native MySQL Text commands, prepared handles use `COM_STMT_EXECUTE` binary rows; unprepared commands use `COM_QUERY`. `GetStream` and `GetTextReader` can consume large BLOB/text fields incrementally. Scalar getters materialize the current field. Input-only native MySQL stored procedures can stream returned rows; batch streaming and procedure output-parameter streaming remain open. Check the [progress tracker](docs/kbconnector-development-progress.md) before relying on mode-specific contracts.
+`SequentialAccess` reads result rows and fields on demand. For native MySQL Text commands, prepared handles use `COM_STMT_EXECUTE` binary rows; unprepared commands use `COM_QUERY`. `GetStream` and `GetTextReader` can consume large BLOB/text fields incrementally. Scalar getters materialize the current field. Input-only native MySQL stored procedures and sequential batches can stream results on demand; procedure output-parameter streaming and batch SchemaOnly combinations remain open. Check the [progress tracker](docs/kbconnector-development-progress.md) before relying on mode-specific contracts.
 
 ## Native MySQL wire
 

@@ -267,6 +267,26 @@ internal sealed class PgMySqlPreparedStatement
 }
 
 /// <summary>Minimal native MySQL wire session: handshake/auth and COM_QUERY text results over an already opened stream.</summary>
+internal interface IPgMySqlResultStream : IDisposable
+{
+    PgTextResult CurrentResult { get; }
+    int RecordsAffected { get; }
+    bool IsDisposed { get; }
+    int CurrentOrdinal { get; }
+    Task<bool> TryReadRowAsync(CancellationToken token);
+    Task<int> SelectColumnAsync(int ordinal, CancellationToken token);
+    Task<string?> GetScalarTextAsync(int ordinal, CancellationToken token);
+    Task<bool> IsNullAsync(int ordinal, CancellationToken token);
+    Task<byte[]?> MaterializeCurrentFieldAsync(int ordinal, CancellationToken token);
+    Task EnsureFieldAsync(int ordinal, bool bytes, CancellationToken token);
+    Task<long> CopyBytesAsync(int ordinal, long position, byte[]? buffer, int offset, int count, CancellationToken token);
+    Task<long> CopyCharsAsync(int ordinal, long position, char[]? buffer, int offset, int count, CancellationToken token);
+    Task<int> ReadCurrentFieldAsync(int ordinal, byte[] buffer, int offset, int count, CancellationToken token);
+    Task<int> ReadCurrentFieldCharsAsync(int ordinal, char[] buffer, int offset, int count, CancellationToken token);
+    Task<bool> NextResultAsync(CancellationToken token);
+    Task DrainAsync(CancellationToken token);
+}
+
 internal sealed class PgMySqlSession : IDisposable
 {
     readonly Stream _stream;
@@ -669,7 +689,7 @@ internal sealed class PgMySqlSession : IDisposable
     }
 
     /// <summary>Streams result rows field-by-field so large BLOB/string values are not materialized as a whole row.</summary>
-    internal sealed class ResultStream : IDisposable
+    internal sealed class ResultStream : IPgMySqlResultStream
     {
         readonly PgMySqlSession _session;
         readonly bool _binary;
@@ -702,10 +722,10 @@ internal sealed class PgMySqlSession : IDisposable
 
         ResultStream(PgMySqlSession session, bool binary) { _session = session; _binary = binary; }
 
-        internal PgTextResult CurrentResult => _current ?? throw new InvalidOperationException("The MySQL result stream is not positioned on a result.");
-        internal int RecordsAffected => _recordsAffected;
-        internal bool IsDisposed => _disposed;
-        internal int CurrentOrdinal => _rowActive && _fieldSelected ? _ordinal : -1;
+        public PgTextResult CurrentResult => _current ?? throw new InvalidOperationException("The MySQL result stream is not positioned on a result.");
+        public int RecordsAffected => _recordsAffected;
+        public bool IsDisposed => _disposed;
+        public int CurrentOrdinal => _rowActive && _fieldSelected ? _ordinal : -1;
 
         internal static async Task<ResultStream> StartAsync(PgMySqlSession session, byte[] first, bool binary, CancellationToken token)
         {
@@ -778,7 +798,7 @@ internal sealed class PgMySqlSession : IDisposable
             _charRead = 0;
         }
 
-        internal async Task<bool> TryReadRowAsync(CancellationToken token)
+        public async Task<bool> TryReadRowAsync(CancellationToken token)
         {
             if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
             if (_ended || _shape is null) return false;
@@ -849,7 +869,7 @@ internal sealed class PgMySqlSession : IDisposable
             ResetRowState();
         }
 
-        internal async Task<int> SelectColumnAsync(int ordinal, CancellationToken token)
+        public async Task<int> SelectColumnAsync(int ordinal, CancellationToken token)
         {
             if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
             if (!_rowActive) throw new InvalidOperationException("The MySQL reader is not positioned on a row.");
@@ -998,7 +1018,7 @@ internal sealed class PgMySqlSession : IDisposable
             return (int)wide;
         }
 
-        internal async Task<string?> GetScalarTextAsync(int ordinal, CancellationToken token)
+        public async Task<string?> GetScalarTextAsync(int ordinal, CancellationToken token)
         {
             await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             if (_scalarCached) return _scalarText;
@@ -1014,10 +1034,10 @@ internal sealed class PgMySqlSession : IDisposable
             return _scalarText;
         }
 
-        internal async Task<bool> IsNullAsync(int ordinal, CancellationToken token) =>
+        public async Task<bool> IsNullAsync(int ordinal, CancellationToken token) =>
             await SelectColumnAsync(ordinal, token).ConfigureAwait(false) < 0;
 
-        internal async Task<byte[]?> MaterializeCurrentFieldAsync(int ordinal, CancellationToken token)
+        public async Task<byte[]?> MaterializeCurrentFieldAsync(int ordinal, CancellationToken token)
         {
             await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             if (_fieldLength < 0) return null;
@@ -1055,7 +1075,7 @@ internal sealed class PgMySqlSession : IDisposable
             }
         }
 
-        internal async Task EnsureFieldAsync(int ordinal, bool bytes, CancellationToken token)
+        public async Task EnsureFieldAsync(int ordinal, bool bytes, CancellationToken token)
         {
             var length = await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             var clr = PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]);
@@ -1064,7 +1084,7 @@ internal sealed class PgMySqlSession : IDisposable
             if (length < 0) throw new InvalidCastException("A NULL column has no field reader.");
         }
 
-        internal async Task<long> CopyBytesAsync(int ordinal, long position, byte[]? buffer, int offset, int count, CancellationToken token)
+        public async Task<long> CopyBytesAsync(int ordinal, long position, byte[]? buffer, int offset, int count, CancellationToken token)
         {
             var length = await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             if (PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]) != typeof(byte[]))
@@ -1086,7 +1106,7 @@ internal sealed class PgMySqlSession : IDisposable
             return await ReadCurrentFieldAsync(ordinal, buffer, offset, count, token).ConfigureAwait(false);
         }
 
-        internal async Task<long> CopyCharsAsync(int ordinal, long position, char[]? buffer, int offset, int count, CancellationToken token)
+        public async Task<long> CopyCharsAsync(int ordinal, long position, char[]? buffer, int offset, int count, CancellationToken token)
         {
             var length = await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             if (PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]) != typeof(string))
@@ -1114,7 +1134,7 @@ internal sealed class PgMySqlSession : IDisposable
             return await ReadCurrentFieldCharsAsync(ordinal, buffer, offset, count, token).ConfigureAwait(false);
         }
 
-        internal async Task<int> ReadCurrentFieldAsync(int ordinal, byte[] buffer, int offset, int count, CancellationToken token)
+        public async Task<int> ReadCurrentFieldAsync(int ordinal, byte[] buffer, int offset, int count, CancellationToken token)
         {
             await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             if (count == 0 || _fieldLength < 0 || _fieldRemaining == 0) return 0;
@@ -1133,7 +1153,7 @@ internal sealed class PgMySqlSession : IDisposable
             return read;
         }
 
-        internal async Task<int> ReadCurrentFieldCharsAsync(int ordinal, char[] buffer, int offset, int count, CancellationToken token)
+        public async Task<int> ReadCurrentFieldCharsAsync(int ordinal, char[] buffer, int offset, int count, CancellationToken token)
         {
             await SelectColumnAsync(ordinal, token).ConfigureAwait(false);
             if (PgMySqlTypeMap.GetClrType(_shape!.Definitions[ordinal]) != typeof(string))
@@ -1175,7 +1195,7 @@ internal sealed class PgMySqlSession : IDisposable
             return took;
         }
 
-        internal async Task<bool> NextResultAsync(CancellationToken token)
+        public async Task<bool> NextResultAsync(CancellationToken token)
         {
             if (_disposed) throw new InvalidOperationException("The MySQL result stream is closed.");
             if (_current is null) throw new InvalidOperationException("The MySQL result stream has not started.");
@@ -1190,7 +1210,7 @@ internal sealed class PgMySqlSession : IDisposable
             return true;
         }
 
-        internal async Task DrainAsync(CancellationToken token)
+        public async Task DrainAsync(CancellationToken token)
         {
             if (_disposed) return;
             while (true)

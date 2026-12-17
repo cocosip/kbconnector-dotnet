@@ -23,7 +23,7 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     int _rowIndex = -1;
     Dictionary<int, object>? _partialValues;
     readonly KingbaseReaderExecution? _streaming;
-    readonly PgMySqlSession.ResultStream? _mySqlStreaming;
+    readonly IPgMySqlResultStream? _mySqlStreaming;
     readonly Action? _mySqlAbort;
     readonly int _mySqlTimeout;
     readonly int _mySqlCleanupTimeout;
@@ -35,7 +35,7 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     internal KingbaseDataReader(KingbaseReaderExecution execution, PgTypeCatalog catalog, CommandBehavior behavior, Action<KingbaseDataReader> onClose)
         : this(new[] { execution.Header! }, catalog, behavior, onClose) => _streaming = execution;
 
-    internal KingbaseDataReader(PgMySqlSession.ResultStream stream, PgTypeCatalog catalog, CommandBehavior behavior, int timeout,
+    internal KingbaseDataReader(IPgMySqlResultStream stream, PgTypeCatalog catalog, CommandBehavior behavior, int timeout,
         int cleanupTimeout, Stopwatch elapsed, Action<KingbaseDataReader> onClose, Action onAbort)
         : this(new[] { stream.CurrentResult }, catalog, behavior, onClose)
     {

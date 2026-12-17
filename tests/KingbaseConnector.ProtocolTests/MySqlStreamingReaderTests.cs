@@ -842,4 +842,118 @@ public sealed class MySqlStreamingReaderTests
         await Task.WhenAll(work).WaitAsync(guard.Token);
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task SequentialBatchExecutesAndStreamsCommandsOnDemand()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var firstRowRead = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var first = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(first);
+            Assert.Equal("SELECT id FROM t", Encoding.UTF8.GetString(first!, 1, first.Length - 1));
+            var seq = await SendHeaderAsync(stream, 1, ("id", 3));
+            await WritePacketAsync(stream, seq++, Row("7"), guard.Token);
+            await firstRowRead.Task.WaitAsync(guard.Token);
+            await WritePacketAsync(stream, seq++, Eof(), guard.Token);
+            var second = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(second);
+            Assert.Equal("UPDATE t SET x=1", Encoding.UTF8.GetString(second!, 1, second.Length - 1));
+            await WritePacketAsync(stream, 1, Ok(affected: 3), guard.Token);
+            var third = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(third);
+            Assert.Equal("SELECT 8", Encoding.UTF8.GetString(third!, 1, third.Length - 1));
+            await SendScalarAsync(stream, "8", guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-batch")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var batch = connection.CreateBatch();
+        batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT id FROM t"));
+        batch.BatchCommands.Add(new KingbaseBatchCommand("UPDATE t SET x=1"));
+        var third = batch.CreateBatchCommand();
+        third.CommandText = "SELECT :v";
+        third.Parameters.Add(new KingbaseParameter("v", 8));
+        batch.BatchCommands.Add(third);
+        await using (var reader = await batch.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token))
+        {
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(7, reader.GetInt32(0));
+            firstRowRead.TrySetResult(null);
+            Assert.False(await reader.ReadAsync(guard.Token));
+            Assert.True(await reader.NextResultAsync(guard.Token));
+            Assert.False(await reader.ReadAsync(guard.Token));
+            Assert.True(await reader.NextResultAsync(guard.Token));
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(8, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+            Assert.False(await reader.NextResultAsync(guard.Token));
+            Assert.Equal(3, reader.RecordsAffected);
+        }
+        Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[0].ExecutionStatus);
+        Assert.Equal(-1, batch.BatchCommands[0].Affected);
+        Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[1].ExecutionStatus);
+        Assert.Equal(3, batch.BatchCommands[1].Affected);
+        Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[2].ExecutionStatus);
+        Assert.Equal(-1, batch.BatchCommands[2].Affected);
+        Assert.Null(batch.FailedCommandIndex);
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task SequentialBatchServerFailureMarksItemAndKeepsConnectionUsable()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = socket.GetStream();
+            await AuthenticateAsync(stream, guard.Token);
+            var first = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(first);
+            Assert.Equal("SELECT id FROM t", Encoding.UTF8.GetString(first!, 1, first.Length - 1));
+            await SendScalarAsync(stream, "7", guard.Token);
+            var second = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(second);
+            Assert.Equal("INSERT bad", Encoding.UTF8.GetString(second!, 1, second.Length - 1));
+            await WritePacketAsync(stream, 1, Error("23000", "Duplicate entry"), guard.Token);
+            var next = await TryReadPacketAsync(stream, guard.Token);
+            Assert.NotNull(next);
+            Assert.Equal("SELECT 1", Encoding.UTF8.GetString(next!, 1, next.Length - 1));
+            await SendScalarAsync(stream, "1", guard.Token);
+            Assert.Null(await TryReadPacketAsync(stream, guard.Token));
+        }, guard.Token);
+        using var dataSource = new KingbaseDataSourceBuilder(ConnectionString(port, "mysql-streaming-batch-failure")).Build();
+        await using var connection = await dataSource.OpenConnectionAsync(guard.Token);
+        using var batch = connection.CreateBatch();
+        batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT id FROM t"));
+        batch.BatchCommands.Add(new KingbaseBatchCommand("INSERT bad"));
+        KingbaseException? error;
+        await using (var reader = await batch.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token))
+        {
+            Assert.True(await reader.ReadAsync(guard.Token));
+            Assert.Equal(7, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+            error = await Assert.ThrowsAsync<KingbaseException>(() => reader.NextResultAsync(guard.Token));
+        }
+        Assert.Equal("23000", error.SqlState);
+        Assert.Equal(1, batch.FailedCommandIndex);
+        Assert.Equal(KingbaseBatchCommandStatus.Succeeded, batch.BatchCommands[0].ExecutionStatus);
+        Assert.Equal(KingbaseBatchCommandStatus.Failed, batch.BatchCommands[1].ExecutionStatus);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        using var next = connection.CreateCommand();
+        next.CommandText = "SELECT 1";
+        Assert.Equal(1, Convert.ToInt32(await next.ExecuteScalarAsync(guard.Token)));
+        await connection.CloseAsync();
+        await peer.WaitAsync(guard.Token);
+    }
 }
