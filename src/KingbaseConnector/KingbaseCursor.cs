@@ -33,21 +33,28 @@ public sealed class KingbaseCursor
 
     /// <summary>Fetches forward rows into a buffered reader; zero fetches all remaining rows.</summary>
     public async Task<KingbaseDataReader> FetchAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchAsync(count, backward: false, streaming: false, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Fetches backward rows into a buffered reader; zero fetches all remaining rows. Requires a scrollable server cursor.</summary>
+    public async Task<KingbaseDataReader> FetchBackwardAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchAsync(count, backward: true, streaming: false, cancellationToken).ConfigureAwait(false);
+
+    async Task<KingbaseDataReader> FetchAsync(int count, bool backward, bool streaming, CancellationToken cancellationToken)
     {
         if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
         if (!IsValid) throw new InvalidOperationException("The Kingbase refcursor is no longer valid on this connection.");
-        using var command = new KingbaseCommand(FetchSql(count), _connection);
-        return await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        using var command = new KingbaseCommand(FetchSql(count, backward), _connection);
+        return await command.ExecuteReaderAsync(streaming ? CommandBehavior.SequentialAccess : CommandBehavior.Default,
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Fetches forward rows into a sequential-access reader; zero fetches all remaining rows.</summary>
     public async Task<KingbaseDataReader> FetchStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
-    {
-        if (count < 0) throw new ArgumentOutOfRangeException(nameof(count));
-        if (!IsValid) throw new InvalidOperationException("The Kingbase refcursor is no longer valid on this connection.");
-        using var command = new KingbaseCommand(FetchSql(count), _connection);
-        return await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false);
-    }
+        => await FetchAsync(count, backward: false, streaming: true, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Fetches backward rows into a sequential-access reader; zero fetches all remaining rows. Requires a scrollable server cursor.</summary>
+    public async Task<KingbaseDataReader> FetchBackwardStreamingAsync(int count = 0, CancellationToken cancellationToken = default)
+        => await FetchAsync(count, backward: true, streaming: true, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Closes the server cursor when it is still valid; an already invalid cursor is a no-op.</summary>
     public async Task CloseAsync(CancellationToken cancellationToken = default)
@@ -61,7 +68,8 @@ public sealed class KingbaseCursor
 
     public override string ToString() => Name;
 
-    string FetchSql(int count) =>
-        (count == 0 ? "FETCH FORWARD ALL" : "FETCH FORWARD " + count.ToString(System.Globalization.CultureInfo.InvariantCulture)) +
+    string FetchSql(int count, bool backward) =>
+        (count == 0 ? "FETCH " + (backward ? "BACKWARD" : "FORWARD") + " ALL" :
+            "FETCH " + (backward ? "BACKWARD " : "FORWARD ") + count.ToString(System.Globalization.CultureInfo.InvariantCulture)) +
         " FROM \"" + Name.Replace("\"", "\"\"") + "\"";
 }

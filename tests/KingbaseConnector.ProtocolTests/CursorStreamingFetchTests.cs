@@ -59,4 +59,57 @@ public sealed class CursorStreamingFetchTests
         connection.Close();
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task BackwardCursorFetchesUseBackwardSqlAndStreaming()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        (string Name, short Size)[] names = [("bool", 1), ("int2", 2), ("int4", 4), ("int8", 8), ("text", -1), ("bytea", -1)];
+        var types = names.Select((type, index) => new PgTypeDescription(type.Name == "int4" ? uint.MaxValue : 9000 + (uint)index,
+                90, type.Name, type.Size, 'b', 'U', 0, 0, 0, -1))
+            .Append(new PgTypeDescription(8200, 90, "refcursor", -1, 'b', 'U', 0, 0, 0, -1)).ToArray();
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = client.GetStream();
+            await Initialize(stream, guard.Token, catalogTypes: types);
+            var call = await ReadExtended(stream, guard.Token);
+            Assert.Contains("SELECT * FROM \"pg_temp\".\"make_cursor\"", Encoding.UTF8.GetString(call[0]), StringComparison.Ordinal);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, 8200), Row(["cur1"]), Complete(), Ready()), guard.Token);
+            var backward = await ReadExtended(stream, guard.Token);
+            Assert.Contains("FETCH BACKWARD 2 FROM \"cur1\"", Encoding.UTF8.GetString(backward[0]), StringComparison.Ordinal);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, uint.MaxValue, 4), Row(["2"]), Row(["1"]), Complete(), Ready()), guard.Token);
+            var all = await ReadExtended(stream, guard.Token);
+            Assert.Contains("FETCH BACKWARD ALL FROM \"cur1\"", Encoding.UTF8.GetString(all[0]), StringComparison.Ordinal);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, uint.MaxValue, 4), Row(["1"]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("pg_temp.make_cursor", connection) { CommandType = CommandType.StoredProcedure };
+        var output = new KingbaseParameter("c0", null) { Direction = ParameterDirection.Output, DataTypeName = "refcursor" };
+        command.Parameters.Add(output);
+        using (var parent = await command.ExecuteReaderAsync(guard.Token))
+        {
+            Assert.True(await parent.ReadAsync(guard.Token));
+            Assert.IsType<KingbaseCursor>(output.Value);
+        }
+        var cursor = Assert.IsType<KingbaseCursor>(output.Value);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => cursor.FetchBackwardAsync(-1, guard.Token));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => cursor.FetchBackwardStreamingAsync(-1, guard.Token));
+        using (var reader = await cursor.FetchBackwardStreamingAsync(2, guard.Token))
+        {
+            Assert.True(await reader.ReadAsync(guard.Token)); Assert.Equal(2, reader.GetInt32(0));
+            Assert.True(await reader.ReadAsync(guard.Token)); Assert.Equal(1, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+        }
+        using (var reader = await cursor.FetchBackwardAsync(0, guard.Token))
+        {
+            Assert.True(await reader.ReadAsync(guard.Token)); Assert.Equal(1, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(guard.Token));
+        }
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
 }
