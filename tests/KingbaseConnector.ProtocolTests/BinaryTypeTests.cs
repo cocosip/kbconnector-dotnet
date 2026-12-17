@@ -152,6 +152,7 @@ public sealed class BinaryTypeTests
         using var command = new KingbaseCommand("SELECT v", connection);
         using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
         Assert.True(await reader.ReadAsync(guard.Token));
+        Assert.Equal(4, reader.GetBytes(0, 0, null, 0, 0));
         await using (var field = reader.GetStream(0))
         {
             var first = new byte[2];

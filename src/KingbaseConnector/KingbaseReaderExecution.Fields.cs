@@ -20,7 +20,7 @@ internal sealed partial class KingbaseReaderExecution
         if (_field is null)
         {
             var value = _materialized ? codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, false) : null;
-            _field = new FieldCursor(_rows!, binary, value, prefixedHex);
+            _field = new FieldCursor(_rows!, binary, value, prefixedHex, length);
         }
         return _field;
     }
@@ -35,7 +35,9 @@ internal sealed partial class KingbaseReaderExecution
         ValidateField(ordinal, true, codecs);
         if (buffer is not null && ordinal == _ordinal && _field is not null && position < _field.Position) throw Backwards();
         _childVersion++;
-        if (buffer is null && (_ordinal != ordinal || _field?.Started != true)) await MaterializeAsync(ordinal, token).ConfigureAwait(false);
+        if (buffer is null && (_ordinal != ordinal || _field?.Started != true) &&
+            !codecs.IsPrefixedHexBinary(Header!.Columns[ordinal].TypeOid))
+            await MaterializeAsync(ordinal, token).ConfigureAwait(false);
         var field = await FieldAsync(ordinal, true, codecs, token).ConfigureAwait(false);
         if (buffer is null && !field.Started && field.MemoryLength is { } known) return known;
         if (buffer is null) { var scratch = field.ByteScratch; while (await field.ReadBytesAsync(scratch, 0, scratch.Length, token).ConfigureAwait(false) != 0) { } return field.Position; }
@@ -97,6 +99,7 @@ internal sealed partial class KingbaseReaderExecution
         readonly char[] _chars = new char[4096];
         readonly byte[]? _memoryBytes;
         readonly string? _memoryText;
+        readonly long? _nativeBinaryLength;
         int _rawPosition;
         int _rawCount;
         int _charPosition;
@@ -109,8 +112,8 @@ internal sealed partial class KingbaseReaderExecution
         internal char[] CharScratch => _charScratch ??= new char[4096];
         internal long Position { get; private set; }
         internal bool Started { get; private set; }
-        internal long? MemoryLength => _memoryBytes?.Length ?? _memoryText?.Length;
-        internal FieldCursor(PgQuerySession.RowExchange rows, bool binary, object? value, bool prefixedHex = false)
+        internal long? MemoryLength => _memoryBytes is not null ? _memoryBytes.Length : _memoryText is not null ? _memoryText.Length : _nativeBinaryLength;
+        internal FieldCursor(PgQuerySession.RowExchange rows, bool binary, object? value, bool prefixedHex = false, long rawLength = -1)
         {
             _rows = rows;
             _binary = binary && !prefixedHex ? new PgByteaDecoder() : null;
@@ -118,6 +121,12 @@ internal sealed partial class KingbaseReaderExecution
             _text = binary ? null : PgBinary.Utf8.GetDecoder();
             _memoryBytes = value as byte[];
             _memoryText = value as string;
+            if (prefixedHex && _memoryBytes is null)
+            {
+                if (rawLength < 2 || (rawLength - 2) % 2 != 0)
+                    throw new FormatException("Invalid streamed native binary hex text.");
+                _nativeBinaryLength = (rawLength - 2) / 2;
+            }
         }
         async Task FillAsync(CancellationToken token)
         {
