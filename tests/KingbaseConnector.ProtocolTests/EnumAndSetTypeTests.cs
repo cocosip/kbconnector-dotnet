@@ -122,6 +122,48 @@ public sealed class EnumAndSetTypeTests
         Assert.Same(DBNull.Value, codecs.Decode(moodDomain.Oid, null));
     }
 
+    [Fact]
+    public async Task EnumAndSetArraysValidateElementLabelsThroughGenericArrayCodec()
+    {
+        var moodArray = new PgTypeDescription(First + 13, SchemaNamespace, "public_mood_array", -1, 'b', 'A', 0, First + 9, 0, -1, "public");
+        var setArray = new PgTypeDescription(First + 14, SchemaNamespace, "sql_mode_array", -1, 'b', 'A', 0, First + 8, 0, -1, "information_schema");
+        var catalog = await LoadWithLabels(new Dictionary<string, string?>
+        {
+            ["public_mood"] = "{sad,ok,\"very happy, indeed\",\"\"}",
+            ["sql_mode_set"] = "{STRICT_TRANS_TABLES,NO_ZERO_DATE}"
+        }, moodArray, setArray);
+        var codecs = new PgTextCodecs(catalog);
+        Assert.Equal(typeof(string[]), codecs.GetFieldType(moodArray.Oid));
+        Assert.Equal(typeof(string[]), codecs.GetProviderSpecificFieldType(moodArray.Oid));
+        var encoded = codecs.Encode(moodArray.Oid, new string?[] { "ok", null, "", "very happy, indeed" });
+        Assert.Equal("{\"ok\",NULL,\"\",\"very happy, indeed\"}", encoded);
+        var decoded = Assert.IsType<string[]>(codecs.Decode(moodArray.Oid, encoded));
+        Assert.Equal(new string?[] { "ok", null, "", "very happy, indeed" }, decoded);
+        Assert.Equal(decoded, Assert.IsType<string[]>(codecs.DecodeStreaming(moodArray.Oid, encoded, null, null, false)));
+        Assert.Equal(decoded, Assert.IsType<string[]>(codecs.DecodeProviderSpecific(moodArray.Oid, encoded)));
+        Assert.Equal("{}", codecs.Encode(moodArray.Oid, Array.Empty<string>()));
+        Assert.Empty(Assert.IsType<string[]>(codecs.Decode(moodArray.Oid, "{}")));
+        Assert.Throws<FormatException>(() => codecs.Encode(moodArray.Oid, new[] { "ok", "BOGUS" }));
+        Assert.Throws<FormatException>(() => codecs.Decode(moodArray.Oid, "{\"ok\",BOGUS}"));
+        Assert.Throws<FormatException>(() => codecs.DecodeStreaming(moodArray.Oid, "{\"ok\",BOGUS}", null, null, false));
+        var setEncoded = codecs.Encode(setArray.Oid, new[] { "", "NO_ZERO_DATE,STRICT_TRANS_TABLES" });
+        Assert.Equal("{\"\",\"NO_ZERO_DATE,STRICT_TRANS_TABLES\"}", setEncoded);
+        Assert.Equal(new[] { "", "NO_ZERO_DATE,STRICT_TRANS_TABLES" },
+            Assert.IsType<string[]>(codecs.Decode(setArray.Oid, setEncoded)));
+        Assert.Throws<FormatException>(() => codecs.Encode(setArray.Oid, new[] { "BOGUS" }));
+        Assert.Throws<FormatException>(() => codecs.Decode(setArray.Oid, "{\"BOGUS\"}"));
+        var collection = new KingbaseParameterCollection();
+        collection.Add(new KingbaseParameter("p", new string?[] { "ok", null }) { DataTypeName = "public.public_mood_array", DbType = DbType.String });
+        try
+        {
+            var binding = PgParameterBindings.Create("SELECT :p", collection, catalog, KingbaseCompatibilityMode.MySql, true);
+            var parameter = Assert.Single(binding.Parameters);
+            Assert.Equal(moodArray.Oid, parameter.TypeOid);
+            Assert.Equal(new string?[] { "ok", null }, Assert.IsType<string[]>(parameter.Value));
+        }
+        finally { collection.Clear(); }
+    }
+
     [Theory]
     [InlineData("routine_type_enum", 'N', 0, 0)]
     [InlineData("routine_type_enum", 'E', 23, 0)]
