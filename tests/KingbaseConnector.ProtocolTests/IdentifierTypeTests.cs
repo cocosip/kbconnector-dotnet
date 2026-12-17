@@ -14,11 +14,11 @@ public sealed class IdentifierTypeTests
         ("name", 64, 6023, 'S'), ("char", 1, 0, 'S'),
         ("regclass", 4, 0, 'N'), ("regproc", 4, 0, 'N'), ("regprocedure", 4, 0, 'N'), ("regoper", 4, 0, 'N'),
         ("regoperator", 4, 0, 'N'), ("regtype", 4, 0, 'N'), ("regconfig", 4, 0, 'N'), ("regdictionary", 4, 0, 'N'),
-        ("regnamespace", 4, 0, 'N'), ("regrole", 4, 0, 'N'),
+        ("regnamespace", 4, 0, 'N'), ("regrole", 4, 0, 'N'), ("regcollation", 4, 0, 'N'),
         ("xid", 4, 0, 'U'), ("cid", 4, 0, 'U')
     ];
     static readonly string[] IdentifierNames = ["name", "char", "regclass", "regproc", "regprocedure", "regoper",
-        "regoperator", "regtype", "regconfig", "regdictionary", "regnamespace", "regrole", "xid", "cid"];
+        "regoperator", "regcollation", "regtype", "regconfig", "regdictionary", "regnamespace", "regrole", "xid", "cid"];
     const uint First = 6016;
     static readonly Task<PgTypeCatalog> Catalog = Load();
     static uint Oid(string name) => First + (uint)Array.FindIndex(Layouts, item => item.Name == name);
@@ -34,6 +34,7 @@ public sealed class IdentifierTypeTests
         { "regproc", "now", typeof(string) },
         { "regtype", "integer", typeof(string) },
         { "regrole", "system", typeof(string) },
+        { "regcollation", "pg_catalog.\"C\"", typeof(string) },
         { "xid", "0", typeof(uint) },
         { "xid", "4294967295", typeof(uint) },
         { "cid", "42", typeof(uint) }
@@ -210,4 +211,3 @@ public sealed class IdentifierTypeTests
             KingbaseCompatibilityMode.PostgreSql, KingbaseCompatibilityMode.PostgreSql, null, null));
     }
 }
-

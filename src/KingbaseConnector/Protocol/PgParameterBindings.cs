@@ -174,7 +174,7 @@ internal sealed class PgParameterBindings
     // provider type with the same CLR value shape (text-family strings, or OID-style UInt32).
     static bool TryProvider(string name, out KingbaseDbType provider)
     {
-        if (name is "name" or "regproc" or "regprocedure" or "regoper" or "regoperator" or "regclass" or "regtype" or
+        if (name is "name" or "regproc" or "regprocedure" or "regoper" or "regoperator" or "regclass" or "regcollation" or "regtype" or
             "regconfig" or "regdictionary" or "regnamespace" or "regrole") { provider = KingbaseDbType.Text; return true; }
         if (name == "char") { provider = KingbaseDbType.Char; return true; }
         if (name is "xid" or "cid") { provider = KingbaseDbType.Oid; return true; }

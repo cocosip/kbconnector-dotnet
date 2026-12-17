@@ -416,7 +416,7 @@ internal sealed class PgTextCodecs
             "text" or "varchar" or "bpchar" or "json" or "jsonb" or "xml" => (typeof(string), -1),
             "name" => (typeof(string), 64),
             "char" => (typeof(string), 1),
-            "regproc" or "regprocedure" or "regoper" or "regoperator" or "regclass" or "regtype" or "regconfig" or
+            "regproc" or "regprocedure" or "regoper" or "regoperator" or "regclass" or "regcollation" or "regtype" or "regconfig" or
                 "regdictionary" or "regnamespace" or "regrole" => (typeof(string), 4),
             "xid" or "cid" => (typeof(uint), 4),
             // A catalogued type without a codec keeps the explicit text path; binary formats stay unsupported.
