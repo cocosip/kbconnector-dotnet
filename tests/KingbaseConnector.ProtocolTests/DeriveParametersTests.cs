@@ -167,4 +167,68 @@ public sealed class DeriveParametersTests
         Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.FindMatchingOverload(overloads, ["int4"],
             name => name == "f_exact" ? exact : defaulted, out _));
     }
+
+    [Fact]
+    public void NamedArgumentsMatchDeclaredNamesOutOfOrderAndAllowDefaultedOmissions()
+    {
+        var table = Table();
+        Add(table, 1, "required", "IN", "int4");
+        Add(table, 2, "optional", "IN", "text", "'fallback'::text");
+        Add(table, 3, "tail", "IN", "int4", "0");
+        Add(table, 4, "out", "OUT", "text");
+        var functions = Functions("f_named");
+        DataTable ParametersFor(string name) => table;
+
+        Assert.Same(table, KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["required"] = "integer" }, ParametersFor, out var oneSpecific));
+        Assert.Equal("f_named", oneSpecific);
+        Assert.Same(table, KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["TAIL"] = "int4", ["required"] = "int4" }, ParametersFor, out _));
+        Assert.Same(table, KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["optional"] = "text", ["required"] = "int4", ["tail"] = "int4" }, ParametersFor, out _));
+        Assert.Null(KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["optional"] = "text" }, ParametersFor, out _));
+        Assert.Null(KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string>(), ParametersFor, out _));
+    }
+
+    [Fact]
+    public void NamedArgumentsRejectUnknownWrongTypeAndAmbiguousDeclarations()
+    {
+        var table = Table();
+        Add(table, 1, "x", "IN", "int4");
+        var functions = Functions("f_named");
+        Assert.Null(KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["x"] = "int4", ["missing"] = "int4" }, _ => table, out _));
+        Assert.Null(KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["x"] = "text" }, _ => table, out _));
+        Assert.Null(KingbaseCommandBuilder.FindMatchingNamedOverload(functions,
+            new Dictionary<string, string> { ["out"] = "text" }, _ => table, out _));
+
+        var second = Table();
+        Add(second, 1, "x", "IN", "numeric");
+        var overloads = Functions("f_int", "f_text");
+        Assert.Same(table, KingbaseCommandBuilder.FindMatchingNamedOverload(overloads,
+            new Dictionary<string, string> { ["x"] = "int4" },
+            name => name == "f_int" ? table : second, out var matchedSpecific));
+        Assert.Equal("f_int", matchedSpecific);
+
+        var ambiguousFirst = Table(); Add(ambiguousFirst, 1, "x", "IN", "int4");
+        var ambiguousSecond = Table(); Add(ambiguousSecond, 1, "x", "IN", "int4");
+        Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.FindMatchingNamedOverload(Functions("f_a", "f_b"),
+            new Dictionary<string, string> { ["x"] = "int4" },
+            name => name == "f_a" ? ambiguousFirst : ambiguousSecond, out _));
+    }
+
+    [Fact]
+    public void NamedArgumentDictionaryIsValidatedBeforeUse()
+    {
+        using var connection = new KingbaseConnection("Host=localhost;Database=test;Username=test");
+        using var command = new KingbaseCommand("r", connection);
+        Assert.Throws<ArgumentNullException>(() => KingbaseCommandBuilder.DeriveParameters(command, (IReadOnlyDictionary<string, string>)null!));
+        Assert.Throws<ArgumentException>(() => KingbaseCommandBuilder.DeriveParameters(command, new Dictionary<string, string> { [" "] = "int4" }));
+        Assert.Throws<ArgumentException>(() => KingbaseCommandBuilder.DeriveParameters(command, new Dictionary<string, string> { ["x"] = " " }));
+        Assert.Throws<ArgumentException>(() => KingbaseCommandBuilder.DeriveParameters(command,
+            new Dictionary<string, string> { ["x"] = "int4", ["X"] = "int4" }));
+    }
 }

@@ -59,6 +59,14 @@ public sealed class DeriveParametersLiveTests
             intOverload.Parameters[0].Value = 5;
             Assert.Equal(5, await intOverload.ExecuteScalarAsync(token));
 
+            using var namedOverload = new KingbaseCommand("pg_temp.kbc_derive", connection);
+            KingbaseCommandBuilder.DeriveParameters(namedOverload, new Dictionary<string, string> { ["value"] = "text" });
+            Assert.Equal(3, namedOverload.Parameters.Count);
+            Assert.Equal("text", Assert.IsType<KingbaseParameter>(namedOverload.Parameters[0]).DataTypeName);
+            namedOverload.Parameters[0].Value = "named";
+            await namedOverload.ExecuteNonQueryAsync(token);
+            Assert.Equal("named?", namedOverload.Parameters[1].Value);
+
             using var unmatched = new KingbaseCommand("pg_temp.kbc_derive", connection);
             Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.DeriveParameters(unmatched, "int8"));
 

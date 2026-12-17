@@ -21,7 +21,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     public KingbaseCommandBuilder(KingbaseDataAdapter? adapter) => DataAdapter = adapter;
 
     /// <summary>Fills the command's parameters from the declared arguments of a routine, in ordinal order.</summary>
-    public static void DeriveParameters(KingbaseCommand command) => DeriveParametersCore(command, null);
+    public static void DeriveParameters(KingbaseCommand command) => DeriveParametersCore(command, null, null);
 
     /// <summary>Fills the command's parameters from the one overload matching the supplied call-argument type names.</summary>
     public static void DeriveParameters(KingbaseCommand command, params string[] argumentTypes)
@@ -30,10 +30,29 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         if (argumentTypes is null) throw new ArgumentNullException(nameof(argumentTypes));
         foreach (var type in argumentTypes)
             if (string.IsNullOrWhiteSpace(type)) throw new ArgumentException("Argument type names must not be empty.", nameof(argumentTypes));
-        DeriveParametersCore(command, argumentTypes);
+        DeriveParametersCore(command, argumentTypes, null);
     }
 
-    static void DeriveParametersCore(KingbaseCommand command, string[]? argumentTypes)
+    /// <summary>Fills the command's parameters from the one overload matching the supplied call-argument names and type names.</summary>
+    public static void DeriveParameters(KingbaseCommand command, IReadOnlyDictionary<string, string> namedArgumentTypes)
+    {
+        if (command is null) throw new ArgumentNullException(nameof(command));
+        if (namedArgumentTypes is null) throw new ArgumentNullException(nameof(namedArgumentTypes));
+        var normalized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var argument in namedArgumentTypes)
+        {
+            if (string.IsNullOrWhiteSpace(argument.Key))
+                throw new ArgumentException("Named argument names must not be empty.", nameof(namedArgumentTypes));
+            if (string.IsNullOrWhiteSpace(argument.Value))
+                throw new ArgumentException("Argument type names must not be empty.", nameof(namedArgumentTypes));
+            if (normalized.ContainsKey(argument.Key))
+                throw new ArgumentException("Named arguments cannot contain names differing only by case.", nameof(namedArgumentTypes));
+            normalized.Add(argument.Key, argument.Value);
+        }
+        DeriveParametersCore(command, null, normalized);
+    }
+
+    static void DeriveParametersCore(KingbaseCommand command, string[]? argumentTypes, IReadOnlyDictionary<string, string>? namedArgumentTypes)
     {
         if (command is null) throw new ArgumentNullException(nameof(command));
         var connection = command.Connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
@@ -48,7 +67,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
                 throw new InvalidOperationException("A routine name cannot contain empty or whitespace-padded parts.");
         if (parts.Length == 3)
         {
-            DerivePackageParameters(command, connection, Strip(parts[0]), Strip(parts[1]), Strip(parts[2]), argumentTypes);
+            DerivePackageParameters(command, connection, Strip(parts[0]), Strip(parts[1]), Strip(parts[2]), argumentTypes, namedArgumentTypes);
             return;
         }
         var schema = parts.Length == 2 ? Strip(parts[0]) : null;
@@ -67,7 +86,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         var schemas = found.Rows.Cast<DataRow>().Select(row => (string)row["ROUTINE_SCHEMA"]).Distinct().ToArray();
         if (schemas.Length > 1)
             throw new InvalidOperationException($"The routine '{routine}' exists in several schemas; qualify it with a schema name.");
-        if (argumentTypes is null)
+        if (argumentTypes is null && namedArgumentTypes is null)
         {
             if (found.Rows.Count > 1)
                 throw new NotSupportedException("Deriving parameters for an overloaded routine is unsupported; supply explicit call-argument type names.");
@@ -76,10 +95,15 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
             Populate(command, connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specific, null]));
             return;
         }
-        var selected = FindMatchingOverload(found, argumentTypes,
-            specificName => connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specificName, null]), out _);
+        var parametersFor = new Func<string, DataTable>(specificName =>
+            connection.GetSchema("ProcedureParameters", [null, schemas[0], routine, specificName, null]));
+        var selected = namedArgumentTypes is not null
+            ? FindMatchingNamedOverload(found, namedArgumentTypes, parametersFor, out _)
+            : FindMatchingOverload(found, argumentTypes!, parametersFor, out _);
         if (selected is null)
-            throw new InvalidOperationException($"No overload of routine '{routine}' matches the supplied argument types.");
+            throw new InvalidOperationException(namedArgumentTypes is not null
+                ? $"No overload of routine '{routine}' matches the supplied argument names and types."
+                : $"No overload of routine '{routine}' matches the supplied argument types.");
         command.CommandType = CommandType.StoredProcedure;
         Populate(command, selected);
     }
@@ -104,7 +128,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         "ORDER BY p.oid, x.position";
 
     static void DerivePackageParameters(KingbaseCommand command, KingbaseConnection connection,
-        string schema, string package, string routine, string[]? argumentTypes)
+        string schema, string package, string routine, string[]? argumentTypes, IReadOnlyDictionary<string, string>? namedArgumentTypes)
     {
         var found = new DataTable();
         found.Columns.Add("SPECIFIC_NAME", typeof(string));
@@ -140,15 +164,20 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         if (found.Rows.Count == 0)
             throw new InvalidOperationException($"The routine '{routine}' was not found.");
         DataTable parameters;
-        if (argumentTypes is null)
+        if (argumentTypes is null && namedArgumentTypes is null)
         {
             if (found.Rows.Count > 1)
                 throw new NotSupportedException("Deriving parameters for an overloaded routine is unsupported; supply explicit call-argument type names.");
             parameters = bySpecific[(string)found.Rows[0]["SPECIFIC_NAME"]];
         }
+        else if (namedArgumentTypes is not null)
+        {
+            parameters = FindMatchingNamedOverload(found, namedArgumentTypes, specific => bySpecific[specific], out _)
+                ?? throw new InvalidOperationException($"No overload of routine '{routine}' matches the supplied argument names and types.");
+        }
         else
         {
-            parameters = FindMatchingOverload(found, argumentTypes, specific => bySpecific[specific], out _)
+            parameters = FindMatchingOverload(found, argumentTypes!, specific => bySpecific[specific], out _)
                 ?? throw new InvalidOperationException($"No overload of routine '{routine}' matches the supplied argument types.");
         }
         command.CommandType = CommandType.StoredProcedure;
@@ -212,6 +241,44 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
 
     static bool HasParameterDefault(DataRow row) =>
         row.Table.Columns.Contains("PARAMETER_DEFAULT") && row["PARAMETER_DEFAULT"] is string { Length: > 0 };
+
+    internal static DataTable? FindMatchingNamedOverload(DataTable found, IReadOnlyDictionary<string, string> argumentTypes,
+        Func<string, DataTable> parametersFor, out string? specific)
+    {
+        DataTable? selected = null;
+        specific = null;
+        foreach (var row in found.Rows.Cast<DataRow>())
+        {
+            var candidate = (string)row["SPECIFIC_NAME"];
+            var parameters = parametersFor(candidate);
+            if (!NamedArgumentsMatch(parameters, argumentTypes)) continue;
+            if (selected is not null)
+                throw new InvalidOperationException("More than one routine overload matches the supplied argument names and types.");
+            selected = parameters;
+            specific = candidate;
+        }
+        return selected;
+    }
+
+    static bool NamedArgumentsMatch(DataTable parameters, IReadOnlyDictionary<string, string> argumentTypes)
+    {
+        var callArguments = parameters.Rows.Cast<DataRow>()
+            .OrderBy(row => Convert.ToInt32(row["ORDINAL_POSITION"], CultureInfo.InvariantCulture))
+            .Where(row => row["PARAMETER_MODE"] as string is not ("OUT" or "TABLE"))
+            .ToArray();
+        var matched = new bool[callArguments.Length];
+        foreach (var argument in argumentTypes)
+        {
+            var position = Array.FindIndex(callArguments, row =>
+                row["PARAMETER_NAME"] is string name && string.Equals(name, argument.Key, StringComparison.OrdinalIgnoreCase));
+            if (position < 0 || matched[position] ||
+                !TypeNameMatches(callArguments[position]["UDT_NAME"] as string, argument.Value)) return false;
+            matched[position] = true;
+        }
+        for (var index = 0; index < callArguments.Length; index++)
+            if (!matched[index] && !HasParameterDefault(callArguments[index])) return false;
+        return true;
+    }
 
     static bool TypeNameMatches(string? actual, string expected) =>
         actual is not null && NormalizeTypeName(actual) == NormalizeTypeName(expected);

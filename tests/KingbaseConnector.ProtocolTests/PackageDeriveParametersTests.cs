@@ -62,7 +62,7 @@ public sealed class PackageDeriveParametersTests
         {
             using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
             await Initialize(stream, guard.Token);
-            for (var query = 0; query < 4; query++)
+            for (var query = 0; query < 5; query++)
             {
                 await ReadPackageLookup(stream, guard.Token);
                 await stream.WriteAsync(Result(
@@ -92,6 +92,11 @@ public sealed class PackageDeriveParametersTests
         }
         using (var unmatched = new KingbaseCommand("kb_schema.kb_pkg.twice", connection))
             Assert.Throws<InvalidOperationException>(() => KingbaseCommandBuilder.DeriveParameters(unmatched, "int8"));
+        using (var named = new KingbaseCommand("kb_schema.kb_pkg.twice", connection))
+        {
+            KingbaseCommandBuilder.DeriveParameters(named, new Dictionary<string, string> { ["x"] = "text" });
+            Assert.Equal("text", Assert.IsType<KingbaseParameter>(Assert.Single(named.Parameters.Cast<KingbaseParameter>())).DataTypeName);
+        }
         connection.Close(); await peer.WaitAsync(guard.Token);
     }
 
