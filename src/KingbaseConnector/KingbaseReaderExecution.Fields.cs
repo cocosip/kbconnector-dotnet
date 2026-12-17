@@ -14,14 +14,13 @@ internal sealed partial class KingbaseReaderExecution
     async Task<FieldCursor> FieldAsync(int ordinal, bool binary, PgTextCodecs codecs, CancellationToken token)
     {
         ValidateField(ordinal, binary, codecs);
-        // The field decoders stream the bytea escape, so a 0x-hex native binary value must be materialized first.
-        if (!_materialized && codecs.NeedsMaterializedBytes(Header!.Columns[ordinal].TypeOid)) await MaterializeAsync(ordinal, token).ConfigureAwait(false);
+        var prefixedHex = codecs.IsPrefixedHexBinary(Header!.Columns[ordinal].TypeOid);
         var length = await SelectAsync(ordinal, token).ConfigureAwait(false);
         if (length == -1) throw new InvalidCastException("A NULL column has no field reader.");
         if (_field is null)
         {
             var value = _materialized ? codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, false) : null;
-            _field = new FieldCursor(_rows!, binary, value);
+            _field = new FieldCursor(_rows!, binary, value, prefixedHex);
         }
         return _field;
     }
@@ -92,6 +91,7 @@ internal sealed partial class KingbaseReaderExecution
     {
         readonly PgQuerySession.RowExchange _rows;
         readonly PgByteaDecoder? _binary;
+        readonly PgPrefixedHexDecoder? _hex;
         readonly Decoder? _text;
         readonly byte[] _raw = new byte[8192];
         readonly char[] _chars = new char[4096];
@@ -110,8 +110,15 @@ internal sealed partial class KingbaseReaderExecution
         internal long Position { get; private set; }
         internal bool Started { get; private set; }
         internal long? MemoryLength => _memoryBytes?.Length ?? _memoryText?.Length;
-        internal FieldCursor(PgQuerySession.RowExchange rows, bool binary, object? value)
-        { _rows = rows; _binary = binary ? new PgByteaDecoder() : null; _text = binary ? null : PgBinary.Utf8.GetDecoder(); _memoryBytes = value as byte[]; _memoryText = value as string; }
+        internal FieldCursor(PgQuerySession.RowExchange rows, bool binary, object? value, bool prefixedHex = false)
+        {
+            _rows = rows;
+            _binary = binary && !prefixedHex ? new PgByteaDecoder() : null;
+            _hex = binary && prefixedHex ? new PgPrefixedHexDecoder() : null;
+            _text = binary ? null : PgBinary.Utf8.GetDecoder();
+            _memoryBytes = value as byte[];
+            _memoryText = value as string;
+        }
         async Task FillAsync(CancellationToken token)
         {
             if (_rawPosition != _rawCount || _rows.ColumnRemaining == 0) return;
@@ -132,8 +139,16 @@ internal sealed partial class KingbaseReaderExecution
                 while (!_complete)
                 {
                     await FillAsync(token).ConfigureAwait(false);
-                    var written = _binary!.Convert(_raw, _rawPosition, _rawCount - _rawPosition, buffer, offset, count, out var consumed); _rawPosition += consumed;
-                    if (_rawPosition == _rawCount && _rows.ColumnRemaining == 0) { _binary.Complete(); _complete = true; }
+                    int consumed;
+                    var written = _hex is not null
+                        ? _hex.Convert(_raw, _rawPosition, _rawCount - _rawPosition, buffer, offset, count, out consumed)
+                        : _binary!.Convert(_raw, _rawPosition, _rawCount - _rawPosition, buffer, offset, count, out consumed);
+                    _rawPosition += consumed;
+                    if (_rawPosition == _rawCount && _rows.ColumnRemaining == 0)
+                    {
+                        if (_hex is not null) _hex.Complete(); else _binary!.Complete();
+                        _complete = true;
+                    }
                     if (written != 0) { Position += written; return written; }
                 }
                 return 0;

@@ -21,7 +21,7 @@ public sealed class BinaryTypeTests
         Assert.Equal(name, type.CodecName);
         Assert.Equal(-1, type.Size);
         Assert.Equal(typeof(byte[]), new PgTextCodecs(catalog).GetFieldType(type.Oid));
-        Assert.True(new PgTextCodecs(catalog).NeedsMaterializedBytes(type.Oid));
+        Assert.True(new PgTextCodecs(catalog).IsPrefixedHexBinary(type.Oid));
     }
 
     [Theory]
@@ -46,6 +46,36 @@ public sealed class BinaryTypeTests
     {
         var catalog = await Load(KingbaseCompatibilityMode.SqlServer, "varbinary", "sqlserver_varbinaryin", "sqlserver_varbinaryout", 'U');
         Assert.Throws<FormatException>(() => new PgTextCodecs(catalog).Decode(catalog.ByName["sys.varbinary"].Oid, text));
+    }
+
+    [Fact]
+    public void PrefixedHexDecoderHandlesChunkBoundariesAndMalformedInput()
+    {
+        Assert.Equal(new byte[] { 0x61, 0x62 }, DecodePrefixedHex(["0", "x6", "16", "2"]));
+        Assert.Empty(DecodePrefixedHex(["0X"]));
+        Assert.Throws<FormatException>(() => DecodePrefixedHex(["0x6"]));
+        Assert.Throws<FormatException>(() => DecodePrefixedHex(["0x6z"]));
+        Assert.Throws<FormatException>(() => DecodePrefixedHex(["1x00"]));
+    }
+
+    static byte[] DecodePrefixedHex(string[] chunks)
+    {
+        var decoder = new PgPrefixedHexDecoder();
+        var output = new byte[64];
+        var bytes = new List<byte>();
+        foreach (var chunk in chunks)
+        {
+            var input = System.Text.Encoding.ASCII.GetBytes(chunk);
+            var position = 0;
+            while (position < input.Length)
+            {
+                var written = decoder.Convert(input, position, input.Length - position, output, 0, output.Length, out var consumed);
+                position += consumed;
+                bytes.AddRange(output.Take(written));
+            }
+        }
+        decoder.Complete();
+        return bytes.ToArray();
     }
 
     [Fact]
@@ -92,10 +122,11 @@ public sealed class BinaryTypeTests
     }
 
     [Fact]
-    public async Task SequentialFieldAccessMaterializesPrefixedBinaryValues()
+    public async Task SequentialFieldStreamingDecodesPrefixedBinaryBeforeRemainderArrives()
     {
         using var listener = PublicExecutionTests.Listen();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var remainderGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var peer = Task.Run(async () =>
         {
             using var client = await listener.AcceptTcpClientAsync(guard.Token);
@@ -103,8 +134,15 @@ public sealed class BinaryTypeTests
             await PublicExecutionTests.Initialize(stream, guard.Token, mode: "mysql",
                 nativeCatalogResponse: Join(Description(16), Join(Row(NativeRow(20000, "binary", "binaryin", "binaryout", 'S'))), Complete(), Ready()));
             await PublicExecutionTests.ReadExtended(stream, guard.Token);
-            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, 20000), Row(["0x6162"]),
-                Frame('C', System.Text.Encoding.ASCII.GetBytes("SELECT 1\0")), Ready()), guard.Token);
+            var data = System.Text.Encoding.ASCII.GetBytes("0x61626364");
+            var payload = Join(new byte[] { 0, 1 }, Int32(data.Length), data);
+            var frame = Join(new[] { (byte)'D' }, Int32(payload.Length + 4), payload);
+            var split = 1 + 4 + 2 + 4 + 6;
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, 20000)), guard.Token);
+            await stream.WriteAsync(frame.AsMemory(0, split), guard.Token);
+            await remainderGate.Task.WaitAsync(guard.Token);
+            await stream.WriteAsync(frame.AsMemory(split), guard.Token);
+            await stream.WriteAsync(Join(Frame('C', System.Text.Encoding.ASCII.GetBytes("SELECT 1\0")), Ready()), guard.Token);
             Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
         }, guard.Token);
         var settings = PublicExecutionTests.Settings(listener);
@@ -115,10 +153,14 @@ public sealed class BinaryTypeTests
         using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, guard.Token);
         Assert.True(await reader.ReadAsync(guard.Token));
         await using (var field = reader.GetStream(0))
-        using (var memory = new MemoryStream())
         {
+            var first = new byte[2];
+            Assert.Equal(2, await field.ReadAsync(first, 0, first.Length, guard.Token));
+            Assert.Equal(new byte[] { 0x61, 0x62 }, first);
+            remainderGate.SetResult(true);
+            using var memory = new MemoryStream();
             await field.CopyToAsync(memory, guard.Token);
-            Assert.Equal(new byte[] { 0x61, 0x62 }, memory.ToArray());
+            Assert.Equal(new byte[] { 0x63, 0x64 }, memory.ToArray());
         }
         Assert.False(await reader.ReadAsync(guard.Token));
         connection.Close();

@@ -16,7 +16,7 @@ internal sealed class PgTextCodecs
     internal PgTextCodecs(PgTypeCatalog catalog) => _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
     internal Type GetFieldType(uint oid) => Resolve(oid).ClrType;
     // sys.binary/sys.varbinary text is 0x-prefixed hex, which the bytea field decoder cannot stream.
-    internal bool NeedsMaterializedBytes(uint oid) =>
+    internal bool IsPrefixedHexBinary(uint oid) =>
         _catalog.ByOid.TryGetValue(oid, out var type) && EffectiveCodec(type) is "binary" or "varbinary";
     // The placeholder marks a catalogued row whose scalar meaning the driver has not proven.
     internal const string PlaceholderText = "string";
