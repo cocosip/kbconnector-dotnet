@@ -55,14 +55,7 @@ public readonly struct KingbaseMacAddress : IEquatable<KingbaseMacAddress>
     public KingbaseMacAddress(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException("A MAC address is required.", nameof(text));
-        var parts = text.Split(':');
-        if (parts.Length is not (6 or 8)) throw new FormatException("A MAC address requires six or eight bytes.");
-        var bytes = new byte[parts.Length];
-        for (var index = 0; index < parts.Length; index++)
-        {
-            if (parts[index].Length != 2 || !byte.TryParse(parts[index], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out bytes[index]))
-                throw new FormatException("A MAC address byte requires two hexadecimal digits.");
-        }
+        if (!TryParse(text, out var bytes)) throw new FormatException("A MAC address requires six or eight bytes.");
         Bytes = bytes;
         Text = string.Join(":", bytes.Select(value => value.ToString("x2", CultureInfo.InvariantCulture)));
     }
@@ -78,4 +71,36 @@ public readonly struct KingbaseMacAddress : IEquatable<KingbaseMacAddress>
     public override int GetHashCode() => Text?.GetHashCode() ?? 0;
     public static bool operator ==(KingbaseMacAddress left, KingbaseMacAddress right) => left.Equals(right);
     public static bool operator !=(KingbaseMacAddress left, KingbaseMacAddress right) => !left.Equals(right);
+
+    // PostgreSQL accepts colon, hyphen or dot grouped forms as well as an unseparated hexadecimal string.
+    static bool TryParse(string text, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        string hex;
+        var separator = text.IndexOfAny(new[] { ':', '-', '.' });
+        if (separator >= 0)
+        {
+            var sep = text[separator];
+            var parts = text.Split(sep);
+            if (parts.Length < 2 || parts.Any(part => part.Length == 0)) return false;
+            if (sep == '.')
+            {
+                if (parts.Any(part => part.Length != 4)) return false;
+                hex = string.Concat(parts);
+            }
+            else
+            {
+                var length = parts[0].Length;
+                if (length is not (2 or 4 or 6 or 8) || parts.Any(part => part.Length != length)) return false;
+                hex = string.Concat(parts);
+                if (hex.Length is not (12 or 16)) return false;
+            }
+        }
+        else hex = text;
+        if (hex.Length is not (12 or 16) || hex.Any(character => !Uri.IsHexDigit(character))) return false;
+        bytes = new byte[hex.Length / 2];
+        for (var index = 0; index < bytes.Length; index++)
+            if (!byte.TryParse(hex.Substring(index * 2, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out bytes[index])) return false;
+        return true;
+    }
 }

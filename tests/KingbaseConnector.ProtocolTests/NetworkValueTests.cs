@@ -42,8 +42,27 @@ public sealed class NetworkValueTests
         Assert.Equal(6, mac.Bytes.Length);
         Assert.False(mac.IsEightByte);
         Assert.True(new KingbaseMacAddress("08:00:2b:01:02:03:04:05").IsEightByte);
+        foreach (var alternative in new[]
+        {
+            "08-00-2B-01-02-03", "08002b:010203", "08002b-010203", "0800.2b01.0203", "0800-2b01-0203", "08002b010203"
+        })
+        {
+            var parsed = new KingbaseMacAddress(alternative);
+            Assert.Equal("08:00:2b:01:02:03", parsed.Text);
+            Assert.Equal(mac.Bytes, parsed.Bytes);
+            Assert.False(parsed.IsEightByte);
+        }
+        foreach (var alternative in new[] { "08-00-2b-01-02-03-04-05", "08002b0102030405", "0800.2b01.0203.0405" })
+        {
+            var parsed = new KingbaseMacAddress(alternative);
+            Assert.Equal("08:00:2b:01:02:03:04:05", parsed.Text);
+            Assert.True(parsed.IsEightByte);
+        }
         Assert.Throws<FormatException>(() => new KingbaseMacAddress("08:00:2b:01:02"));
         Assert.Throws<FormatException>(() => new KingbaseMacAddress("08:00:2b:01:02:zz"));
+        Assert.Throws<FormatException>(() => new KingbaseMacAddress("08:00-2b:01:02:03"));
+        Assert.Throws<FormatException>(() => new KingbaseMacAddress("0800.2b.01.02.03"));
+        Assert.Throws<FormatException>(() => new KingbaseMacAddress("08002b01020304"));
     }
 
     [Fact]
@@ -113,7 +132,7 @@ public sealed class NetworkValueTests
         Assert.IsType<KingbaseInet>(codecs.DecodeStreaming(Inet, "192.168.1.5/24", null, null, provider: true));
         Assert.Equal("192.168.1.5/24", codecs.DecodeStreaming(Inet, "192.168.1.5/24", null, null, provider: false));
         Assert.IsType<KingbaseMacAddress>(codecs.DecodeStreaming(MacAddr8, "08:00:2b:01:02:03:04:05", null, null, provider: true));
-        Assert.Throws<FormatException>(() => codecs.DecodeProviderSpecific(MacAddr, "08-00-2b-01-02-03"));
+        Assert.Throws<FormatException>(() => codecs.DecodeProviderSpecific(MacAddr, "08-00-2b-01-02-zz"));
     }
 }
 
