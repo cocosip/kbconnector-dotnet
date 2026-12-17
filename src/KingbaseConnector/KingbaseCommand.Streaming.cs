@@ -59,7 +59,7 @@ public sealed partial class KingbaseCommand
                 ? status switch { "on" => true, "off" => false, _ => null } : null;
             var routine = _type == CommandType.StoredProcedure;
             var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
-                routine ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
+            routine ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
             var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                 preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                 prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));

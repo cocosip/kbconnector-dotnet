@@ -68,6 +68,38 @@ public sealed class DeriveParametersTests
     }
 
     [Fact]
+    public void PopulatedDefaultedInputsOmitTrailingArgumentsUntilAValueIsSet()
+    {
+        var table = Table();
+        Add(table, 1, "required", "IN", "int4");
+        Add(table, 2, "optional", "IN", "text", "'fallback'::text");
+        Add(table, 3, "out", "OUT", "int4");
+        var command = new KingbaseCommand("f_defaults", null);
+        KingbaseCommandBuilder.Populate(command, table);
+        var required = Assert.IsType<KingbaseParameter>(command.Parameters[0]);
+        var optional = Assert.IsType<KingbaseParameter>(command.Parameters[1]);
+        var output = Assert.IsType<KingbaseParameter>(command.Parameters[2]);
+        Assert.False(required.UseDefault);
+        Assert.True(optional.UseDefault);
+        Assert.False(output.UseDefault);
+        Assert.Equal("SELECT * FROM \"f_defaults\"(@required)", KingbaseCommand.RoutineSql("f_defaults", command.Parameters, false));
+        Assert.Equal("CALL \"f_defaults\"(@required)", KingbaseCommand.RoutineSql("f_defaults", command.Parameters, true));
+        optional.Value = "x";
+        Assert.False(optional.UseDefault);
+        Assert.Equal("SELECT * FROM \"f_defaults\"(@required, @optional)", KingbaseCommand.RoutineSql("f_defaults", command.Parameters, false));
+        optional.Value = DBNull.Value;
+        Assert.False(optional.UseDefault);
+        optional.UseDefault = true;
+        Assert.Equal("CALL \"f_defaults\"(@required)", KingbaseCommand.RoutineSql("f_defaults", command.Parameters, true));
+        Assert.Throws<InvalidOperationException>(() =>
+            KingbaseCommand.RoutineSql("f_defaults", new KingbaseParameterCollection
+            {
+                new KingbaseParameter("first", 1) { UseDefault = true },
+                new KingbaseParameter("second", 2)
+            }, false));
+    }
+
+    [Fact]
     public async Task DeriveParametersRequiresAConnectionWithoutParameters()
     {
         using var connection = new KingbaseConnection("Host=localhost;Database=test;Username=test");

@@ -50,7 +50,7 @@ public sealed partial class KingbaseCommand
                     };
                     bindings = PgParameterBindings.Create(commandText, command.Parameters, session.Catalog,
                         session.Identity.EffectiveMode, conforming,
-                        routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
+            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
                     largeObjectControl = bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
                     checkCancellation();
                     if (operation == Operation.Prepare)

@@ -43,6 +43,32 @@ public sealed class StoredProcedureTests
     }
 
     [Fact]
+    public async Task OmittedDefaultInputsAreNotBoundOrSentInRoutineSql()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            var frames = await ReadExtended(stream, guard.Token);
+            var parse = Encoding.UTF8.GetString(frames[0]);
+            Assert.Contains("SELECT * FROM \"pg_temp\".\"defaults\"($1)", parse, StringComparison.Ordinal);
+            Assert.DoesNotContain("$2", parse, StringComparison.Ordinal);
+            await stream.WriteAsync(Value("0"), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("pg_temp.defaults", connection) { CommandType = CommandType.StoredProcedure };
+        command.Parameters.Add(new KingbaseParameter("required", 1) { DataTypeName = "pg_catalog.int4" });
+        var optional = new KingbaseParameter("optional", DBNull.Value) { DataTypeName = "pg_catalog.int4", UseDefault = true };
+        command.Parameters.Add(optional);
+        await command.ExecuteNonQueryAsync(guard.Token);
+        Assert.True(optional.UseDefault);
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
     public async Task OutputParameterReadsTheReturnedColumnByName()
     {
         using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));

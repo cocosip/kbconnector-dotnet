@@ -206,6 +206,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
                 Direction = direction
             };
             if (row["UDT_NAME"] as string is { Length: > 0 } udt) parameter.DataTypeName = udt;
+            if (direction == ParameterDirection.Input && HasParameterDefault(row)) parameter.UseDefault = true;
             command.Parameters.Add(parameter);
         }
     }

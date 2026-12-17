@@ -213,10 +213,19 @@ public sealed partial class KingbaseCommand : DbCommand
                 throw new ArgumentException("A routine name part is empty or carries surrounding whitespace.", nameof(routine));
         var arguments = new List<string>(parameters.Count);
         foreach (KingbaseParameter parameter in parameters)
-        {
             if (parameter.Direction == ParameterDirection.ReturnValue)
                 throw new NotSupportedException("A PostgreSQL-wire routine returns values as result columns, so ReturnValue is unsupported.");
-            if (parameter.Direction is not (ParameterDirection.Input or ParameterDirection.InputOutput)) continue;
+        var callParameters = parameters.Cast<KingbaseParameter>()
+            .Where(parameter => parameter.Direction is ParameterDirection.Input or ParameterDirection.InputOutput).ToList();
+        for (var index = 0; index < callParameters.Count; index++)
+        {
+            var parameter = callParameters[index];
+            if (parameter.Direction == ParameterDirection.Input && parameter.UseDefault)
+            {
+                if (callParameters.Skip(index + 1).Any(later => later.Direction != ParameterDirection.Input || !later.UseDefault))
+                    throw new InvalidOperationException("Only trailing defaulted routine arguments can be omitted.");
+                continue;
+            }
             var argument = (parameter.ParameterName ?? "").TrimStart('@', ':');
             if (argument.Length == 0) throw new InvalidOperationException("A routine argument requires a parameter name.");
             arguments.Add("@" + argument);
@@ -384,7 +393,7 @@ public sealed partial class KingbaseCommand : DbCommand
                 ? status switch { "on" => true, "off" => false, _ => null } : null;
             CheckMode();
             var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
-                _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, _type == CommandType.StoredProcedure);
+                _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, _type == CommandType.StoredProcedure);
             largeObjectControl |= bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
             // Only ordinary statement text drains. Driver control operations and raw transaction-ending SQL
             // (COMMIT/END/ABORT/ROLLBACK) keep the prompt abort-and-retire contract and their outcome rules.

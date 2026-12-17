@@ -15,6 +15,7 @@ public sealed class KingbaseParameter : DbParameter
     DataRowVersion _sourceVersion = DataRowVersion.Current;
     int _size;
     byte _scale;
+    object? _value;
     internal KingbaseParameterCollection? Owner { get; set; }
     internal DbType? ExplicitDbType { get; private set; }
     internal KingbaseDbType? ExplicitProviderType { get; private set; }
@@ -77,7 +78,13 @@ public sealed class KingbaseParameter : DbParameter
             _sourceVersion = value;
         }
     }
-    public override object? Value { get; set; }
+    /// <summary>For a derived routine Input parameter, omit the argument so the server applies its declared default.</summary>
+    public bool UseDefault { get; set; }
+    public override object? Value
+    {
+        get => _value;
+        set { _value = value; UseDefault = false; }
+    }
     public override bool SourceColumnNullMapping { get; set; }
     /// <summary>Maximum UTF16 characters or bytes; zero leaves input size unconstrained. Never truncates.</summary>
     public override int Size

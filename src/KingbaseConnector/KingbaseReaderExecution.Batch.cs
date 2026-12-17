@@ -66,7 +66,7 @@ internal sealed partial class KingbaseReaderExecution
                 _ => command.CommandText
             };
             var bindings = PgParameterBindings.Create(commandText, command.Parameters, _session!.Catalog, _session.Identity.EffectiveMode, conforming,
-                routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput) : null, routine);
+            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
             _bindings = bindings;
             var statement = command.Prepared;
             var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
