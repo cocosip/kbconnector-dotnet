@@ -47,7 +47,14 @@ internal sealed class PgTextCodecs
         }
         return provider ? DecodeProviderSpecific(oid, text, dateStyle, intervalStyle) : Decode(oid, text, dateStyle, intervalStyle);
     }
-    internal Type GetProviderSpecificFieldType(uint oid) => NetworkFamily(oid) switch
+    internal Type GetProviderSpecificFieldType(uint oid)
+    {
+        var arrayFamily = NetworkArrayFamily(oid);
+        if (arrayFamily != 0)
+            return (arrayFamily == 1 ? typeof(KingbaseInet?) : typeof(KingbaseMacAddress?)).MakeArrayType();
+        return ScalarProviderType(oid);
+    }
+    Type ScalarProviderType(uint oid) => NetworkFamily(oid) switch
     {
         1 => typeof(KingbaseInet), 2 => typeof(KingbaseMacAddress),
         _ => Resolve(oid).Name switch
@@ -67,6 +74,23 @@ internal sealed class PgTextCodecs
             if (text is null) return DBNull.Value;
             ValidateText(text);
             return family == 1 ? new KingbaseInet(text) : new KingbaseMacAddress(text);
+        }
+        var arrayFamily = NetworkArrayFamily(oid);
+        if (arrayFamily != 0)
+        {
+            if (text is null) return DBNull.Value;
+            ValidateText(text);
+            var type = _catalog.ByOid[oid];
+            var (body, lower, upper) = StripArrayBounds(text);
+            var fields = SplitArray(body);
+            if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
+                throw InvalidText();
+            var elementType = arrayFamily == 1 ? typeof(KingbaseInet?) : typeof(KingbaseMacAddress?);
+            var values = Array.CreateInstance(elementType, fields.Length);
+            for (var index = 0; index < fields.Length; index++)
+                if (fields[index] is { } field)
+                    values.SetValue(DecodeProviderSpecific(type.ElementTypeOid, field, dateStyle, intervalStyle), index);
+            return values;
         }
         if (PgNativeTemporalText.Supports(name))
         { if (text is null) return DBNull.Value; ValidateText(text); return PgNativeTemporalText.Decode(name, text, dateStyle, provider: true); }
@@ -90,6 +114,12 @@ internal sealed class PgTextCodecs
             oid = type.BaseTypeOid;
         }
         return 0;
+    }
+
+    int NetworkArrayFamily(uint oid)
+    {
+        if (!_catalog.ByOid.TryGetValue(oid, out var type) || type.Category != 'A' || type.ElementTypeOid == 0) return 0;
+        return NetworkFamily(type.ElementTypeOid);
     }
 
     internal object Decode(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)

@@ -7,7 +7,8 @@ namespace KingbaseConnector.ProtocolTests;
 /// <summary>E136: provider-specific network values bind to inet/cidr/macaddr types without changing text outputs.</summary>
 public sealed class NetworkValueTests
 {
-    const uint Inet = 8100, Cidr = 8101, MacAddr = 8102, MacAddr8 = 8103, InetDomain = 8110, MacDomain = 8111;
+    const uint Inet = 8100, Cidr = 8101, MacAddr = 8102, MacAddr8 = 8103, InetDomain = 8110, MacDomain = 8111,
+        InetArray = 8120, MacArray = 8121;
 
     static async Task<PgTypeCatalog> Catalog()
     {
@@ -24,7 +25,9 @@ public sealed class NetworkValueTests
             new(MacAddr, 90, "macaddr", 6, 'b', 'U', 0, 0, 0, -1),
             new(MacAddr8, 90, "macaddr8", 8, 'b', 'U', 0, 0, 0, -1),
             new(InetDomain, 100, "myinet", -1, 'd', 'U', Inet, 0, 0, -1, "public"),
-            new(MacDomain, 100, "mymacaddr", 6, 'd', 'U', MacAddr, 0, 0, -1, "public")
+            new(MacDomain, 100, "mymacaddr", 6, 'd', 'U', MacAddr, 0, 0, -1, "public"),
+            new(InetArray, 90, "inet_array", -1, 'b', 'A', 0, Inet, 0, -1),
+            new(MacArray, 90, "macaddr_array", -1, 'b', 'A', 0, MacAddr, 0, -1)
         ];
         return await LoadCatalog(types);
     }
@@ -162,6 +165,43 @@ public sealed class NetworkValueTests
         Assert.Equal(MacDomain, binding.Parameters[1].TypeOid);
         Assert.Equal(inet, binding.Parameters[0].Value);
         Assert.Equal(mac, binding.Parameters[1].Value);
+    }
+
+    [Fact]
+    public async Task NetworkArraysExposeProviderSpecificValuesAndAcceptProviderInputs()
+    {
+        var catalog = await Catalog();
+        var codecs = new PgTextCodecs(catalog);
+        Assert.Equal(typeof(string[]), codecs.GetFieldType(InetArray));
+        Assert.Equal(typeof(KingbaseInet?[]), codecs.GetProviderSpecificFieldType(InetArray));
+        Assert.Equal(typeof(KingbaseMacAddress?[]), codecs.GetProviderSpecificFieldType(MacArray));
+        var inetArray = new KingbaseInet?[] { new("192.168.1.5/24"), null, new("2001:db8::1/64") };
+        var encoded = codecs.Encode(InetArray, inetArray);
+        Assert.Equal("{\"192.168.1.5/24\",NULL,\"2001:db8::1/64\"}", encoded);
+        Assert.Equal(new string?[] { "192.168.1.5/24", null, "2001:db8::1/64" }, codecs.Decode(InetArray, encoded));
+        var decoded = Assert.IsType<KingbaseInet?[]>(codecs.DecodeProviderSpecific(InetArray, encoded));
+        Assert.Equal(inetArray, decoded);
+        Assert.Equal(inetArray, Assert.IsType<KingbaseInet?[]>(codecs.DecodeStreaming(InetArray, encoded, null, null, true)));
+        var macArray = new KingbaseMacAddress?[] { new("08:00:2b:01:02:03"), null, new("08:00:2b:01:02:03:04:05") };
+        var macEncoded = codecs.Encode(MacArray, macArray);
+        Assert.Equal(macArray, Assert.IsType<KingbaseMacAddress?[]>(codecs.DecodeProviderSpecific(MacArray, macEncoded)));
+        Assert.Equal(macArray, Assert.IsType<KingbaseMacAddress?[]>(codecs.DecodeStreaming(MacArray, macEncoded, null, null, true)));
+        using var reader = new KingbaseDataReader(
+            [new PgTextResult([new("inet", 0, 0, InetArray, -1, -1)], [new string?[] { encoded }], "SELECT 1")], catalog);
+        Assert.True(reader.Read());
+        Assert.Equal(inetArray, reader.GetFieldValue<KingbaseInet?[]>(0));
+        Assert.Equal(inetArray, Assert.IsType<KingbaseInet?[]>(reader.GetProviderSpecificValue(0)));
+        Assert.Equal(new string?[] { "192.168.1.5/24", null, "2001:db8::1/64" }, reader.GetFieldValue<string[]>(0));
+        var collection = new KingbaseParameterCollection();
+        collection.Add(new KingbaseParameter("p", inetArray) { DataTypeName = "pg_catalog.inet_array" });
+        try
+        {
+            var binding = PgParameterBindings.Create("SELECT :p", collection, catalog, KingbaseCompatibilityMode.PostgreSql, true);
+            var parameter = Assert.Single(binding.Parameters);
+            Assert.Equal(InetArray, parameter.TypeOid);
+            Assert.Equal(inetArray, Assert.IsType<KingbaseInet?[]>(parameter.Value));
+        }
+        finally { collection.Clear(); }
     }
 
     [Fact]
