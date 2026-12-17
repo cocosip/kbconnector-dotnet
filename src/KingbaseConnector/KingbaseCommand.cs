@@ -365,6 +365,7 @@ public sealed partial class KingbaseCommand : DbCommand
             queries = session.Queries;
             writeAttempts = queries.WriteAttempts;
             CheckMode();
+            await session.ValidateTargetRoleAsync(linked.Token).ConfigureAwait(false);
             if (RequiresPgMetadata && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
                 throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
             if (batchCommands is not null)

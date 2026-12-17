@@ -52,6 +52,7 @@ public sealed partial class KingbaseCommand
                 await execution.StartBatchAsync(_batch!, batchCommands, transaction).ConfigureAwait(false);
             else
             {
+            await session.ValidateTargetRoleAsync(caller).ConfigureAwait(false);
             if (RequiresPgMetadata && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
                 throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
             var queries = session.Queries;

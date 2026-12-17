@@ -9,12 +9,14 @@ internal sealed class PgPhysicalSession : IDisposable
     readonly PgQuerySession _queries;
     readonly PgSessionResetState? _resetState;
     readonly int _cleanupTimeout;
+    readonly KingbaseTargetSessionAttributes _requiredTarget;
     int _disposed;
     int _resetting;
     int _maxIdentifierLength;
 
     PgPhysicalSession(PgTransport transport, PgQuerySession queries, PgStartupResult startup,
-        PgIdentityResult identity, PgTypeCatalog catalog, PgSessionResetState? resetState, int cleanupTimeout)
+        PgIdentityResult identity, PgTypeCatalog catalog, PgSessionResetState? resetState, int cleanupTimeout,
+        KingbaseTargetSessionAttributes requiredTarget)
     {
         _transport = transport;
         _queries = queries;
@@ -23,6 +25,7 @@ internal sealed class PgPhysicalSession : IDisposable
         Catalog = catalog;
         _resetState = resetState;
         _cleanupTimeout = cleanupTimeout;
+        _requiredTarget = requiredTarget;
     }
 
     internal PgStartupResult Startup { get; }
@@ -33,6 +36,13 @@ internal sealed class PgPhysicalSession : IDisposable
         : throw new ObjectDisposedException(nameof(PgPhysicalSession));
     internal void ValidateReportedBaseline() => (_resetState ?? throw new InvalidOperationException("This physical session has no pool baseline.")).ValidateReported(Queries);
     internal bool HasReportedBaseline => _resetState is not null;
+    // Revalidate strict targets before each new command so a post-open role switch cannot silently use the session.
+    internal async Task ValidateTargetRoleAsync(CancellationToken token)
+    {
+        if (_requiredTarget == KingbaseTargetSessionAttributes.Any) return;
+        try { await RequireRoleAsync(Queries, _requiredTarget, token).ConfigureAwait(false); }
+        catch { Dispose(); throw; }
+    }
     // Called only while the connection owns this physical session's execution gate.
     internal async Task ReloadTypesAsync(CancellationToken cancellationToken)
     {
@@ -158,7 +168,7 @@ internal sealed class PgPhysicalSession : IDisposable
                     // Detach the creation token before the final success boundary.
                     abort.Dispose();
                     CheckDeadline();
-                    return new PgPhysicalSession(transport, queries, startup, identity, catalog, resetState, endpointSettings.CleanupTimeout);
+                    return new PgPhysicalSession(transport, queries, startup, identity, catalog, resetState, endpointSettings.CleanupTimeout, required);
                 }
                 catch (Exception error)
                 {

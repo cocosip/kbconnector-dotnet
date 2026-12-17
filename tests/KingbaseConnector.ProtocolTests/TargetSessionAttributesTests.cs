@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Data;
 using System.Net;
 using System.Net.Sockets;
 using KingbaseConnector.Protocol;
@@ -122,5 +123,59 @@ public sealed class TargetSessionAttributesTests
             new KingbaseConnectionStringBuilder(builder.ConnectionString).TargetSessionAttributes);
         Assert.Throws<ArgumentException>(() =>
             _ = new KingbaseConnectionStringBuilder("Host=h;Database=d;Username=u;Target Session Attributes=nearest"));
+    }
+
+    [Fact]
+    public async Task StrictTargetRejectsPostOpenRoleSwitchBeforeSendingTheCommand()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var connection = new KingbaseConnection(Settings(KingbaseTargetSessionAttributes.Primary, Port(listener)).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = client.GetStream();
+            await HandshakeAndRoleAsync(stream, "f", "off", guard.Token);
+            Assert.Contains("FROM sys_catalog.sys_type", await ReadQueryAsync(stream, guard.Token));
+            await stream.WriteAsync(Catalog(), guard.Token);
+            Assert.Equal("SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')",
+                await ReadQueryAsync(stream, guard.Token));
+            await stream.WriteAsync(Join(Description(2, 25, -1), Row(["t", "off"]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT 42", connection);
+        await Assert.ThrowsAsync<IOException>(() => command.ExecuteScalarAsync(guard.Token));
+        Assert.Equal(ConnectionState.Broken, connection.State);
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task StrictTargetMatchingRoleAllowsTheCommandAfterRevalidation()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var connection = new KingbaseConnection(Settings(KingbaseTargetSessionAttributes.Primary, Port(listener)).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = client.GetStream();
+            await HandshakeAndRoleAsync(stream, "f", "off", guard.Token);
+            Assert.Contains("FROM sys_catalog.sys_type", await ReadQueryAsync(stream, guard.Token));
+            await stream.WriteAsync(Catalog(), guard.Token);
+            Assert.Equal("SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')",
+                await ReadQueryAsync(stream, guard.Token));
+            await stream.WriteAsync(Join(Description(2, 25, -1), Row(["f", "off"]), Complete(), Ready()), guard.Token);
+            var frames = await ReadExtended(stream, guard.Token);
+            Assert.Contains("SELECT 42\0", System.Text.Encoding.UTF8.GetString(frames[0]));
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, 6002, 4), Row(["42"]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("SELECT 42", connection);
+        Assert.Equal(42, await command.ExecuteScalarAsync(guard.Token));
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
     }
 }
