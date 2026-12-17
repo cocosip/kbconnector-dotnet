@@ -10,6 +10,9 @@ internal sealed class PgMySqlPool
         internal readonly PgMySqlSession Session = session;
         internal readonly long Created = Stopwatch.GetTimestamp();
         internal long IdleSince = Stopwatch.GetTimestamp();
+        internal long CheckedAt = Stopwatch.GetTimestamp();
+        internal bool Probing;
+        internal TaskCompletionSource<object?>? ProbeDone;
     }
 
     internal sealed class Lease(PgMySqlPool pool, Entry entry)
@@ -28,11 +31,14 @@ internal sealed class PgMySqlPool
     readonly int _lifetime;
     readonly int _minimum;
     readonly int _pruningInterval;
+    readonly int _keepAlive;
+    readonly int _commandTimeout;
     readonly System.Threading.Timer? _timer;
     readonly string _configuration;
     readonly KingbasePasswordProvider? _passwordProvider;
     long _generation;
     bool _disposed;
+    bool _probing;
 
     internal PgMySqlPool(KingbaseConnectionStringBuilder settings, KingbasePasswordProvider? passwordProvider = null)
     {
@@ -44,8 +50,11 @@ internal sealed class PgMySqlPool
         _lifetime = settings.ConnectionLifetime;
         _minimum = settings.MinPoolSize;
         _pruningInterval = settings.ConnectionPruningInterval;
-        var cadence = _idleLifetime > 0 && (_pruningInterval <= 0 || _idleLifetime < _pruningInterval)
-            ? _idleLifetime : _pruningInterval;
+        _keepAlive = settings.KeepAlive;
+        _commandTimeout = settings.CommandTimeout;
+        var cadence = _pruningInterval;
+        if (_idleLifetime > 0 && _idleLifetime < cadence) cadence = _idleLifetime;
+        if (_keepAlive > 0 && _keepAlive < cadence) cadence = _keepAlive;
         if (cadence > 0)
             _timer = new System.Threading.Timer(static state =>
             {
@@ -92,17 +101,36 @@ internal sealed class PgMySqlPool
             while (true)
             {
                 Entry? entry = null;
+                Task? probeWait = null;
+                var popped = false;
                 lock (_sync)
                 {
                     if (_disposed) throw new ObjectDisposedException(nameof(PgMySqlPool));
-                    while (_idle.Count > 0)
+                    if (_idle.Count > 0)
                     {
-                        var candidate = _idle.Pop();
-                        if (Expired(candidate)) { candidate.Session.Dispose(); continue; }
-                        entry = candidate;
-                        break;
+                        var candidate = _idle.Peek();
+                        if (candidate.Probing) probeWait = candidate.ProbeDone!.Task;
+                        else
+                        {
+                            _idle.Pop();
+                            popped = true;
+                            if (Expired(candidate)) candidate.Session.Dispose();
+                            else entry = candidate;
+                        }
                     }
                 }
+                if (probeWait is not null)
+                {
+                    var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    using (caller.Register(() => canceled.TrySetResult(true)))
+                    {
+                        if (await Task.WhenAny(probeWait, canceled.Task).ConfigureAwait(false) != probeWait)
+                            throw new OperationCanceledException(caller);
+                    }
+                    await probeWait.ConfigureAwait(false);
+                    continue;
+                }
+                if (entry is null && popped) continue;
                 if (entry is not null)
                 {
                     try { await ValidateAsync(entry.Session, caller).ConfigureAwait(false); }
@@ -158,6 +186,7 @@ internal sealed class PgMySqlPool
             else
             {
                 entry.IdleSince = Stopwatch.GetTimestamp();
+                entry.CheckedAt = entry.IdleSince;
                 _idle.Push(entry);
             }
         }
@@ -187,6 +216,7 @@ internal sealed class PgMySqlPool
 
     void Prune()
     {
+        _ = ProbeIdleAsync();
         List<Entry>? expired = null;
         List<Entry> toDispose;
         lock (_sync)
@@ -196,7 +226,8 @@ internal sealed class PgMySqlPool
             var keep = new List<Entry>(entries.Length);
             foreach (var entry in entries)
             {
-                if (keep.Count < _minimum) keep.Add(entry);
+                if (entry.Probing) keep.Add(entry);
+                else if (keep.Count < _minimum) keep.Add(entry);
                 else if (Expired(entry)) (expired ??= new List<Entry>()).Add(entry);
                 else keep.Add(entry);
             }
@@ -206,6 +237,63 @@ internal sealed class PgMySqlPool
             for (var i = keep.Count - 1; i >= 0; i--) _idle.Push(keep[i]);
         }
         foreach (var entry in toDispose) entry.Session.Dispose();
+    }
+
+    async Task ProbeIdleAsync()
+    {
+        if (_keepAlive <= 0) return;
+        Entry? entry = null;
+        TaskCompletionSource<object?>? completion = null;
+        lock (_sync)
+        {
+            if (_disposed || _probing) return;
+            foreach (var candidate in _idle)
+            {
+                if (candidate.Probing) return;
+                if ((double)(Stopwatch.GetTimestamp() - candidate.CheckedAt) / Stopwatch.Frequency < _keepAlive) continue;
+                entry = candidate;
+                break;
+            }
+            if (entry is null) return;
+            _probing = true;
+            entry.Probing = true;
+            completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            entry.ProbeDone = completion;
+        }
+        var alive = false;
+        try
+        {
+            if (entry.Session.IsUsable)
+            {
+                var seconds = _commandTimeout > 0 ? _commandTimeout : 30;
+                using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Min(seconds, 86_400)));
+                await ValidateAsync(entry.Session, budget.Token).ConfigureAwait(false);
+                alive = entry.Session.IsUsable;
+            }
+        }
+        catch { }
+        lock (_sync)
+        {
+            entry.Probing = false;
+            entry.ProbeDone = null;
+            if (alive && !_disposed && entry.Generation == _generation) entry.CheckedAt = Stopwatch.GetTimestamp();
+            else
+            {
+                alive = false;
+                RemoveIdle(entry);
+            }
+            _probing = false;
+            completion!.TrySetResult(null);
+        }
+        if (!alive) { try { entry.Session.Dispose(); } catch { } }
+    }
+
+    void RemoveIdle(Entry entry)
+    {
+        var entries = _idle.ToArray();
+        _idle.Clear();
+        for (var i = entries.Length - 1; i >= 0; i--)
+            if (!ReferenceEquals(entries[i], entry)) _idle.Push(entries[i]);
     }
 
     bool Expired(Entry entry)
