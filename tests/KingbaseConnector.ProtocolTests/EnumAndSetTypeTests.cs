@@ -91,6 +91,37 @@ public sealed class EnumAndSetTypeTests
         Assert.Null(codecs.Encode(mood.Oid, null));
     }
 
+    [Fact]
+    public async Task DomainsOverEnumAndSetUseBaseLabelsForValidation()
+    {
+        var moodDomain = new PgTypeDescription(First + 10, SchemaNamespace, "public_mood_domain", 4, 'd', 'E', First + 9, 0, 0, -1, "public");
+        var nestedMood = new PgTypeDescription(First + 11, SchemaNamespace, "nested_mood_domain", 4, 'd', 'E', First + 10, 0, 0, -1, "public");
+        var setDomain = new PgTypeDescription(First + 12, SchemaNamespace, "sql_mode_domain", 16, 'd', 'M', First + 8, 0, 0, -1, "information_schema");
+        var catalog = await LoadWithLabels(new Dictionary<string, string?>
+        {
+            ["public_mood"] = "{sad,ok,\"very happy, indeed\",\"\"}",
+            ["sql_mode_set"] = "{STRICT_TRANS_TABLES,NO_ZERO_DATE}"
+        }, moodDomain, nestedMood, setDomain);
+        var codecs = new PgTextCodecs(catalog);
+        Assert.Equal(typeof(string), codecs.GetFieldType(moodDomain.Oid));
+        Assert.Equal("ok", codecs.Encode(moodDomain.Oid, "ok"));
+        Assert.Equal("ok", codecs.Decode(moodDomain.Oid, "ok"));
+        Assert.Equal("", codecs.DecodeStreaming(moodDomain.Oid, "", null, null, false));
+        Assert.Throws<FormatException>(() => codecs.Encode(moodDomain.Oid, "BOGUS"));
+        Assert.Throws<FormatException>(() => codecs.Decode(moodDomain.Oid, "BOGUS"));
+        Assert.Throws<FormatException>(() => codecs.DecodeStreaming(moodDomain.Oid, "BOGUS", null, null, true));
+        Assert.Equal("sad", codecs.Encode(nestedMood.Oid, "sad"));
+        Assert.Equal("sad", codecs.Decode(nestedMood.Oid, "sad"));
+        Assert.Throws<FormatException>(() => codecs.Encode(nestedMood.Oid, "BOGUS"));
+        Assert.Throws<FormatException>(() => codecs.Decode(nestedMood.Oid, "BOGUS"));
+        Assert.Equal("NO_ZERO_DATE,STRICT_TRANS_TABLES", codecs.Encode(setDomain.Oid, "NO_ZERO_DATE,STRICT_TRANS_TABLES"));
+        Assert.Equal("STRICT_TRANS_TABLES,NO_ZERO_DATE", codecs.Decode(setDomain.Oid, "STRICT_TRANS_TABLES,NO_ZERO_DATE"));
+        Assert.Throws<FormatException>(() => codecs.Encode(setDomain.Oid, "STRICT_TRANS_TABLES,BOGUS"));
+        Assert.Throws<FormatException>(() => codecs.Decode(setDomain.Oid, "BOGUS"));
+        Assert.Null(codecs.Encode(moodDomain.Oid, null));
+        Assert.Same(DBNull.Value, codecs.Decode(moodDomain.Oid, null));
+    }
+
     [Theory]
     [InlineData("routine_type_enum", 'N', 0, 0)]
     [InlineData("routine_type_enum", 'E', 23, 0)]
@@ -217,9 +248,10 @@ public sealed class EnumAndSetTypeTests
         return await PgTypeCatalog.LoadAsync(session, Identity());
     }
 
-    static async Task<PgTypeCatalog> LoadWithLabels(IReadOnlyDictionary<string, string?> labels)
+    static async Task<PgTypeCatalog> LoadWithLabels(IReadOnlyDictionary<string, string?> labels, params PgTypeDescription[] extra)
     {
-        var response = Join(Description(13), Join(Types.Select(type => Row([
+        var definitions = Types.Concat(extra);
+        var response = Join(Description(13), Join(definitions.Select(type => Row([
             type.Oid.ToString(CultureInfo.InvariantCulture), type.NamespaceOid.ToString(CultureInfo.InvariantCulture),
             type.Namespace, type.Name, type.Size.ToString(CultureInfo.InvariantCulture), type.Kind.ToString(), type.Category.ToString(),
             "t", type.BaseTypeOid.ToString(CultureInfo.InvariantCulture), type.ElementTypeOid.ToString(CultureInfo.InvariantCulture),
@@ -237,4 +269,3 @@ public sealed class EnumAndSetTypeTests
             KingbaseCompatibilityMode.PostgreSql, null, null);
     }
 }
-

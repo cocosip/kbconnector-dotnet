@@ -169,8 +169,7 @@ internal sealed class PgTextCodecs
     {
         var (name, clrType) = Resolve(oid);
         if (value is null || value is DBNull) return null;
-        if (value is string label && _catalog.ByOid.TryGetValue(oid, out var declared) && declared.Kind is 'e' or 's')
-            ValidateDeclaredLabels(declared, label);
+        if (value is string label) ValidateDeclaredLabels(oid, label);
         if (name == "array") return EncodeArray(oid, value);
         if (name == "record")
         {
@@ -512,7 +511,12 @@ internal sealed class PgTextCodecs
 
     void ValidateDeclaredLabels(uint oid, string text)
     {
-        if (_catalog.ByOid.TryGetValue(oid, out var type) && type.Kind is 'e' or 's') ValidateDeclaredLabels(type, text);
+        for (var depth = 0; depth < 32 && _catalog.ByOid.TryGetValue(oid, out var type); depth++)
+        {
+            if (type.Kind is 'e' or 's') { ValidateDeclaredLabels(type, text); return; }
+            if (type.Kind != 'd' || type.BaseTypeOid == 0) return;
+            oid = type.BaseTypeOid;
+        }
     }
 
     static void ValidateDeclaredLabels(PgTypeDescription type, string text)
