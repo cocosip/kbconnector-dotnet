@@ -169,11 +169,17 @@ public sealed partial class KingbaseCommand
             if ((behavior & (CommandBehavior.KeyInfo | CommandBehavior.SchemaOnly)) != 0)
                 throw new NotSupportedException("Native MySQL SequentialAccess does not combine with KeyInfo or SchemaOnly.");
             if (_batch is not null) throw new NotSupportedException("Batches are not implemented for native MySQL streaming.");
-            if (_type != CommandType.Text)
-                throw new NotSupportedException("Native MySQL SequentialAccess is implemented for Text commands only.");
+            if (_type is not (CommandType.Text or CommandType.StoredProcedure))
+                throw new NotSupportedException("Native MySQL SequentialAccess is implemented for Text and input-only StoredProcedure commands only.");
             if (string.IsNullOrWhiteSpace(_text)) throw new InvalidOperationException("Kingbase CommandText is empty.");
             connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection.");
-            if (_mySqlStatementId != 0)
+            if (_type == CommandType.StoredProcedure)
+            {
+                BuildMySqlProcedurePlan(_text, _parameters, out text, out var prelude, out var outputQuery, out _);
+                if (prelude is not null || outputQuery is not null)
+                    throw new NotSupportedException("Native MySQL streaming StoredProcedure supports input-only parameters; output parameters are not implemented.");
+            }
+            else if (_mySqlStatementId != 0)
             {
                 preparedCommand = PgMySqlParameterBinder.Prepare(_text, _parameters);
                 text = preparedCommand.Sql;
