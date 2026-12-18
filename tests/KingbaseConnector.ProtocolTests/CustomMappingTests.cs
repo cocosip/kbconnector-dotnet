@@ -50,4 +50,30 @@ public sealed class CustomMappingTests
         Assert.Equal("pg_catalog.pair", parameter.DataTypeName);
         Assert.Equal(new string?[] { "7", "a,b", composite.Fields[2].Text }, Assert.IsType<string?[]>(parameter.Value));
     }
+
+    [Fact]
+    public async Task StreamingBinaryCopyFieldEncoderMatchesInMemoryEncoding()
+    {
+        var catalog = await RecordCodecTests.CompositeCatalog();
+        var array = new int[,] { { 1, 2 }, { 3, 4 } };
+        using (var temp = PgBinaryCopyTypeCodec.CreateTemporaryFile())
+        {
+            var length = await PgBinaryCopyTypeCodec.WriteFieldAsync(temp, catalog, 8009, array, PgBinaryCopyCodec.MaxRowBytes, default);
+            temp.Position = 0;
+            var streamed = new byte[length];
+            var read = 0;
+            while (read < streamed.Length) read += await temp.ReadAsync(streamed, read, streamed.Length - read);
+            Assert.Equal(PgBinaryCopyTypeCodec.Encode(catalog, 8009, array, PgBinaryCopyCodec.MaxRowBytes), streamed);
+        }
+        var composite = new object?[] { 7, "a,b", null };
+        using (var temp = PgBinaryCopyTypeCodec.CreateTemporaryFile())
+        {
+            var length = await PgBinaryCopyTypeCodec.WriteFieldAsync(temp, catalog, 8006, composite, PgBinaryCopyCodec.MaxRowBytes, default);
+            temp.Position = 0;
+            var streamed = new byte[length];
+            var read = 0;
+            while (read < streamed.Length) read += await temp.ReadAsync(streamed, read, streamed.Length - read);
+            Assert.Equal(PgBinaryCopyTypeCodec.Encode(catalog, 8006, composite, PgBinaryCopyCodec.MaxRowBytes), streamed);
+        }
+    }
 }

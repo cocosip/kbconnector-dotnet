@@ -152,6 +152,7 @@ public sealed class RecordCodecTests
             new PgTypeDescription(8005, 90, "bytea", -1, 'b', 'U', 0, 0, 0, -1),
             new PgTypeDescription(PgTextCodecs.RecordOid, 90, "record", -1, 'p', 'P', 0, 0, 0, -1),
             new PgTypeDescription(8007, 90, "pair_array", -1, 'b', 'A', 0, 8006, 0, -1),
+            new PgTypeDescription(8009, 90, "int4_array", -1, 'b', 'A', 0, 8002, 0, -1),
             new PgTypeDescription(8006, 90, "pair", -1, 'c', 'C', 0, 0, 0, -1, "pg_catalog", null, null,
                 [new("id", 8002), new("label", 8004), new("nested", 8008)]),
             new PgTypeDescription(8008, 90, "nested", -1, 'c', 'C', 0, 0, 0, -1, "pg_catalog", null, null,
