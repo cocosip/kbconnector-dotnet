@@ -105,15 +105,15 @@ internal sealed class PgParameterBindings
         }
         if (p.ExplicitProviderType is { } provider)
         {
-            if (provider == KingbaseDbType.Range)
+            if (provider is KingbaseDbType.Range or KingbaseDbType.Multirange)
             {
                 if (selected is not null)
                 {
-                    if (selected.Kind != 'r') throw InvalidBinding();
+                    if (selected.Kind != (provider == KingbaseDbType.Range ? 'r' : 'm')) throw InvalidBinding();
                 }
                 else
                 {
-                    selected = ResolveRange(p, catalog);
+                    selected = provider == KingbaseDbType.Range ? ResolveRange(p, catalog) : ResolveMultirange(p, catalog);
                     if (selected is null) throw KingbaseParameterTypes.Unsupported();
                 }
             }
@@ -144,6 +144,8 @@ internal sealed class PgParameterBindings
         var inferred = KingbaseParameterTypes.Infer(p.Value) ?? throw KingbaseParameterTypes.Unsupported();
         if (inferred == KingbaseDbType.Range)
             return ResolveRange(p, catalog) ?? throw KingbaseParameterTypes.Unsupported();
+        if (inferred == KingbaseDbType.Multirange)
+            return ResolveMultirange(p, catalog) ?? throw KingbaseParameterTypes.Unsupported();
         return Lookup(inferred, catalog);
     }
 
@@ -168,6 +170,25 @@ internal sealed class PgParameterBindings
         };
         if (subtypeName is null || !catalog.ByName.TryGetValue("pg_catalog." + subtypeName, out var subtype)) return null;
         return catalog.ByOid.Values.Where(type => type.Kind == 'r' && type.RangeSubtypeOid == subtype.Oid)
+            .OrderBy(type => type.Name, StringComparer.Ordinal).FirstOrDefault();
+    }
+
+    static PgTypeDescription? ResolveMultirange(KingbaseParameter p, PgTypeCatalog catalog)
+    {
+        if (p.Value is not KingbaseMultirange multirange) return null;
+        var range = multirange.Ranges.FirstOrDefault(candidate => !candidate.IsEmpty && (candidate.LowerValue ?? candidate.UpperValue) is not null);
+        var bound = range.LowerValue ?? range.UpperValue;
+        if (bound is null) return null;
+        var subtypeName = bound switch
+        {
+            int => "int4", long => "int8", decimal or KingbaseNumeric => "numeric",
+            KingbaseDate => "date", KingbaseTimestamp => "timestamp", KingbaseTimestampTz or DateTimeOffset => "timestamptz",
+            _ => null
+        };
+        if (subtypeName is null) return null;
+        if (catalog.ByName.TryGetValue("pg_catalog." + subtypeName + "multirange", out var byName) && byName.Kind == 'm') return byName;
+        if (!catalog.ByName.TryGetValue("pg_catalog." + subtypeName, out var subtype)) return null;
+        return catalog.ByOid.Values.Where(type => type.Kind == 'm' && type.RangeSubtypeOid == subtype.Oid)
             .OrderBy(type => type.Name, StringComparer.Ordinal).FirstOrDefault();
     }
 

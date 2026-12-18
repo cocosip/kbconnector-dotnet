@@ -201,6 +201,7 @@ internal sealed class PgTextCodecs
             case "oidvector": return DecodeOidVector(text);
             case "record": return SplitComposite(text);
             case "range": return DecodeRange(oid, text, dateStyle, intervalStyle);
+            case "multirange": return KingbaseMultirange.Parse(text);
             case "bool": return text switch { "t" => true, "f" => false, _ => throw InvalidText() };
             case "sqlserver_bit": return text switch { "1" => true, "0" => false, _ => throw InvalidText() };
             case "bit":
@@ -296,6 +297,18 @@ internal sealed class PgTextCodecs
             };
             ValidateText(rangeText);
             return rangeText;
+        }
+        if (name == "multirange")
+        {
+            var multirangeText = value switch
+            {
+                KingbaseMultirange multirange => multirange.ToString(),
+                string raw => raw,
+                _ => throw new InvalidCastException("PG MULTIRANGE input requires KingbaseMultirange or its text form.")
+            };
+            ValidateText(multirangeText);
+            _ = KingbaseMultirange.Parse(multirangeText);
+            return multirangeText;
         }
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Encode(name, value);
         // The runtime treats equal-size signed/unsigned primitive arrays as isinst-compatible, so compare the exact type.
@@ -481,6 +494,7 @@ internal sealed class PgTextCodecs
         if (type.Kind == 'c') return ("record", typeof(string[]));
         // A catalogued range keeps the server's bracket grammar as boundary texts and inclusivity flags.
         if (type.Kind == 'r') return ("range", typeof(KingbaseRange));
+        if (type.Kind == 'm') return ("multirange", typeof(KingbaseMultirange));
         if (!Supported(type)) throw Unsupported();
         // Enum and SET values are their server text form; the server owns the label vocabulary, including empty labels.
         if (type.Kind is 'e' or 's') return ("text", typeof(string));
@@ -513,6 +527,7 @@ internal sealed class PgTextCodecs
             "path" or "polygon" => (typeof(string), -1),
             "tsvector" => (typeof(string), -1),
             "tsquery" => (typeof(string), -1),
+            "multirange" => (typeof(KingbaseMultirange), -1),
             "int16" => (typeof(BigInteger), 16),
             "float4" => (typeof(float), 4),
             "float8" => (typeof(double), 8),

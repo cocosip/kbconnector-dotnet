@@ -11,5 +11,5 @@ public enum KingbaseDbType
     MySqlDate, MySqlDateTime, MySqlTimestamp, MySqlTime, MySqlYear,
     Blob, Clob, NClob,
     Binary, VarBinary, Money, SqlServerMoney, SqlServerUniqueIdentifier,
-    Inet, Cidr, MacAddr, MacAddr8, RefCursor, Range
+    Inet, Cidr, MacAddr, MacAddr8, RefCursor, Range, Multirange
 }
