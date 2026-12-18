@@ -139,6 +139,7 @@ public sealed partial class KingbaseCommand : DbCommand
     {
         var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
         if (streaming && BinaryResults) streaming = false;
+        if (streaming && _batch is not null && _batch.BatchCommands.Snapshot().Any(command => command.BinaryResults)) streaming = false;
         return streaming
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
             : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
@@ -529,8 +530,10 @@ public sealed partial class KingbaseCommand : DbCommand
                 IReadOnlyList<short>? formats = null;
                 if (described.Count == 1 && described[0].Columns.Count > 0)
                 {
+                    var dateStyle = queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
+                    var intervalStyle = queries.Parameters.TryGetValue("IntervalStyle", out var interval) ? interval : null;
                     var candidate = described[0].Columns.Select(column =>
-                        (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid) ? 1 : 0)).ToArray();
+                        (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
                     if (candidate.Any(format => format == 1)) formats = candidate;
                 }
                 results = await queries.ExecuteExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,

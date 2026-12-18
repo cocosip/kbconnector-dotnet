@@ -303,7 +303,9 @@ internal sealed partial class PgQuerySession : IDisposable
                         _parameters.TryGetValue("IntervalStyle", out var rowIntervalStyle);
                         if (rows.Count == 0) intervalStyle = rowIntervalStyle;
                         else if (rowIntervalStyle != intervalStyle) intervalStyle = null;
-                        rows!.Add(ParseRow(message.Payload, columns, resultCatalog));
+                        _parameters.TryGetValue("DateStyle", out var binaryDateStyle);
+                        _parameters.TryGetValue("IntervalStyle", out var binaryIntervalStyle);
+                        rows!.Add(ParseRow(message.Payload, columns, resultCatalog, binaryDateStyle, binaryIntervalStyle));
                         totalRows++;
                         break;
                     case (byte)'C':
@@ -423,7 +425,8 @@ internal sealed partial class PgQuerySession : IDisposable
         return Array.AsReadOnly(columns);
     }
 
-    static IReadOnlyList<string?> ParseRow(byte[] payload, IReadOnlyList<PgColumnDescription> columns, PgTypeCatalog? catalog)
+    static IReadOnlyList<string?> ParseRow(byte[] payload, IReadOnlyList<PgColumnDescription> columns, PgTypeCatalog? catalog,
+        string? dateStyle = null, string? intervalStyle = null)
     {
         var columnCount = columns.Count;
         if (payload.Length < 2 || ReadUInt16(payload, 0) != columnCount) throw InvalidExchange();
@@ -439,7 +442,7 @@ internal sealed partial class PgQuerySession : IDisposable
             if (columns[i].Format == 1)
             {
                 if (catalog is null) throw new IOException("Unexpected binary PG result column.");
-                values[i] = PgBinaryResultCodecs.ToText(catalog, columns[i].TypeOid, payload.AsSpan(offset, length));
+                values[i] = PgBinaryResultCodecs.ToText(catalog, columns[i].TypeOid, payload.AsSpan(offset, length), dateStyle, intervalStyle);
             }
             else
             {

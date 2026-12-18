@@ -22,6 +22,7 @@ public sealed class KingbaseBatchCommand
     internal bool ProcedureCall { get; set; }
     internal bool RequiresPgMetadata { get; set; }
     internal int Affected = -1;
+    bool _binaryResults;
     public KingbaseBatchCommand() { }
     public KingbaseBatchCommand(string? commandText) => _text = commandText ?? "";
     public
@@ -48,6 +49,12 @@ public sealed class KingbaseBatchCommand
 #endif
         int RecordsAffected => Affected;
     public KingbaseBatchCommandStatus ExecutionStatus { get; internal set; }
+    /// <summary>Requests binary result fields for this batch item's supported catalog column types.</summary>
+    public bool BinaryResults
+    {
+        get => _binaryResults;
+        set => Edit(() => _binaryResults = value);
+    }
 #if NET6_0_OR_GREATER
     protected override DbParameterCollection DbParameterCollection => _parameters;
     public new KingbaseParameterCollection Parameters => _parameters;

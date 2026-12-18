@@ -35,6 +35,7 @@ public sealed partial class KingbaseCommand
                 PgParameterBindings bindings = null!;
                 IReadOnlyList<PgTextResult> results = Array.Empty<PgTextResult>();
                 IReadOnlyList<PgTextResult>? metadataBefore = null;
+                IReadOnlyList<PgTextResult>? discovery = null;
                 var preparedItem = false;
                 var retried = false;
                 while (true)
@@ -51,6 +52,11 @@ public sealed partial class KingbaseCommand
                     bindings = PgParameterBindings.Create(commandText, command.Parameters, session.Catalog,
                         session.Identity.EffectiveMode, conforming,
             routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
+                    var binaryResults = command.BinaryResults && operation == Operation.Execute && !schemaOnly;
+                    if (binaryResults && (command.CommandType != CommandType.Text || bindings.IsMultiStatement))
+                        throw new NotSupportedException("Batch BinaryResults supports single-statement Text commands.");
+                    if (binaryResults && bindings.Parameters.Any(p => p.Value is PgParameterInput))
+                        throw new NotSupportedException("Batch BinaryResults with streaming input parameters is not implemented.");
                     largeObjectControl = bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
                     checkCancellation();
                     if (operation == Operation.Prepare)
@@ -69,18 +75,35 @@ public sealed partial class KingbaseCommand
                     {
                         var statement = command.Prepared;
                         metadataBefore = null;
+                        discovery = null;
                         if ((behavior & CommandBehavior.KeyInfo) != 0)
                         {
-                            var discovery = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
+                            discovery = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
                             metadataBefore = await EnrichMetadataAsync(connection, session, generation, discovery, bindings.Sql, token, checkMode).ConfigureAwait(false);
                             checkCancellation();
                         }
-                        var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, queries) &&
+                        var usePrepared = !binaryResults && statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, queries) &&
                             command.PreparedGeneration == generation && statement.Sql == bindings.Sql && statement.LexicalStatus == lexicalStatus &&
                             statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
                         originalStarted = true;
                         writes = queries.ExecutionWriteAttempts;
-                        if (schemaOnly)
+                        if (binaryResults)
+                        {
+                            var described = discovery ?? await queries.DescribeAsync(bindings.Sql, session.Catalog,
+                                bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
+                            IReadOnlyList<short>? formats = null;
+                            if (described.Count == 1 && described[0].Columns.Count > 0)
+                            {
+                                var dateStyle = queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
+                                var intervalStyle = queries.Parameters.TryGetValue("IntervalStyle", out var interval) ? interval : null;
+                                var candidate = described[0].Columns.Select(column =>
+                                    (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
+                                if (candidate.Any(format => format == 1)) formats = candidate;
+                            }
+                            results = await queries.ExecuteExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
+                                token, resultFormats: formats).ConfigureAwait(false);
+                        }
+                        else if (schemaOnly)
                             results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
                         else if (usePrepared)
                             results = await queries.ExecutePreparedAsync(statement!, session.Catalog, bindings.Parameters, token).ConfigureAwait(false);

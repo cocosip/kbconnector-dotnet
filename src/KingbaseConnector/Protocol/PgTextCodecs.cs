@@ -202,7 +202,7 @@ internal sealed class PgTextCodecs
         if (PgNativeTemporalText.Supports(name)) return PgNativeTemporalText.Decode(name, text, dateStyle, provider: false);
         switch (name)
         {
-            case "array": return DecodeArray(oid, text);
+            case "array": return DecodeArray(oid, text, dateStyle, intervalStyle);
             case "int2vector": return DecodeInt2Vector(text);
             case "oidvector": return DecodeOidVector(text);
             case "record": return SplitComposite(text);
@@ -551,7 +551,7 @@ internal sealed class PgTextCodecs
     }
 
     // PG array text: {a,"b c",NULL}. A nested brace would be a multi-dimensional value, which one CLR array cannot hold.
-    object DecodeArray(uint oid, string text)
+    object DecodeArray(uint oid, string text, string? dateStyle = null, string? intervalStyle = null)
     {
         var elementOid = _catalog.ByOid[oid].ElementTypeOid;
         // A declared dimension header is validated against the element count; the CLR array stays zero-based.
@@ -568,7 +568,7 @@ internal sealed class PgTextCodecs
                 if (element.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
                 continue;
             }
-            values.SetValue(Decode(elementOid, field), i);
+            values.SetValue(Decode(elementOid, field, dateStyle, intervalStyle), i);
         }
         return values;
     }
