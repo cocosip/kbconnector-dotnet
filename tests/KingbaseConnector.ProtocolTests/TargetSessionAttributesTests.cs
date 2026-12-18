@@ -178,4 +178,46 @@ public sealed class TargetSessionAttributesTests
         connection.Close();
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task StrictTargetRoleProbePermissionDeniedPreservesServerSqlState()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var connection = new KingbaseConnection(Settings(KingbaseTargetSessionAttributes.Primary, Port(listener)).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = client.GetStream();
+            await HandshakeAsync(stream, guard.Token);
+            Assert.Equal("SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')",
+                await ReadQueryAsync(stream, guard.Token));
+            await stream.WriteAsync(Join(Frame('E', System.Text.Encoding.UTF8.GetBytes("SERROR\0C42501\0Mprivate-role-error\0\0")), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var error = await Assert.ThrowsAsync<KingbaseException>(() => connection.OpenAsync(guard.Token));
+        Assert.Equal("42501", error.SqlState);
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task StrictTargetMalformedRoleProbeRejectsAsIOException()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var connection = new KingbaseConnection(Settings(KingbaseTargetSessionAttributes.Primary, Port(listener)).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = client.GetStream();
+            await HandshakeAsync(stream, guard.Token);
+            Assert.Equal("SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')",
+                await ReadQueryAsync(stream, guard.Token));
+            await stream.WriteAsync(Join(Description(1, 25, -1), Row(["f"]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var error = await Assert.ThrowsAsync<IOException>(() => connection.OpenAsync(guard.Token));
+        Assert.Contains("invalid role probe result", error.Message, StringComparison.Ordinal);
+        await peer.WaitAsync(guard.Token);
+    }
 }
