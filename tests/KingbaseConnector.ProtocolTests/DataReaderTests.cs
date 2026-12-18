@@ -164,13 +164,14 @@ public sealed class DataReaderTests
     [Fact]
     public async Task TypedAccessReturnsNullForSqlNullWhenTargetAllowsNull()
     {
-        using var r = await Reader(Result([Column("a"), Column("b", "text"), Column("c", "bytea")], [[null, null, null]]));
+        using var r = await Reader(Result([Column("a"), Column("b", "text"), Column("c", "bytea"), Column("d")], [["1", null, null, null]]));
         Assert.True(r.Read());
+        Assert.Equal(1, r.GetFieldValue<int?>(0));
         Assert.Throws<InvalidCastException>(() => r.GetFieldValue<string>(1));
-        Assert.Null(r.GetFieldValue<int?>(0));
+        Assert.Null(r.GetFieldValue<int?>(3));
         Assert.Throws<InvalidCastException>(() => r.GetFieldValue<byte[]>(2));
-        Assert.Same(DBNull.Value, r.GetFieldValue<object>(0));
-        Assert.Throws<InvalidCastException>(() => r.GetFieldValue<int>(0));
+        Assert.Same(DBNull.Value, r.GetFieldValue<object>(3));
+        Assert.Throws<InvalidCastException>(() => r.GetFieldValue<int>(3));
     }
 
     [Fact]
