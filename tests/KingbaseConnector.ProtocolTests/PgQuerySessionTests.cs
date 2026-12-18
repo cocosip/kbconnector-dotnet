@@ -200,7 +200,7 @@ public class PgQuerySessionTests
         yield return new object[] { Join(Description("a"), Frame('D', 0, 1, 0xff, 0xff, 0xff, 0xff, 0)) };
         yield return new object[] { Join(Frame('T', DescriptionPayload("a").Concat(new byte[] { 0 }).ToArray())) };
         var binaryFormat = DescriptionPayload("a");
-        binaryFormat[^1] = 1;
+        binaryFormat[^1] = 2;
         yield return new object[] { Join(Frame('T', binaryFormat)) };
         var invalidName = DescriptionPayload("a");
         invalidName[2] = 0xff;

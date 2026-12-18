@@ -12,11 +12,13 @@ internal sealed partial class KingbaseReaderExecution
     long _batchWrites;
     bool _resultError;
     bool _acknowledgmentError;
+    bool _allowUnusedBatchParameters;
     bool HasMoreBatchItems => _batchCommands is not null && _batchIndex + 1 < _batchCommands.Length;
 
-    internal async Task StartBatchAsync(KingbaseBatch batch, KingbaseBatchCommand[] commands, KingbaseTransaction? transaction)
+    internal async Task StartBatchAsync(KingbaseBatch batch, KingbaseBatchCommand[] commands, KingbaseTransaction? transaction,
+        bool allowUnusedParameters = false)
     {
-        _batch = batch; _batchCommands = commands; _transaction = transaction;
+        _batch = batch; _batchCommands = commands; _transaction = transaction; _allowUnusedBatchParameters = allowUnusedParameters;
         _caller.ThrowIfCancellationRequested();
         using var startAbort = _caller.CanBeCanceled ? _caller.Register(Abort) : default;
         await StartNextBatchItemAsync(_token).ConfigureAwait(false); _header = DecorateHeader(_rows!.Header);
@@ -67,7 +69,8 @@ internal sealed partial class KingbaseReaderExecution
                 _ => command.CommandText
             };
             var bindings = PgParameterBindings.Create(commandText, command.Parameters, _session!.Catalog, _session.Identity.EffectiveMode, conforming,
-            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
+            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine,
+            allowUnusedParameters: _allowUnusedBatchParameters);
             _bindings = bindings;
             var statement = command.Prepared;
             var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&

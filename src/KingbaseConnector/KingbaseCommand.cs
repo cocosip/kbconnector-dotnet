@@ -14,6 +14,7 @@ public sealed partial class KingbaseCommand : DbCommand
     readonly int _id = System.Threading.Interlocked.Increment(ref _nextId);
     readonly KingbaseParameterCollection _parameters = new();
     readonly KingbaseBatch? _batch;
+    bool _binaryResults;
     internal object SyncRoot => _sync;
     internal Action<IReadOnlyList<PgTextResult>, PgTypeCatalog>? ValidateResultSchema { get; set; }
     internal (Stopwatch Elapsed, long Budget)? SharedDeadline { get; set; }
@@ -34,6 +35,7 @@ public sealed partial class KingbaseCommand : DbCommand
     bool _disposed;
     CancellationTokenSource? _cancel;
     PgPreparedStatement? _prepared;
+    IReadOnlyList<PgPreparedStatement>? _preparedMulti;
     long _preparedGeneration;
     enum Operation { Execute, Prepare, Unprepare }
     public KingbaseCommand() { }
@@ -43,7 +45,7 @@ public sealed partial class KingbaseCommand : DbCommand
 #if !NETSTANDARD2_0
     [AllowNull]
 #endif
-    public override string CommandText { get { lock (_sync) return _text; } set { lock (_sync) { EnsureEditable(); if (_text != (value ?? "")) { _prepared = null; _procedureCall = false; } _text = value ?? ""; } } }
+    public override string CommandText { get { lock (_sync) return _text; } set { lock (_sync) { EnsureEditable(); if (_text != (value ?? "")) { _prepared = null; _preparedMulti = null; _procedureCall = false; } _text = value ?? ""; } } }
     public override int CommandTimeout
     {
         get { lock (_sync) return _timeout ?? _connection?.DefaultCommandTimeout ?? 30; }
@@ -52,7 +54,13 @@ public sealed partial class KingbaseCommand : DbCommand
     public override CommandType CommandType
     {
         get { lock (_sync) return _type; }
-        set { lock (_sync) { EnsureEditable(); if (!Enum.IsDefined(typeof(CommandType), value)) throw new ArgumentOutOfRangeException(nameof(value)); if (_type != value) { _prepared = null; _procedureCall = false; } _type = value; } }
+        set { lock (_sync) { EnsureEditable(); if (!Enum.IsDefined(typeof(CommandType), value)) throw new ArgumentOutOfRangeException(nameof(value)); if (_type != value) { _prepared = null; _preparedMulti = null; _procedureCall = false; } _type = value; } }
+    }
+    /// <summary>Requests binary result fields for supported catalog column types; unsupported columns use text.</summary>
+    public bool BinaryResults
+    {
+        get { lock (_sync) return _binaryResults; }
+        set { lock (_sync) { EnsureEditable(); _binaryResults = value; } }
     }
     public override UpdateRowSource UpdatedRowSource
     {
@@ -130,9 +138,7 @@ public sealed partial class KingbaseCommand : DbCommand
     Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
     {
         var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
-        // Multi-statement blocks return buffered results; parameterless blocks use the simple query protocol.
-        if (streaming && _type == CommandType.Text && _text is { } raw && raw.IndexOf(';') >= 0)
-            streaming = false;
+        if (streaming && BinaryResults) streaming = false;
         return streaming
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
             : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
@@ -293,6 +299,7 @@ public sealed partial class KingbaseCommand : DbCommand
         PgPreparedStatement? prepared;
         long preparedGeneration;
         KingbaseBatchCommand[]? batchCommands;
+        IReadOnlyList<PgPreparedStatement>? preparedMulti = null;
         lock (_sync)
         {
             EnsureEditable();
@@ -304,10 +311,13 @@ public sealed partial class KingbaseCommand : DbCommand
                     foreach (var item in batchCommands) { item.ExecutionStatus = KingbaseBatchCommandStatus.NotExecuted; item.Affected = -1; }
             }
             caller.ThrowIfCancellationRequested();
-            if (operation == Operation.Unprepare && (_prepared is null || _connection is null ||
-                !_connection.OwnsPreparedStatement(_prepared.Owner, _preparedGeneration)))
+            var hasSinglePrepared = _prepared is not null && _connection is not null &&
+                _connection.OwnsPreparedStatement(_prepared.Owner, _preparedGeneration);
+            var hasMultiPrepared = _preparedMulti is not null && _connection is not null &&
+                _preparedMulti.Any(item => _connection.OwnsPreparedStatement(item.Owner, _preparedGeneration));
+            if (operation == Operation.Unprepare && !hasSinglePrepared && !hasMultiPrepared)
             {
-                _prepared = null;
+                _prepared = null; _preparedMulti = null;
                 return null;
             }
             const CommandBehavior known = CommandBehavior.SingleResult | CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo |
@@ -331,6 +341,7 @@ public sealed partial class KingbaseCommand : DbCommand
             };
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared;
+            preparedMulti = _preparedMulti;
             preparedGeneration = _preparedGeneration;
             if (batchCommands is not null)
             {
@@ -375,10 +386,14 @@ public sealed partial class KingbaseCommand : DbCommand
             }
             if (operation == Operation.Unprepare)
             {
-                lock (_sync) _prepared = null;
+                lock (_sync) { _prepared = null; _preparedMulti = null; }
                 CheckCancellation();
                 if (prepared is not null && ReferenceEquals(prepared.Owner, queries) && preparedGeneration == generation)
                     await queries.UnprepareAsync(prepared, abortToken, gracefulCaller).ConfigureAwait(false);
+                if (preparedMulti is not null)
+                    foreach (var item in preparedMulti)
+                        if (ReferenceEquals(item.Owner, queries) && preparedGeneration == generation)
+                            await queries.UnprepareAsync(item, abortToken, gracefulCaller).ConfigureAwait(false);
                 CheckMode();
                 connection.ObserveTransaction(this, session, generation, _transactionOperation, true, queries.TransactionStatus, false);
                 acknowledged = true;
@@ -395,9 +410,19 @@ public sealed partial class KingbaseCommand : DbCommand
                 _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null,
                 _type == CommandType.StoredProcedure, allowMultipleStatements: _type == CommandType.Text);
             var multiStatement = bindings.IsMultiStatement;
-            if (multiStatement && operation == Operation.Prepare)
-                throw new NotSupportedException("Multiple statements cannot be prepared.");
             largeObjectControl |= bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
+            List<PgParameterBindings>? multiSteps = null;
+            if (multiStatement)
+            {
+                multiSteps = new List<PgParameterBindings>(bindings.Statements.Count);
+                foreach (var statement in bindings.Statements)
+                {
+                    var step = PgParameterBindings.Create(statement, _parameters, session.Catalog, session.Identity.EffectiveMode,
+                        conforming, allowUnusedParameters: true);
+                    if (step.IsMultiStatement) throw new NotSupportedException("Nested multiple statements are unsupported.");
+                    multiSteps.Add(step);
+                }
+            }
             // Only ordinary statement text drains. Driver control operations and raw transaction-ending SQL
             // (COMMIT/END/ABORT/ROLLBACK) keep the prompt abort-and-retire contract and their outcome rules.
             gracefulCaller = operation == Operation.Execute && _transactionOperation == KingbaseTransactionOperation.None &&
@@ -410,7 +435,21 @@ public sealed partial class KingbaseCommand : DbCommand
             CheckCancellation();
             if (operation == Operation.Prepare)
             {
-                lock (_sync) _prepared = null;
+                if (multiStatement)
+                {
+                    var statements = new List<PgPreparedStatement>(multiSteps!.Count);
+                    foreach (var step in multiSteps)
+                        statements.Add(await queries.PrepareAsync(step.Sql, session.Catalog,
+                            step.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, CheckMode, gracefulCaller).ConfigureAwait(false));
+                    CheckMode();
+                    connection.ObserveTransaction(this, session, generation, _transactionOperation, true, queries.TransactionStatus, false);
+                    acknowledged = true;
+                    CheckCancellation();
+                    lock (_sync) if (!_disposed) { _prepared = null; _preparedMulti = statements; _preparedGeneration = generation; }
+                    connection.ThrowCallbackFailure(session, generation);
+                    return null;
+                }
+                lock (_sync) { _prepared = null; _preparedMulti = null; }
                 var statement = await queries.PrepareAsync(bindings.Sql, session.Catalog,
                     bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, CheckMode, gracefulCaller).ConfigureAwait(false);
                 CheckMode();
@@ -421,33 +460,94 @@ public sealed partial class KingbaseCommand : DbCommand
                 connection.ThrowCallbackFailure(session, generation);
                 return null;
             }
-            var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
+            var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;
+            var binaryRequested = BinaryResults && operation == Operation.Execute && _batch is null;
+            if (binaryRequested && (_type != CommandType.Text || multiStatement))
+                throw new NotSupportedException("BinaryResults supports single-statement Text commands.");
+            var binaryResults = binaryRequested && !schemaOnly;
+            if (binaryResults && bindings.Parameters.Any(p => p.Value is PgParameterInput))
+                throw new NotSupportedException("BinaryResults with streaming input parameters is not implemented.");
+            var usePrepared = !binaryResults && prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                 preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                 !multiStatement && prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
-            var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;
-            if (multiStatement && (schemaOnly || (behavior & CommandBehavior.KeyInfo) != 0))
-                throw new NotSupportedException("Multiple statements require buffered Default reader execution without schema enrichment.");
+            var keyInfo = (behavior & CommandBehavior.KeyInfo) != 0;
             IReadOnlyList<PgTextResult>? metadataBefore = null;
-            if ((behavior & CommandBehavior.KeyInfo) != 0)
+            IReadOnlyList<PgTextResult>? discovery = null;
+            if (keyInfo)
             {
-                var discovery = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
-                metadataBefore = await EnrichMetadataAsync(connection, session, generation, discovery, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);
-                CheckCancellation();
+                if (multiStatement)
+                {
+                    var metadata = new List<PgTextResult>();
+                    foreach (var step in multiSteps!)
+                    {
+                        var described = await queries.DescribeAsync(step.Sql, session.Catalog,
+                            step.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+                        metadata.AddRange(await EnrichMetadataAsync(connection, session, generation, described, step.Sql, linked.Token, CheckMode).ConfigureAwait(false));
+                        CheckCancellation();
+                    }
+                    metadataBefore = metadata;
+                }
+                else
+                {
+                    discovery = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+                    metadataBefore = await EnrichMetadataAsync(connection, session, generation, discovery, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);
+                    CheckCancellation();
+                }
             }
             if (!schemaOnly && !usePrepared) lock (_sync) _prepared = null;
+            var useMultiPrepared = preparedMulti is not null && multiSteps is not null && preparedMulti.Count == multiSteps.Count &&
+                multiSteps.Select((step, index) =>
+                {
+                    var item = preparedMulti[index];
+                    return item is not null && item.IsValid && ReferenceEquals(item.Owner, queries) && preparedGeneration == generation &&
+                        item.Sql == step.Sql && item.LexicalStatus == status &&
+                        item.TypeOids.SequenceEqual(step.Parameters.Select(p => p.TypeOid));
+                }).All(ok => ok);
+            if (multiStatement && !schemaOnly && !useMultiPrepared) lock (_sync) _preparedMulti = null;
             IReadOnlyList<PgTextResult> results;
             if (schemaOnly)
-                results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
-            else if (multiStatement && bindings.Parameters.Count > 0)
+            {
+                if (multiStatement)
+                {
+                    var collected = new List<PgTextResult>();
+                    foreach (var step in multiSteps!)
+                    {
+                        var stepResults = await queries.DescribeAsync(step.Sql, session.Catalog,
+                            step.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+                        if (keyInfo)
+                            stepResults = await EnrichMetadataAsync(connection, session, generation, stepResults, step.Sql, linked.Token, CheckMode).ConfigureAwait(false);
+                        collected.AddRange(stepResults);
+                    }
+                    results = collected;
+                }
+                else results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+            }
+            else if (binaryResults)
+            {
+                var described = discovery ?? await queries.DescribeAsync(bindings.Sql, session.Catalog,
+                    bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+                IReadOnlyList<short>? formats = null;
+                if (described.Count == 1 && described[0].Columns.Count > 0)
+                {
+                    var candidate = described[0].Columns.Select(column =>
+                        (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid) ? 1 : 0)).ToArray();
+                    if (candidate.Any(format => format == 1)) formats = candidate;
+                }
+                results = await queries.ExecuteExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
+                    abortToken, gracefulCaller, formats).ConfigureAwait(false);
+            }
+            else if (multiStatement && (bindings.Parameters.Count > 0 || keyInfo))
             {
                 var collected = new List<PgTextResult>();
-                foreach (var statement in bindings.Statements)
+                for (var index = 0; index < multiSteps!.Count; index++)
                 {
-                    var step = PgParameterBindings.Create(statement, _parameters, session.Catalog, session.Identity.EffectiveMode,
-                        conforming, allowUnusedParameters: true);
-                    if (step.IsMultiStatement) throw new NotSupportedException("Nested multiple statements are unsupported.");
-                    var stepResults = await queries.ExecuteExtendedAsync(step.Sql, session.Catalog, step.Parameters,
-                        abortToken, gracefulCaller).ConfigureAwait(false);
+                    var step = multiSteps[index];
+                    var stepPrepared = useMultiPrepared ? preparedMulti![index] : null;
+                    var stepResults = stepPrepared is not null
+                        ? await queries.ExecutePreparedAsync(stepPrepared, session.Catalog, step.Parameters, abortToken, gracefulCaller).ConfigureAwait(false)
+                        : await queries.ExecuteExtendedAsync(step.Sql, session.Catalog, step.Parameters, abortToken, gracefulCaller).ConfigureAwait(false);
+                    if (keyInfo)
+                        stepResults = await EnrichMetadataAsync(connection, session, generation, stepResults, step.Sql, linked.Token, CheckMode).ConfigureAwait(false);
                     collected.AddRange(stepResults);
                 }
                 results = collected;
@@ -487,9 +587,10 @@ public sealed partial class KingbaseCommand : DbCommand
             ValidateResultSchema?.Invoke(results, session.Catalog);
             if (_type == CommandType.StoredProcedure && operation == Operation.Execute && !schemaOnly)
                 MapRoutineOutputs(results, session.Catalog, _parameters, connection, session, generation);
-            if ((behavior & CommandBehavior.KeyInfo) != 0)
+            if (keyInfo)
             {
-                results = await EnrichMetadataAsync(connection, session, generation, results, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);
+                if (!multiStatement)
+                    results = await EnrichMetadataAsync(connection, session, generation, results, bindings.Sql, linked.Token, CheckMode).ConfigureAwait(false);
                 PgColumnMetadata.VerifyStable(metadataBefore!, results);
                 CheckCancellation();
             }
@@ -590,7 +691,7 @@ public sealed partial class KingbaseCommand : DbCommand
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing) lock (_sync) { _disposed = true; _prepared = null; if (!_streamingPublished) _cancel?.Cancel(); }
+        if (disposing) lock (_sync) { _disposed = true; _prepared = null; _preparedMulti = null; if (!_streamingPublished) _cancel?.Cancel(); }
         base.Dispose(disposing);
     }
 }

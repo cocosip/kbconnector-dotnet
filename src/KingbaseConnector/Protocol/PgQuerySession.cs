@@ -4,7 +4,7 @@ using System.Text;
 namespace KingbaseConnector.Protocol;
 
 internal sealed class PgColumnDescription(string name, uint tableOid, short attributeNumber, uint typeOid,
-    short typeSize, int typeModifier)
+    short typeSize, int typeModifier, short format = 0)
 {
     internal string Name { get; } = name;
     internal uint TableOid { get; } = tableOid;
@@ -12,6 +12,7 @@ internal sealed class PgColumnDescription(string name, uint tableOid, short attr
     internal uint TypeOid { get; } = typeOid;
     internal short TypeSize { get; } = typeSize;
     internal int TypeModifier { get; } = typeModifier;
+    internal short Format { get; } = format;
 }
 
 internal sealed class PgTextResult(IReadOnlyList<PgColumnDescription> columns,
@@ -144,9 +145,9 @@ internal sealed partial class PgQuerySession : IDisposable
         IReadOnlyList<PgQueryParameter> parameters) => ExecuteExtendedAsync(sql, catalog, parameters).GetAwaiter().GetResult();
     internal Task<IReadOnlyList<PgTextResult>> ExecuteExtendedAsync(string sql, PgTypeCatalog catalog,
         IReadOnlyList<PgQueryParameter> parameters, CancellationToken cancellationToken = default,
-        CancellationToken callerToken = default) =>
-        ExecuteCoreAsync(() => PgExtendedQuery.Encode(sql, catalog, parameters), PgQueryExchange.Extended, cancellationToken,
-            MaxRows, callerToken);
+        CancellationToken callerToken = default, IReadOnlyList<short>? resultFormats = null) =>
+        ExecuteCoreAsync(() => PgExtendedQuery.Encode(sql, catalog, parameters, resultFormats), PgQueryExchange.Extended, cancellationToken,
+            MaxRows, callerToken, resultFormats is null ? null : catalog);
 
     internal Task<IReadOnlyList<PgTextResult>> DescribeAsync(string sql, PgTypeCatalog catalog,
         IReadOnlyList<uint> typeOids, CancellationToken token = default, CancellationToken callerToken = default) => OwnAsync(async () =>
@@ -172,8 +173,9 @@ internal sealed partial class PgQuerySession : IDisposable
         }, PgQueryExchange.Simple, cancellationToken, maxRows, callerToken);
 
     Task<IReadOnlyList<PgTextResult>> ExecuteCoreAsync(Func<byte[][]> encode, PgQueryExchange exchange,
-        CancellationToken cancellationToken, int maxRows = MaxRows, CancellationToken callerToken = default) =>
-        OwnAsync(() => ExchangeAsync(encode, exchange, cancellationToken, null, maxRows), cancellationToken, callerToken);
+        CancellationToken cancellationToken, int maxRows = MaxRows, CancellationToken callerToken = default,
+        PgTypeCatalog? resultCatalog = null) =>
+        OwnAsync(() => ExchangeAsync(encode, exchange, cancellationToken, null, maxRows, resultCatalog), cancellationToken, callerToken);
 
     async Task<T> OwnAsync<T>(Func<Task<T>> operation, CancellationToken token, CancellationToken callerToken = default)
     {
@@ -192,11 +194,13 @@ internal sealed partial class PgQuerySession : IDisposable
     }
 
     Task<IReadOnlyList<PgTextResult>> ExchangeAsync(Func<byte[][]> encode, PgQueryExchange exchange,
-        CancellationToken cancellationToken, IReadOnlyList<uint>? describedTypes = null, int maxRows = MaxRows) =>
-        ExchangeRequestAsync(() => new PgExtendedRequest(encode()), exchange, cancellationToken, describedTypes, maxRows);
+        CancellationToken cancellationToken, IReadOnlyList<uint>? describedTypes = null, int maxRows = MaxRows,
+        PgTypeCatalog? resultCatalog = null) =>
+        ExchangeRequestAsync(() => new PgExtendedRequest(encode()), exchange, cancellationToken, describedTypes, maxRows, resultCatalog);
 
     async Task<IReadOnlyList<PgTextResult>> ExchangeRequestAsync(Func<PgExtendedRequest> encode, PgQueryExchange exchange,
-        CancellationToken cancellationToken, IReadOnlyList<uint>? describedTypes = null, int maxRows = MaxRows)
+        CancellationToken cancellationToken, IReadOnlyList<uint>? describedTypes = null, int maxRows = MaxRows,
+        PgTypeCatalog? resultCatalog = null)
     {
         var extended = exchange != PgQueryExchange.Simple;
         var control = exchange is PgQueryExchange.Prepare or PgQueryExchange.Close;
@@ -299,7 +303,7 @@ internal sealed partial class PgQuerySession : IDisposable
                         _parameters.TryGetValue("IntervalStyle", out var rowIntervalStyle);
                         if (rows.Count == 0) intervalStyle = rowIntervalStyle;
                         else if (rowIntervalStyle != intervalStyle) intervalStyle = null;
-                        rows!.Add(ParseRow(message.Payload, columns.Count));
+                        rows!.Add(ParseRow(message.Payload, columns, resultCatalog));
                         totalRows++;
                         break;
                     case (byte)'C':
@@ -408,18 +412,20 @@ internal sealed partial class PgQuerySession : IDisposable
         for (var i = 0; i < count; i++)
         {
             var name = PgBinary.ReadCString(payload, ref offset);
-            if (payload.Length - offset < 18 || ReadUInt16(payload, offset + 16) != 0) throw InvalidExchange();
+            if (payload.Length - offset < 18 || ReadUInt16(payload, offset + 16) is not (0 or 1)) throw InvalidExchange();
             columns[i] = new PgColumnDescription(name, unchecked((uint)PgBinary.ReadInt32(payload, offset)),
                 unchecked((short)ReadUInt16(payload, offset + 4)), unchecked((uint)PgBinary.ReadInt32(payload, offset + 6)),
-                unchecked((short)ReadUInt16(payload, offset + 10)), PgBinary.ReadInt32(payload, offset + 12));
+                unchecked((short)ReadUInt16(payload, offset + 10)), PgBinary.ReadInt32(payload, offset + 12),
+                unchecked((short)ReadUInt16(payload, offset + 16)));
             offset += 18;
         }
         if (offset != payload.Length) throw InvalidExchange();
         return Array.AsReadOnly(columns);
     }
 
-    static IReadOnlyList<string?> ParseRow(byte[] payload, int columnCount)
+    static IReadOnlyList<string?> ParseRow(byte[] payload, IReadOnlyList<PgColumnDescription> columns, PgTypeCatalog? catalog)
     {
+        var columnCount = columns.Count;
         if (payload.Length < 2 || ReadUInt16(payload, 0) != columnCount) throw InvalidExchange();
         var values = new string?[columnCount];
         var offset = 2;
@@ -430,8 +436,16 @@ internal sealed partial class PgQuerySession : IDisposable
             offset += 4;
             if (length == -1) continue;
             if (length < 0 || length > payload.Length - offset) throw InvalidExchange();
-            try { values[i] = PgBinary.Utf8.GetString(payload, offset, length); }
-            catch (DecoderFallbackException) { throw new IOException("Invalid UTF8 in PG row."); }
+            if (columns[i].Format == 1)
+            {
+                if (catalog is null) throw new IOException("Unexpected binary PG result column.");
+                values[i] = PgBinaryResultCodecs.ToText(catalog, columns[i].TypeOid, payload.AsSpan(offset, length));
+            }
+            else
+            {
+                try { values[i] = PgBinary.Utf8.GetString(payload, offset, length); }
+                catch (DecoderFallbackException) { throw new IOException("Invalid UTF8 in PG row."); }
+            }
             offset += length;
         }
         if (offset != payload.Length) throw InvalidExchange();

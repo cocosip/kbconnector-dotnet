@@ -2,6 +2,7 @@ using System.Data;
 using System.Text;
 using static KingbaseConnector.ProtocolTests.PgTestPeer;
 using static KingbaseConnector.ProtocolTests.PublicExecutionTests;
+using static KingbaseConnector.ProtocolTests.PublicPreparedTests;
 
 namespace KingbaseConnector.ProtocolTests;
 
@@ -100,23 +101,28 @@ public sealed class MultiStatementExecutionTests
     });
 
     [Fact]
-    public Task PreparingMultipleStatementsRejectsBeforeWireWrite() => Run((stream, token) =>
+    public Task PreparingMultipleStatementsPreparesEachStatement() => Run(async (stream, token) =>
     {
-        return Task.CompletedTask;
+        var first = await ReadFrames(stream, "PS", token);
+        Assert.Contains("SELECT 1", Encoding.UTF8.GetString(first[0]));
+        await stream.WriteAsync(Join(Frame('1'), Ready()), token);
+        var second = await ReadFrames(stream, "PS", token);
+        Assert.Contains("SELECT 2", Encoding.UTF8.GetString(second[0]));
+        await stream.WriteAsync(Join(Frame('1'), Ready()), token);
     }, async (connection, token) =>
     {
         using var command = new KingbaseCommand("SELECT 1; SELECT 2", connection);
-        await Assert.ThrowsAsync<NotSupportedException>(() => command.PrepareAsync(token));
+        await command.PrepareAsync(token);
         Assert.Equal(ConnectionState.Open, connection.State);
     });
 
     [Fact]
-    public Task SequentialAccessFallsBackToBufferedForMultipleStatements() => Run(async (stream, token) =>
+    public Task SequentialAccessStreamsEachStatementInMultiStatementBlock() => Run(async (stream, token) =>
     {
-        Assert.Equal("SELECT 1; SELECT 2", await ReadQueryAsync(stream, token));
-        await stream.WriteAsync(Join(
-            Description(1, uint.MaxValue, 4), Row(["1"]), Tag("SELECT 1"),
-            Description(1, uint.MaxValue, 4), Row(["2"]), Tag("SELECT 1"), Ready()), token);
+        await ReadExtended(stream, token);
+        await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, uint.MaxValue, 4), Row(["1"]), Tag("SELECT 1"), Ready()), token);
+        await ReadExtended(stream, token);
+        await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, uint.MaxValue, 4), Row(["2"]), Tag("SELECT 1"), Ready()), token);
     }, async (connection, token) =>
     {
         using var command = new KingbaseCommand("SELECT 1; SELECT 2", connection);
@@ -126,6 +132,26 @@ public sealed class MultiStatementExecutionTests
         Assert.True(await reader.NextResultAsync(token));
         Assert.True(await reader.ReadAsync(token));
         Assert.Equal(2, reader.GetInt32(0));
+    });
+
+    [Fact]
+    public Task MultiStatementSchemaOnlyDescribesEachStatementWithoutExecuting() => Run(async (stream, token) =>
+    {
+        await ReadFrames(stream, "PDS", token);
+        await stream.WriteAsync(Join(Frame('1'), SchemaOnlyTests.Parameters(), Description(1, uint.MaxValue, 4), Ready()), token);
+        await ReadFrames(stream, "PDS", token);
+        await stream.WriteAsync(Join(Frame('1'), SchemaOnlyTests.Parameters(), Description(1, 9004, -1), Ready()), token);
+    }, async (connection, token) =>
+    {
+        using var command = new KingbaseCommand("SELECT 1; SELECT 'two'", connection);
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SchemaOnly, token);
+        Assert.Equal(1, reader.FieldCount);
+        Assert.Equal(typeof(int), reader.GetFieldType(0));
+        Assert.False(await reader.ReadAsync(token));
+        Assert.True(await reader.NextResultAsync(token));
+        Assert.Equal(1, reader.FieldCount);
+        Assert.Equal(typeof(string), reader.GetFieldType(0));
+        Assert.False(await reader.ReadAsync(token));
     });
 
     [Fact]

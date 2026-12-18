@@ -60,15 +60,34 @@ public sealed partial class KingbaseCommand
                 ? status switch { "on" => true, "off" => false, _ => null } : null;
             var routine = _type == CommandType.StoredProcedure;
             var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
-            routine ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
-            var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
-                preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
-                prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
-            if (!usePrepared) lock (_sync) _prepared = null;
-            await execution.StartAsync(bindings, usePrepared ? prepared : null, statement =>
+            routine ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine,
+            allowMultipleStatements: _type == CommandType.Text);
+            if (bindings.IsMultiStatement)
             {
-                lock (_sync) if (!_disposed) { _prepared = statement; _preparedGeneration = generation; }
-            }).ConfigureAwait(false);
+                lock (_sync) _prepared = null;
+                var internalBatch = new KingbaseBatch(connection, transaction);
+                var steps = new KingbaseBatchCommand[bindings.Statements.Count];
+                for (var i = 0; i < steps.Length; i++)
+                {
+                    var step = internalBatch.CreateBatchCommand();
+                    step.CommandText = bindings.Statements[i];
+                    step.CommandType = CommandType.Text;
+                    foreach (KingbaseParameter parameter in _parameters) step.Parameters.Add(parameter.Snapshot());
+                    steps[i] = step;
+                }
+                await execution.StartBatchAsync(internalBatch, steps, transaction, allowUnusedParameters: true).ConfigureAwait(false);
+            }
+            else
+            {
+                var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
+                    preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
+                    prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
+                if (!usePrepared) lock (_sync) _prepared = null;
+                await execution.StartAsync(bindings, usePrepared ? prepared : null, statement =>
+                {
+                    lock (_sync) if (!_disposed) { _prepared = statement; _preparedGeneration = generation; }
+                }).ConfigureAwait(false);
+            }
             }
             var reader = new KingbaseDataReader(execution, session.Catalog, behavior,
                 r => connection.ReleaseReader(r, session, generation, (behavior & CommandBehavior.CloseConnection) != 0));

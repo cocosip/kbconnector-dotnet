@@ -10,11 +10,13 @@ internal sealed class PgQueryParameter(uint typeOid, object? value, bool binary 
 internal static class PgExtendedQuery
 {
     const int MaxBytes = 1024 * 1024;
-    internal static byte[][] Encode(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters) =>
-        EncodeCore(sql, catalog, parameters, "", includeParse: true);
+    internal static byte[][] Encode(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
+        IReadOnlyList<short>? resultFormats = null) =>
+        EncodeCore(sql, catalog, parameters, "", includeParse: true, resultFormats: resultFormats);
 
-    internal static byte[][] EncodePrepared(string name, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters) =>
-        EncodeCore("", catalog, parameters, name, includeParse: false);
+    internal static byte[][] EncodePrepared(string name, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
+        IReadOnlyList<short>? resultFormats = null) =>
+        EncodeCore("", catalog, parameters, name, includeParse: false, resultFormats: resultFormats);
 
     internal static byte[][] EncodePrepare(string sql, IReadOnlyList<uint> oids, string name)
     {
@@ -45,17 +47,20 @@ internal static class PgExtendedQuery
     }
 
     static byte[][] EncodeCore(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
-        string name, bool includeParse)
+        string name, bool includeParse, IReadOnlyList<short>? resultFormats = null)
     {
         var codecs = new PgTextCodecs(catalog);
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
         if (parameters.Count > 1024) throw TooLarge();
         var snapshot = parameters.ToArray();
         if (snapshot.Length > 1024) throw TooLarge();
+        if (resultFormats is not null && (resultFormats.Count > 1024 || resultFormats.Any(format => format is not (0 or 1))))
+            throw TooLarge();
+        var resultBytes = resultFormats is null ? 0 : 2L * resultFormats.Count;
         var sqlLength = PgFrontendMessages.CStringLength(sql);
         var nameBytes = PgFrontendMessages.CStringLength(name) - 1;
         var parseLength = includeParse ? 8L + nameBytes + sqlLength + 4L * snapshot.Length : 0;
-        var bindLength = 13L + nameBytes + 4L * snapshot.Length;
+        var bindLength = 13L + nameBytes + 4L * snapshot.Length + resultBytes;
         if (parseLength + bindLength + 22 > MaxBytes) throw TooLarge();
         var values = new string?[snapshot.Length];
         var binaryValues = new byte[]?[snapshot.Length];
@@ -105,6 +110,9 @@ internal static class PgExtendedQuery
             if (values[i] is not { } text) continue;
             offset += PgBinary.Utf8.GetBytes(text, 0, text.Length, bind, offset);
         }
+        WriteCount(bind, offset, resultFormats?.Count ?? 0);
+        if (resultFormats is not null)
+            for (var i = 0; i < resultFormats.Count; i++) WriteCount(bind, offset + 2 + 2 * i, resultFormats[i]);
         return messages;
     }
 

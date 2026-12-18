@@ -74,6 +74,58 @@ public sealed class BinaryTypeLiveTests
         Assert.False(await reader.ReadAsync(token));
     });
 
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BinaryResultsDecodeScalarColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = await Open(settings, token);
+        await using var command = new KingbaseCommand(
+            "SELECT CAST(42 AS INT), CAST(:v AS pg_catalog.bytea), CAST('hi' AS text)", connection) { BinaryResults = true };
+        command.Parameters.AddWithValue("v", new byte[] { 0x00, 0xFF, 0x41 });
+        using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(42, reader.GetInt32(0));
+        Assert.Equal(new byte[] { 0x00, 0xFF, 0x41 }, reader.GetFieldValue<byte[]>(1));
+        Assert.Equal("hi", reader.GetString(2));
+        Assert.False(await reader.ReadAsync(token));
+    });
+
+    [LiveTheory(true)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BinaryResultsDecodeNativeBinaryColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = await Open(settings, token);
+        await Execute(connection, "CREATE TEMPORARY TABLE kb_binary_result(b binary(4), v varbinary(16))", token);
+        await Execute(connection, "INSERT INTO kb_binary_result VALUES(CAST('ab' AS binary(4)), CAST('ab' AS varbinary(16)))", token);
+        await using var command = new KingbaseCommand("SELECT b, v FROM kb_binary_result", connection) { BinaryResults = true };
+        using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(new byte[] { 0x61, 0x62, 0x00, 0x00 }, reader.GetFieldValue<byte[]>(0));
+        Assert.Equal(new byte[] { 0x61, 0x62 }, reader.GetFieldValue<byte[]>(1));
+        Assert.False(await reader.ReadAsync(token));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BinaryResultsDecodeScalarColumnsWithKeyInfo(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = await Open(settings, token);
+        await using var command = new KingbaseCommand(
+            "SELECT CAST(42 AS INT), CAST('hi' AS pg_catalog.text)", connection) { BinaryResults = true };
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.KeyInfo, token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(42, reader.GetInt32(0));
+        Assert.Equal("hi", reader.GetString(1));
+        Assert.NotNull(reader.GetSchemaTable());
+    });
+
     [LiveTheory(true)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]

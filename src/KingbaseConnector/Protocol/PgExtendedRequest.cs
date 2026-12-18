@@ -15,7 +15,7 @@ internal sealed class PgExtendedRequest : IDisposable
     { _frames = frames; _catalog = catalog; _parameters = parameters; _body = body; }
 
     internal static async Task<PgExtendedRequest> CreateAsync(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
-        CancellationToken token, string? statement = null)
+        CancellationToken token, string? statement = null, IReadOnlyList<short>? resultFormats = null)
     {
         token.ThrowIfCancellationRequested();
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
@@ -23,7 +23,9 @@ internal sealed class PgExtendedRequest : IDisposable
         var snapshot = parameters.ToArray();
         if (snapshot.Any(p => p is null)) throw new ArgumentException("PG query parameters cannot contain null entries.", nameof(parameters));
         if (!snapshot.Any(p => p.Value is PgParameterInput))
-            return new PgExtendedRequest(statement is null ? PgExtendedQuery.Encode(sql, catalog, snapshot) : PgExtendedQuery.EncodePrepared(statement, catalog, snapshot));
+            return new PgExtendedRequest(statement is null ? PgExtendedQuery.Encode(sql, catalog, snapshot, resultFormats) : PgExtendedQuery.EncodePrepared(statement, catalog, snapshot, resultFormats));
+        if (resultFormats is not null)
+            throw new NotSupportedException("Binary result formats with streaming inputs are not implemented.");
         // Validate every ordinary value before invoking any caller input.
         var shape = snapshot.Select(p => new PgQueryParameter(p.TypeOid, p.Value is PgParameterInput ? null : p.Value)).ToArray();
         var frames = statement is null ? PgExtendedQuery.Encode(sql, catalog, shape) : PgExtendedQuery.EncodePrepared(statement, catalog, shape);
