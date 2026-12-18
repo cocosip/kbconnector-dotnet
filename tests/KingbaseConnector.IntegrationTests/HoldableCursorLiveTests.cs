@@ -49,4 +49,40 @@ public sealed class HoldableCursorLiveTests
             await cursor.CloseHoldableAsync(token);
             Assert.False(cursor.IsHoldableValid);
         });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    public Task NonHoldableCursorReturnsServerErrorAfterCommitAndKeepsConnectionUsable(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            using (var create = new KingbaseCommand(
+                "CREATE FUNCTION pg_temp.kbc_nonholdable_cursor(OUT c refcursor) AS $$ BEGIN OPEN c FOR SELECT 42 AS x; END $$ LANGUAGE plpgsql",
+                connection))
+                await create.ExecuteNonQueryAsync(token);
+            using var transaction = connection.BeginTransaction();
+            using var call = new KingbaseCommand("pg_temp.kbc_nonholdable_cursor", connection)
+            {
+                CommandType = CommandType.StoredProcedure, Transaction = transaction
+            };
+            var output = new KingbaseParameter("c", null) { Direction = ParameterDirection.Output, DataTypeName = "refcursor" };
+            call.Parameters.Add(output);
+            using (var parent = await call.ExecuteReaderAsync(token))
+            {
+                Assert.True(await parent.ReadAsync(token));
+                Assert.IsType<KingbaseCursor>(output.Value);
+            }
+            var cursor = Assert.IsType<KingbaseCursor>(output.Value);
+            await transaction.CommitAsync(token);
+            var error = await Assert.ThrowsAsync<KingbaseException>(async () =>
+            {
+                using var rows = await cursor.FetchHoldableAsync(0, token);
+                await rows.ReadAsync(token);
+            });
+            Assert.Equal("34000", error.SqlState);
+            using var check = new KingbaseCommand("SELECT 42", connection);
+            Assert.Equal(42, await check.ExecuteScalarAsync(token));
+        });
 }
