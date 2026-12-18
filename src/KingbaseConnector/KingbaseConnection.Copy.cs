@@ -12,6 +12,32 @@ public sealed partial class KingbaseConnection
         BeginBinaryExportAsync(copyCommand, columnTypes).GetAwaiter().GetResult();
     public async Task<KingbaseBinaryExporter> BeginBinaryExportAsync(string copyCommand, IReadOnlyList<KingbaseDbType> columnTypes, CancellationToken cancellationToken = default) =>
         new(await BeginTypedCopyAsync(copyCommand, columnTypes, false, cancellationToken).ConfigureAwait(false));
+    public KingbaseBinaryImporter BeginBinaryImportByTypeName(string copyCommand, params string[] columnTypeNames) =>
+        BeginBinaryImportByTypeNameAsync(copyCommand, columnTypeNames).GetAwaiter().GetResult();
+    public async Task<KingbaseBinaryImporter> BeginBinaryImportByTypeNameAsync(string copyCommand, IReadOnlyList<string> columnTypeNames, CancellationToken cancellationToken = default) =>
+        new(await BeginTypedCopyByTypeNameAsync(copyCommand, columnTypeNames, true, cancellationToken).ConfigureAwait(false));
+    public KingbaseBinaryExporter BeginBinaryExportByTypeName(string copyCommand, params string[] columnTypeNames) =>
+        BeginBinaryExportByTypeNameAsync(copyCommand, columnTypeNames).GetAwaiter().GetResult();
+    public async Task<KingbaseBinaryExporter> BeginBinaryExportByTypeNameAsync(string copyCommand, IReadOnlyList<string> columnTypeNames, CancellationToken cancellationToken = default) =>
+        new(await BeginTypedCopyByTypeNameAsync(copyCommand, columnTypeNames, false, cancellationToken).ConfigureAwait(false));
+
+    async Task<PgBinaryCopyRows> BeginTypedCopyByTypeNameAsync(string sql, IReadOnlyList<string> columnTypeNames, bool import, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (columnTypeNames is null) throw new ArgumentNullException(nameof(columnTypeNames));
+        if (columnTypeNames.Count > 1024) throw new ArgumentException("Binary COPY supports at most 1024 columns.", nameof(columnTypeNames));
+        var snapshot = columnTypeNames.ToArray(); uint[]? oids = null; PgTypeCatalog? catalog = null;
+        var copy = await BeginCopyCoreAsync(sql, true, import, token, session =>
+        {
+            oids = PgBinaryCopyTypeCodec.ResolveNames(session.Catalog, snapshot);
+            catalog = session.Catalog;
+            if (PgBinaryCopyTypeCodec.RequiresIntegerDatetimes(session.Catalog, oids) &&
+                (!session.Queries.Parameters.TryGetValue("integer_datetimes", out var status) || status != "on"))
+                throw new NotSupportedException("Binary temporal COPY requires server-reported integer_datetimes=on.");
+        }).ConfigureAwait(false);
+        var rows = new PgBinaryCopyRows(copy, catalog!, oids!);
+        await rows.StartAsync(token).ConfigureAwait(false); return rows;
+    }
 
     async Task<PgBinaryCopyRows> BeginTypedCopyAsync(string sql, IReadOnlyList<KingbaseDbType> columnTypes, bool import, CancellationToken token)
     {

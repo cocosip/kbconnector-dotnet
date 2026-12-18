@@ -4,7 +4,10 @@ internal sealed class PgBinaryCopyRows
 {
     static readonly byte[] Header = [75,66,67,79,80,89,10,255,13,10,0,0,0,0,0,0,0,0,0];
     readonly KingbaseCopyStream _copy;
-    readonly string[] _codecs;
+    readonly string[]? _codecs;
+    readonly PgTypeCatalog? _catalog;
+    readonly uint[]? _oids;
+    int ColumnCount => _codecs?.Length ?? _oids!.Length;
     int _busy;
     bool _disposed, _trailer, _ended;
     ulong _rows;
@@ -18,11 +21,19 @@ internal sealed class PgBinaryCopyRows
             if (copy.IsImport ? count > _rows : count != _rows || !_trailer) throw Invalid();
         };
     }
+    internal PgBinaryCopyRows(KingbaseCopyStream copy, PgTypeCatalog catalog, uint[] oids)
+    {
+        _copy = copy; _catalog = catalog; _oids = oids;
+        copy.CompletionValidator = count =>
+        {
+            if (copy.IsImport ? count > _rows : count != _rows || !_trailer) throw Invalid();
+        };
+    }
     internal async Task StartAsync(CancellationToken token)
     {
         try
         {
-            if (_copy.ColumnCount != _codecs.Length) throw new ArgumentException("Binary COPY column types must match the server column count.");
+            if (_copy.ColumnCount != ColumnCount) throw new ArgumentException("Binary COPY column types must match the server column count.");
             if (_copy.IsImport) { await _copy.WriteAsync(Header, 0, Header.Length, token).ConfigureAwait(false); return; }
             var header = new byte[19]; await ReadExactlyAsync(header, token).ConfigureAwait(false);
             if (!header.Take(11).SequenceEqual(Header.Take(11)) || (PgBinary.ReadInt32(header, 11) & unchecked((int)0xffff0000)) != 0) throw Invalid();
@@ -36,18 +47,23 @@ internal sealed class PgBinaryCopyRows
     internal async Task WriteRowAsync(object?[] values, CancellationToken token)
     {
         token.ThrowIfCancellationRequested(); Enter();
-        var payloads = new byte[]?[_codecs.Length];
+        var payloads = new byte[]?[ColumnCount];
         var dispatch = false;
         try
         {
             if (values is null) throw new ArgumentNullException(nameof(values));
-            if (values.Length != _codecs.Length) throw new ArgumentException("Binary COPY row has the wrong column count.", nameof(values));
+            if (values.Length != ColumnCount) throw new ArgumentException("Binary COPY row has the wrong column count.", nameof(values));
             if (_rows == ulong.MaxValue) throw Invalid();
             var budget = PgBinaryCopyCodec.MaxRowBytes;
-            for (var i = 0; i < values.Length; i++) { payloads[i] = PgBinaryCopyCodec.Encode(_codecs[i], values[i], budget); budget -= payloads[i]?.Length ?? 0; }
+            for (var i = 0; i < values.Length; i++)
+            {
+                payloads[i] = _catalog is null ? PgBinaryCopyCodec.Encode(_codecs![i], values[i], budget)
+                    : PgBinaryCopyTypeCodec.Encode(_catalog, _oids![i], values[i], budget);
+                budget -= payloads[i]?.Length ?? 0;
+            }
             // No outgoing row bytes precede complete validation and owned value snapshots.
             token.ThrowIfCancellationRequested(); dispatch = true;
-            await _copy.WriteAsync(new byte[] { (byte)(_codecs.Length >> 8), (byte)_codecs.Length }, 0, 2, token).ConfigureAwait(false);
+            await _copy.WriteAsync(new byte[] { (byte)(ColumnCount >> 8), (byte)ColumnCount }, 0, 2, token).ConfigureAwait(false);
             var length = new byte[4];
             foreach (var bytes in payloads)
             {
@@ -73,15 +89,20 @@ internal sealed class PgBinaryCopyRows
                 if (await _copy.ReadAsync(new byte[1], 0, 1, token).ConfigureAwait(false) != 0) throw Invalid();
                 _ended = true; return null;
             }
-            if (((count[0] << 8) | count[1]) != _codecs.Length || _rows == ulong.MaxValue) throw Invalid();
-            values = new object[_codecs.Length]; var length = new byte[4]; var budget = PgBinaryCopyCodec.MaxRowBytes;
+            if (((count[0] << 8) | count[1]) != ColumnCount || _rows == ulong.MaxValue) throw Invalid();
+            values = new object[ColumnCount]; var length = new byte[4]; var budget = PgBinaryCopyCodec.MaxRowBytes;
             for (var i = 0; i < values.Length; i++)
             {
                 await ReadExactlyAsync(length, token).ConfigureAwait(false); var size = PgBinary.ReadInt32(length, 0);
                 if (size == -1) { values[i] = DBNull.Value; continue; }
                 if (size < 0 || size > budget) throw Invalid(); budget -= size;
                 var bytes = new byte[size];
-                try { await ReadExactlyAsync(bytes, token).ConfigureAwait(false); values[i] = PgBinaryCopyCodec.Decode(_codecs[i], bytes); }
+                try
+                {
+                    await ReadExactlyAsync(bytes, token).ConfigureAwait(false);
+                    values[i] = _catalog is null ? PgBinaryCopyCodec.Decode(_codecs![i], bytes)
+                        : PgBinaryCopyTypeCodec.Decode(_catalog, _oids![i], bytes);
+                }
                 finally { Array.Clear(bytes, 0, bytes.Length); }
             }
             _rows++; published = true; return values;

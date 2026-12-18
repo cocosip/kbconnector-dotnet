@@ -1,0 +1,393 @@
+using System.Globalization;
+using System.Text;
+
+namespace KingbaseConnector.Protocol;
+
+// Typed binary COPY for catalog-named complex columns. The wire field payload is the same binary
+// layout used by PG binary results, so scalar leaves reuse PgBinaryCopyCodec's scalar codecs.
+internal static class PgBinaryCopyTypeCodec
+{
+    const int MaxDepth = 32;
+    const int MaxArrayElements = 1024 * 1024;
+    const uint UnknownOid = 705;
+    static readonly HashSet<string> Scalar = new(StringComparer.Ordinal)
+    {
+        "bool", "int2", "int4", "int8", "oid", "float4", "float8", "text", "varchar", "bpchar",
+        "bytea", "uuid", "numeric", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+        "json", "jsonb", "bit", "varbit", "xml", "money", "binary", "varbinary", "sqlserver_money",
+        "sqlserver_bit", "int16", "sbyte", "byte", "uint4", "uint8", "inet", "cidr", "macaddr", "macaddr8",
+        "oracle_date", "sqlserver_date", "sqlserver_datetime", "sqlserver_datetime2", "sqlserver_smalldatetime",
+        "sqlserver_time", "mysql_date", "mysql_datetime", "mysql_time", "mysql_timestamp", "mysql_year"
+    };
+
+    internal static uint[] ResolveNames(PgTypeCatalog catalog, IReadOnlyList<string> names)
+    {
+        if (names is null) throw new ArgumentNullException(nameof(names));
+        if (names.Count > 1024) throw new ArgumentException("Binary COPY supports at most 1024 columns.", nameof(names));
+        var oids = new uint[names.Count];
+        for (var i = 0; i < names.Count; i++)
+        {
+            var name = names[i]?.Trim();
+            if (string.IsNullOrEmpty(name) || !TryFind(catalog, name!, out var type))
+                throw new NotSupportedException("The binary COPY column type is unavailable in the actual catalog: " + names[i]);
+            EnsureSupported(catalog, type, 0);
+            oids[i] = type.Oid;
+        }
+        return oids;
+    }
+
+    static bool TryFind(PgTypeCatalog catalog, string name, out PgTypeDescription type)
+    {
+        type = null!;
+        if (catalog.ByName.TryGetValue(name, out var found)) { type = found; return true; }
+        if (!name.Contains('.'))
+        {
+            if (catalog.ByName.TryGetValue("pg_catalog." + name, out found)) { type = found; return true; }
+            if (catalog.ByName.TryGetValue("sys." + name, out found)) { type = found; return true; }
+        }
+        if (name.EndsWith("[]", StringComparison.Ordinal) && TryFind(catalog, name.Substring(0, name.Length - 2), out var element))
+        {
+            if (element.ArrayTypeOid != 0 && catalog.ByOid.TryGetValue(element.ArrayTypeOid, out found))
+            { type = found; return true; }
+        }
+        return false;
+    }
+
+    static void EnsureSupported(PgTypeCatalog catalog, PgTypeDescription type, int depth)
+    {
+        if (depth > MaxDepth) throw new NotSupportedException("Binary COPY column type nesting is too deep.");
+        if (type.Kind == 'd')
+        {
+            if (type.BaseTypeOid == 0 || !catalog.ByOid.TryGetValue(type.BaseTypeOid, out var baseType))
+                throw new NotSupportedException("The binary COPY domain base type is unavailable.");
+            EnsureSupported(catalog, baseType, depth + 1);
+            return;
+        }
+        if (type.Kind is 'e' or 's') return;
+        if (type.Kind == 'c')
+        {
+            if (type.CompositeFields is not { Length: > 0 } fields || fields.Length > 1024)
+                throw new NotSupportedException("The binary COPY composite metadata is unavailable.");
+            foreach (var field in fields)
+            {
+                if (!catalog.ByOid.TryGetValue(field.TypeOid, out var fieldType))
+                    throw new NotSupportedException("The binary COPY composite field type is unavailable.");
+                EnsureSupported(catalog, fieldType, depth + 1);
+            }
+            return;
+        }
+        if (type.Kind == 'r')
+        {
+            if (type.RangeSubtypeOid == 0 || !catalog.ByOid.TryGetValue(type.RangeSubtypeOid, out var subtype))
+                throw new NotSupportedException("The binary COPY range subtype is unavailable.");
+            EnsureSupported(catalog, subtype, depth + 1);
+            return;
+        }
+        if (type.Category == 'A' && !IsVector(type))
+        {
+            if (type.ElementTypeOid == 0 || !catalog.ByOid.TryGetValue(type.ElementTypeOid, out var element))
+                throw new NotSupportedException("The binary COPY array element type is unavailable.");
+            EnsureSupported(catalog, element, depth + 1);
+            return;
+        }
+        var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
+        if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
+    }
+
+    static bool IsVector(PgTypeDescription type) =>
+        type.Kind == 'b' && type.Namespace == "pg_catalog" && type.Name is "int2vector" or "oidvector";
+
+    internal static bool RequiresIntegerDatetimes(PgTypeCatalog catalog, IReadOnlyList<uint> oids)
+    {
+        foreach (var oid in oids)
+            if (RequiresIntegerDatetimes(catalog, oid, 0)) return true;
+        return false;
+    }
+
+    static bool RequiresIntegerDatetimes(PgTypeCatalog catalog, uint oid, int depth)
+    {
+        if (depth > MaxDepth || !catalog.ByOid.TryGetValue(oid, out var type)) return false;
+        if (type.Kind == 'd') return RequiresIntegerDatetimes(catalog, type.BaseTypeOid, depth + 1);
+        if (type.Kind == 'c') return type.CompositeFields is { } fields && fields.Any(field => RequiresIntegerDatetimes(catalog, field.TypeOid, depth + 1));
+        if (type.Kind == 'r') return RequiresIntegerDatetimes(catalog, type.RangeSubtypeOid, depth + 1);
+        if (type.Category == 'A' && !IsVector(type)) return RequiresIntegerDatetimes(catalog, type.ElementTypeOid, depth + 1);
+        return new PgTextCodecs(catalog).EffectiveCodec(type) is "time" or "timetz" or "timestamp" or "timestamptz" or "interval";
+    }
+
+    internal static byte[]? Encode(PgTypeCatalog catalog, uint oid, object? value, int budget)
+    {
+        if (budget < 0) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        if (value is null or DBNull) return null;
+        if (!catalog.ByOid.TryGetValue(oid, out var type))
+            throw new NotSupportedException("The binary COPY column type is unavailable in the session catalog.");
+        if (type.Kind == 'd') return Encode(catalog, type.BaseTypeOid, value, budget);
+        if (type.Kind is 'e' or 's')
+        {
+            if (value is not string label) throw new InvalidCastException("A binary COPY enum/SET value requires a String.");
+            var text = new PgTextCodecs(catalog).Encode(oid, label) ?? throw new InvalidCastException("Invalid enum/SET label.");
+            var bytes = PgBinary.Utf8.GetBytes(text);
+            if (bytes.Length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            return bytes;
+        }
+        if (type.Kind == 'c') return EncodeComposite(catalog, type, value, budget);
+        if (type.Kind == 'r') return EncodeRange(catalog, type, value, budget);
+        if (type.Category == 'A' && !IsVector(type)) return EncodeArray(catalog, type, value, budget);
+        var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
+        if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
+        return PgBinaryCopyCodec.Encode(codec, value, budget);
+    }
+
+    static byte[] EncodeArray(PgTypeCatalog catalog, PgTypeDescription type, object value, int budget)
+    {
+        if (value is not Array array || array.Rank != 1) throw new InvalidCastException("A binary COPY array value requires a one-dimensional Array.");
+        var elementOid = type.ElementTypeOid;
+        if (!catalog.ByOid.TryGetValue(elementOid, out var elementType)) throw new NotSupportedException("The binary COPY array element type is unavailable.");
+        if (array.Length > MaxArrayElements) throw new ArgumentException("Binary COPY array values exceed the element limit.");
+        var elementClr = new PgTextCodecs(catalog).GetFieldType(elementOid);
+        if (array.Length == 0)
+        {
+            var empty = new byte[12];
+            PgBinary.WriteInt32(empty, 0, 0); PgBinary.WriteInt32(empty, 4, 0); PgBinary.WriteInt32(empty, 8, unchecked((int)elementOid));
+            return empty;
+        }
+        var payloads = new byte[]?[array.Length];
+        long total = 12 + 8;
+        var hasNull = false;
+        for (var i = 0; i < array.Length; i++)
+        {
+            var item = array.GetValue(i);
+            if (item is null or DBNull)
+            {
+                if (elementClr.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
+                hasNull = true; total += 4;
+            }
+            else
+            {
+                var bytes = Encode(catalog, elementOid, item, budget - (int)Math.Min(budget, total) - 4);
+                if (bytes is null) throw new InvalidCastException("A non-null array element encoded as null.");
+                payloads[i] = bytes; total += 4 + bytes.Length;
+            }
+            if (total > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        }
+        var result = new byte[total];
+        PgBinary.WriteInt32(result, 0, 1); PgBinary.WriteInt32(result, 4, hasNull ? 1 : 0);
+        PgBinary.WriteInt32(result, 8, unchecked((int)elementOid));
+        PgBinary.WriteInt32(result, 12, array.Length); PgBinary.WriteInt32(result, 16, 1);
+        var offset = 20;
+        for (var i = 0; i < array.Length; i++)
+        {
+            var bytes = payloads[i];
+            PgBinary.WriteInt32(result, offset, bytes?.Length ?? -1); offset += 4;
+            if (bytes is not null) { Array.Copy(bytes, 0, result, offset, bytes.Length); offset += bytes.Length; }
+        }
+        return result;
+    }
+
+    static byte[] EncodeComposite(PgTypeCatalog catalog, PgTypeDescription type, object value, int budget)
+    {
+        if (type.CompositeFields is not { Length: > 0 } fields) throw new NotSupportedException("The binary COPY composite metadata is unavailable.");
+        string[]? texts = null;
+        object?[]? values = null;
+        if (value is string[] stringFields) texts = stringFields;
+        else if (value is KingbaseComposite composite)
+        {
+            if (composite.FieldCount != fields.Length) throw new ArgumentException("Binary COPY composite field count does not match the catalog.");
+            values = new object?[fields.Length];
+            for (var i = 0; i < fields.Length; i++)
+            {
+                var field = composite.Fields[i];
+                values[i] = field.Value ?? (field.Text is null ? null : DecodeText(catalog, fields[i].TypeOid, field.Text));
+            }
+        }
+        else if (value is object?[] objectFields) values = objectFields;
+        else throw new InvalidCastException("A binary COPY composite value requires String[] field texts, Object?[] values or KingbaseComposite.");
+        if (texts is not null && texts.Length != fields.Length || values is not null && values.Length != fields.Length)
+            throw new ArgumentException("Binary COPY composite field count does not match the catalog.");
+        var payloads = new byte[]?[fields.Length];
+        long total = 4;
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var fieldOid = fields[i].TypeOid;
+            object? item;
+            if (texts is not null)
+            {
+                var text = texts[i];
+                item = text is null ? null : DecodeText(catalog, fieldOid, text);
+            }
+            else
+            {
+                item = values![i];
+                if (item is null or DBNull) item = null;
+                else if (item is string text && new PgTextCodecs(catalog).GetFieldType(fieldOid) != typeof(string))
+                    item = DecodeText(catalog, fieldOid, text);
+            }
+            var bytes = Encode(catalog, fieldOid, item, budget - (int)Math.Min(budget, total) - 8);
+            payloads[i] = bytes; total += 8 + (bytes?.Length ?? 0);
+            if (total > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        }
+        var result = new byte[total];
+        PgBinary.WriteInt32(result, 0, fields.Length);
+        var offset = 4;
+        for (var i = 0; i < fields.Length; i++)
+        {
+            var bytes = payloads[i];
+            PgBinary.WriteInt32(result, offset, unchecked((int)fields[i].TypeOid));
+            PgBinary.WriteInt32(result, offset + 4, bytes?.Length ?? -1); offset += 8;
+            if (bytes is not null) { Array.Copy(bytes, 0, result, offset, bytes.Length); offset += bytes.Length; }
+        }
+        return result;
+    }
+
+    static byte[] EncodeRange(PgTypeCatalog catalog, PgTypeDescription type, object value, int budget)
+    {
+        if (value is not KingbaseRange range) throw new InvalidCastException("A binary COPY range value requires KingbaseRange.");
+        if (range.IsEmpty) return [0x01];
+        if (type.RangeSubtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
+        var flags = 0;
+        if (range.LowerInclusive) flags |= 0x02;
+        if (range.UpperInclusive) flags |= 0x04;
+        if (range.Lower is null) flags |= 0x08;
+        if (range.Upper is null) flags |= 0x10;
+        byte[]? lower = null, upper = null;
+        if (range.Lower is not null)
+        {
+            var item = range.LowerValue ?? DecodeText(catalog, type.RangeSubtypeOid, range.Lower);
+            lower = Encode(catalog, type.RangeSubtypeOid, item, budget - 1 - 8);
+        }
+        if (range.Upper is not null)
+        {
+            var item = range.UpperValue ?? DecodeText(catalog, type.RangeSubtypeOid, range.Upper);
+            upper = Encode(catalog, type.RangeSubtypeOid, item, budget - 1 - 8);
+        }
+        var total = 1 + (lower is null ? 0 : 4 + lower.Length) + (upper is null ? 0 : 4 + upper.Length);
+        if (total > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        var result = new byte[total]; result[0] = (byte)flags; var offset = 1;
+        if (lower is not null) { PgBinary.WriteInt32(result, offset, lower.Length); offset += 4; Array.Copy(lower, 0, result, offset, lower.Length); offset += lower.Length; }
+        if (upper is not null) { PgBinary.WriteInt32(result, offset, upper.Length); offset += 4; Array.Copy(upper, 0, result, offset, upper.Length); }
+        return result;
+    }
+
+    static object? DecodeText(PgTypeCatalog catalog, uint oid, string text) =>
+        new PgTextCodecs(catalog).Decode(oid, text, "ISO, MDY", "postgres");
+
+    internal static object Decode(PgTypeCatalog catalog, uint oid, byte[] bytes)
+    {
+        if (!catalog.ByOid.TryGetValue(oid, out var type)) throw Invalid();
+        if (type.Kind == 'd') return Decode(catalog, type.BaseTypeOid, bytes);
+        if (type.Kind is 'e' or 's')
+        {
+            var label = StrictText(bytes);
+            try { _ = new PgTextCodecs(catalog).Encode(oid, label); }
+            catch (Exception error) when (error is FormatException or ArgumentException or InvalidCastException or NotSupportedException) { throw Invalid(); }
+            return label;
+        }
+        if (type.Kind == 'c') return DecodeComposite(catalog, type, bytes);
+        if (type.Kind == 'r') return DecodeRange(catalog, type, bytes);
+        if (type.Category == 'A' && !IsVector(type)) return DecodeArray(catalog, type, bytes);
+        var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
+        if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
+        return PgBinaryCopyCodec.Decode(codec, bytes);
+    }
+
+    static Array DecodeArray(PgTypeCatalog catalog, PgTypeDescription type, byte[] bytes)
+    {
+        if (bytes.Length < 12) throw Invalid();
+        var dimensions = PgBinary.ReadInt32(bytes, 0);
+        var hasNull = PgBinary.ReadInt32(bytes, 4);
+        var elementOid = unchecked((uint)PgBinary.ReadInt32(bytes, 8));
+        if (dimensions < 0 || dimensions > 6 || hasNull is not (0 or 1) || elementOid != type.ElementTypeOid) throw Invalid();
+        var elementClr = new PgTextCodecs(catalog).GetFieldType(elementOid);
+        if (dimensions == 0)
+        {
+            if (bytes.Length != 12) throw Invalid();
+            return Array.CreateInstance(elementClr, 0);
+        }
+        if (bytes.Length < 12 + 8 * dimensions) throw Invalid();
+        long total = 1;
+        for (var i = 0; i < dimensions; i++)
+        {
+            var length = PgBinary.ReadInt32(bytes, 12 + 8 * i);
+            if (length < 0) throw Invalid();
+            total *= length;
+            if (total > MaxArrayElements) throw Invalid();
+        }
+        if (dimensions != 1) throw new NotSupportedException("A multi-dimensional array value is unsupported.");
+        var values = Array.CreateInstance(elementClr, (int)total);
+        var offset = 20;
+        for (var i = 0; i < total; i++)
+        {
+            if (offset + 4 > bytes.Length) throw Invalid();
+            var length = PgBinary.ReadInt32(bytes, offset); offset += 4;
+            if (length == -1)
+            {
+                if (hasNull == 0) throw Invalid();
+                if (elementClr.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
+                continue;
+            }
+            if (length < 0 || length > bytes.Length - offset) throw Invalid();
+            var item = Decode(catalog, elementOid, bytes.AsSpan(offset, length).ToArray());
+            values.SetValue(item, i); offset += length;
+        }
+        if (offset != bytes.Length) throw Invalid();
+        return values;
+    }
+
+    static string[] DecodeComposite(PgTypeCatalog catalog, PgTypeDescription type, byte[] bytes)
+    {
+        if (bytes.Length < 4) throw Invalid();
+        var count = PgBinary.ReadInt32(bytes, 0);
+        if (count < 0 || count > 1024 || type.CompositeFields is { } expected && expected.Length != count) throw Invalid();
+        var values = new string?[count];
+        var offset = 4;
+        for (var i = 0; i < count; i++)
+        {
+            if (offset + 8 > bytes.Length) throw Invalid();
+            var fieldOid = unchecked((uint)PgBinary.ReadInt32(bytes, offset));
+            var length = PgBinary.ReadInt32(bytes, offset + 4); offset += 8;
+            if (length == -1) { values[i] = null; continue; }
+            if (length < 0 || length > bytes.Length - offset) throw Invalid();
+            var raw = bytes.AsSpan(offset, length).ToArray(); offset += length;
+            if (fieldOid == UnknownOid) { values[i] = StrictText(raw); continue; }
+            var item = Decode(catalog, fieldOid, raw);
+            values[i] = new PgTextCodecs(catalog).Encode(fieldOid, item) ?? throw Invalid();
+        }
+        if (offset != bytes.Length) throw Invalid();
+        return values!;
+    }
+
+    static KingbaseRange DecodeRange(PgTypeCatalog catalog, PgTypeDescription type, byte[] bytes)
+    {
+        if (bytes.Length < 1) throw Invalid();
+        var flags = bytes[0];
+        if ((flags & 0x01) != 0) { if (bytes.Length != 1) throw Invalid(); return KingbaseRange.Empty; }
+        if ((flags & 0x80) != 0) throw new NotSupportedException("A multirange binary value is unsupported.");
+        if ((flags & 0x20) != 0 || (flags & 0x40) != 0 || (flags & ~0x1F) != 0) throw Invalid();
+        if (type.RangeSubtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
+        var offset = 1;
+        string? lower = null, upper = null;
+        if ((flags & 0x08) == 0) lower = ReadRangeBound(catalog, type.RangeSubtypeOid, bytes, ref offset);
+        if ((flags & 0x10) == 0) upper = ReadRangeBound(catalog, type.RangeSubtypeOid, bytes, ref offset);
+        if (offset != bytes.Length) throw Invalid();
+        try { return new KingbaseRange(lower, upper, (flags & 0x02) != 0, (flags & 0x04) != 0); }
+        catch (ArgumentException) { throw Invalid(); }
+    }
+
+    static string ReadRangeBound(PgTypeCatalog catalog, uint subtypeOid, byte[] bytes, ref int offset)
+    {
+        if (offset + 4 > bytes.Length) throw Invalid();
+        var length = PgBinary.ReadInt32(bytes, offset); offset += 4;
+        if (length < 0 || length > bytes.Length - offset) throw Invalid();
+        var item = Decode(catalog, subtypeOid, bytes.AsSpan(offset, length).ToArray()); offset += length;
+        return new PgTextCodecs(catalog).Encode(subtypeOid, item) ?? throw Invalid();
+    }
+
+    static string StrictText(byte[] bytes)
+    {
+        string text;
+        try { text = PgBinary.Utf8.GetString(bytes); }
+        catch (DecoderFallbackException) { throw Invalid(); }
+        return text.IndexOf('\0') >= 0 ? throw Invalid() : text;
+    }
+
+    static IOException Invalid() => new("Invalid binary COPY value.");
+}
