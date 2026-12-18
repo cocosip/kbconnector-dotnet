@@ -45,6 +45,8 @@ public sealed class LiveProfileTests
         Assert.Equal(42, reader.GetInt32(0));
         Assert.Equal(text, reader.GetString(1));
         Assert.True(reader.IsDBNull(2));
+        Assert.Null(reader.GetFieldValue<int?>(2));
+        Assert.Throws<InvalidCastException>(() => reader.GetFieldValue<string>(2));
         Assert.Equal(new byte[] { 0, 1, 127, 255 }, reader.GetFieldValue<byte[]>(3));
         Assert.True(reader.GetBoolean(4));
         Assert.Equal(123.450m, reader.GetDecimal(5));
