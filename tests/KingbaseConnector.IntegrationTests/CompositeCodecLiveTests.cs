@@ -107,6 +107,15 @@ public sealed class CompositeCodecLiveTests
             Assert.Equal(2, array.Length);
             Assert.Equal(2, array[0].GetFieldValue<int>(0));
             Assert.Null(array[1]);
+            await reader.DisposeAsync();
+            using var bind = new KingbaseCommand("SELECT @p AS value", connection);
+            bind.Parameters.Add(new KingbaseParameter("p", array) { DataTypeName = schema + ".pair[]" });
+            using var boundReader = await bind.ExecuteReaderAsync(token);
+            Assert.True(await boundReader.ReadAsync(token));
+            var roundTrip = boundReader.GetFieldValue<KingbaseComposite[]>(0);
+            Assert.Equal(2, roundTrip.Length);
+            Assert.Equal(2, roundTrip[0].GetFieldValue<int>(0));
+            Assert.Null(roundTrip[1]);
         }
         finally
         {
