@@ -114,6 +114,12 @@ public sealed class RecordCodecTests
         Assert.Equal(composite, decodedArray[0]);
         Assert.Null(decodedArray[1]);
         Assert.Equal(decodedArray, Assert.IsType<KingbaseComposite[]>(codecs.DecodeStreaming(pairArray, arrayText, null, null, true)));
+        var array2 = new KingbaseComposite?[,] { { composite, null }, { composite, composite } };
+        var array2Text = codecs.Encode(pairArray, array2);
+        var decoded2 = Assert.IsType<KingbaseComposite[,]>(codecs.DecodeProviderSpecific(pairArray, array2Text));
+        Assert.Equal(composite, decoded2[0, 0]);
+        Assert.Null(decoded2[0, 1]);
+        Assert.Equal(composite, decoded2[1, 1]);
         using var reader = new KingbaseDataReader(
             [new PgTextResult([new("pair", 0, 0, pair, -1, -1)], [new string?[] { text }], "SELECT 1")], catalog);
         Assert.True(reader.Read());

@@ -83,7 +83,7 @@ internal static class PgBinaryCopyTypeCodec
             EnsureSupported(catalog, subtype, depth + 1);
             return;
         }
-        if (type.Category == 'A' && !IsVector(type))
+        if (type.Category == 'A')
         {
             if (type.ElementTypeOid == 0 || !catalog.ByOid.TryGetValue(type.ElementTypeOid, out var element))
                 throw new NotSupportedException("The binary COPY array element type is unavailable.");
@@ -110,7 +110,7 @@ internal static class PgBinaryCopyTypeCodec
         if (type.Kind == 'd') return RequiresIntegerDatetimes(catalog, type.BaseTypeOid, depth + 1);
         if (type.Kind == 'c') return type.CompositeFields is { } fields && fields.Any(field => RequiresIntegerDatetimes(catalog, field.TypeOid, depth + 1));
         if (type.Kind == 'r') return RequiresIntegerDatetimes(catalog, type.RangeSubtypeOid, depth + 1);
-        if (type.Category == 'A' && !IsVector(type)) return RequiresIntegerDatetimes(catalog, type.ElementTypeOid, depth + 1);
+        if (type.Category == 'A') return RequiresIntegerDatetimes(catalog, type.ElementTypeOid, depth + 1);
         return new PgTextCodecs(catalog).EffectiveCodec(type) is "time" or "timetz" or "timestamp" or "timestamptz" or "interval";
     }
 
@@ -131,7 +131,7 @@ internal static class PgBinaryCopyTypeCodec
         }
         if (type.Kind == 'c') return EncodeComposite(catalog, type, value, budget);
         if (type.Kind == 'r') return EncodeRange(catalog, type, value, budget);
-        if (type.Category == 'A' && !IsVector(type)) return EncodeArray(catalog, type, value, budget);
+        if (type.Category == 'A') return EncodeArray(catalog, type, value, budget);
         var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
         if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
         return PgBinaryCopyCodec.Encode(codec, value, budget);
@@ -178,7 +178,7 @@ internal static class PgBinaryCopyTypeCodec
         for (var i = 0; i < lengths.Length; i++)
         {
             PgBinary.WriteInt32(result, 12 + 8 * i, lengths[i]);
-            PgBinary.WriteInt32(result, 16 + 8 * i, 1);
+            PgBinary.WriteInt32(result, 16 + 8 * i, IsVector(type) ? 0 : 1);
         }
         var offset = 12 + 8 * lengths.Length;
         for (var i = 0; i < array.Length; i++)
@@ -290,7 +290,7 @@ internal static class PgBinaryCopyTypeCodec
         }
         if (type.Kind == 'c') return DecodeComposite(catalog, type, bytes);
         if (type.Kind == 'r') return DecodeRange(catalog, type, bytes);
-        if (type.Category == 'A' && !IsVector(type)) return DecodeArray(catalog, type, bytes);
+        if (type.Category == 'A') return DecodeArray(catalog, type, bytes);
         var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
         if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
         return PgBinaryCopyCodec.Decode(codec, bytes);

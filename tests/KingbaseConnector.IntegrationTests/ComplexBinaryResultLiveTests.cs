@@ -260,7 +260,8 @@ public sealed class ComplexBinaryResultLiveTests
         await using var connection = new KingbaseConnection(settings.ConnectionString);
         await connection.OpenAsync(token);
         using var command = new KingbaseCommand(
-            "SELECT CAST('abc' AS pg_catalog.name), CAST('x' AS pg_catalog.char), CAST('1' AS pg_catalog.xid), CAST('2' AS pg_catalog.cid)",
+            "SELECT CAST('abc' AS pg_catalog.name), CAST('x' AS pg_catalog.char), CAST('1' AS pg_catalog.xid), CAST('2' AS pg_catalog.cid), " +
+            "CAST('1 -2' AS pg_catalog.int2vector), CAST('0 4294967295' AS pg_catalog.oidvector)",
             connection) { BinaryResults = true };
         using var reader = await command.ExecuteReaderAsync(token);
         Assert.True(await reader.ReadAsync(token));
@@ -268,6 +269,8 @@ public sealed class ComplexBinaryResultLiveTests
         Assert.Equal("x", reader.GetString(1));
         Assert.Equal(1u, reader.GetValue(2));
         Assert.Equal(2u, reader.GetValue(3));
+        Assert.Equal(new short[] { 1, -2 }, Assert.IsType<short[]>(reader.GetValue(4)));
+        Assert.Equal(new uint[] { 0, 4294967295 }, Assert.IsType<uint[]>(reader.GetValue(5)));
     });
 
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)

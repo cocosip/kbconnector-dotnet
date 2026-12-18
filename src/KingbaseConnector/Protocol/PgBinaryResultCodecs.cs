@@ -38,8 +38,7 @@ internal static class PgBinaryResultCodecs
         if (type.Kind == 'c' || type.Kind == 'p' && (type.Name == "record" || oid == PgTextCodecs.RecordOid)) return true;
         if (type.Kind == 'r')
             return type.RangeSubtypeOid != 0 && SupportsCore(catalog, type.RangeSubtypeOid, depth + 1, dateStyle, intervalStyle);
-        if (type.Category == 'A' && !(type.Kind == 'b' && type.Namespace == "pg_catalog" &&
-            type.Name is "int2vector" or "oidvector"))
+        if (type.Category == 'A')
             return type.ElementTypeOid != 0 && SupportsCore(catalog, type.ElementTypeOid, depth + 1, dateStyle, intervalStyle);
         var codec = ScalarCodec(catalog, type);
         if (codec is null) return false;
@@ -71,9 +70,9 @@ internal static class PgBinaryResultCodecs
         if (type.Kind == 'c' || type.Kind == 'p' && (type.Name == "record" || oid == PgTextCodecs.RecordOid))
             return CompositeToText(catalog, bytes, depth, dateStyle, intervalStyle);
         if (type.Kind == 'r') return RangeToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
-        if (type.Category == 'A' && !(type.Kind == 'b' && type.Namespace == "pg_catalog" &&
-            type.Name is "int2vector" or "oidvector"))
-            return ArrayToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
+        if (type.Category == 'A')
+            return IsVector(type) ? VectorToText(catalog, type, bytes, depth, dateStyle, intervalStyle)
+                : ArrayToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
         var codec = ScalarCodec(catalog, type) ?? throw new NotSupportedException("This binary PG result column type has no implemented decoder.");
         if (codec == "interval")
         {
@@ -167,6 +166,33 @@ internal static class PgBinaryResultCodecs
             else builder.Append(FormatArray(parts, lengths, dimension + 1, ref index));
         }
         return builder.Append('}').ToString();
+    }
+
+    static bool IsVector(PgTypeDescription type) =>
+        type.Kind == 'b' && type.Namespace == "pg_catalog" && type.Name is "int2vector" or "oidvector";
+
+    static string VectorToText(PgTypeCatalog catalog, PgTypeDescription type, ReadOnlySpan<byte> bytes, int depth,
+        string? dateStyle, string? intervalStyle)
+    {
+        if (bytes.Length < 20) throw Invalid();
+        var dimensions = ReadInt32(bytes, 0);
+        var hasNull = ReadInt32(bytes, 4);
+        var elementOid = unchecked((uint)ReadInt32(bytes, 8));
+        if (dimensions != 1 || hasNull != 0 || elementOid != type.ElementTypeOid) throw Invalid();
+        var length = ReadInt32(bytes, 12);
+        if (length < 0 || length > MaxArrayElements) throw Invalid();
+        var offset = 20;
+        var parts = new List<string>(length);
+        for (var i = 0; i < length; i++)
+        {
+            if (offset + 4 > bytes.Length) throw Invalid();
+            var size = ReadInt32(bytes, offset); offset += 4;
+            if (size < 0 || size > bytes.Length - offset) throw Invalid();
+            parts.Add(ToTextCore(catalog, elementOid, bytes.Slice(offset, size), depth + 1, dateStyle, intervalStyle));
+            offset += size;
+        }
+        if (offset != bytes.Length) throw Invalid();
+        return string.Join(" ", parts);
     }
 
     static string CompositeToText(PgTypeCatalog catalog, ReadOnlySpan<byte> bytes, int depth, string? dateStyle, string? intervalStyle)

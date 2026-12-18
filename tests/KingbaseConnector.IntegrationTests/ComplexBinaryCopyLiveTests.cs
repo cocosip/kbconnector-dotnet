@@ -188,22 +188,24 @@ public sealed class ComplexBinaryCopyLiveTests
     {
         await using var connection = new KingbaseConnection(settings.ConnectionString);
         await connection.OpenAsync(token);
-        await Execute(connection, "CREATE TEMPORARY TABLE kb_complex_copy_native (n pg_catalog.name, c pg_catalog.char, x pg_catalog.xid, d pg_catalog.cid)", token);
+        await Execute(connection, "CREATE TEMPORARY TABLE kb_complex_copy_native (n pg_catalog.name, c pg_catalog.char, x pg_catalog.xid, d pg_catalog.cid, v pg_catalog.int2vector, o pg_catalog.oidvector)", token);
         using (var input = await connection.BeginBinaryImportByTypeNameAsync(
             "COPY kb_complex_copy_native FROM STDIN (FORMAT BINARY)",
-            ["pg_catalog.name", "pg_catalog.char", "pg_catalog.xid", "pg_catalog.cid"], token))
+            ["pg_catalog.name", "pg_catalog.char", "pg_catalog.xid", "pg_catalog.cid", "pg_catalog.int2vector", "pg_catalog.oidvector"], token))
         {
-            await input.WriteRowAsync(["abc", "x", 3u, 4u], token);
+            await input.WriteRowAsync(["abc", "x", 3u, 4u, new short[] { 1, -2 }, new uint[] { 0, 4294967295 }], token);
             Assert.Equal(1UL, await input.CompleteAsync(token));
         }
         using var output = await connection.BeginBinaryExportByTypeNameAsync(
             "COPY kb_complex_copy_native TO STDOUT (FORMAT BINARY)",
-            ["pg_catalog.name", "pg_catalog.char", "pg_catalog.xid", "pg_catalog.cid"], token);
+            ["pg_catalog.name", "pg_catalog.char", "pg_catalog.xid", "pg_catalog.cid", "pg_catalog.int2vector", "pg_catalog.oidvector"], token);
         var row = Assert.IsType<object[]>(await output.ReadRowAsync(token));
         Assert.Equal("abc", row[0]);
         Assert.Equal("x", row[1]);
         Assert.Equal(3u, row[2]);
         Assert.Equal(4u, row[3]);
+        Assert.Equal(new short[] { 1, -2 }, Assert.IsType<short[]>(row[4]));
+        Assert.Equal(new uint[] { 0, 4294967295 }, Assert.IsType<uint[]>(row[5]));
         Assert.Null(await output.ReadRowAsync(token));
     });
 

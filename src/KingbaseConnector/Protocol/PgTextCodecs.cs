@@ -94,28 +94,24 @@ internal sealed class PgTextCodecs
         {
             if (text is null) return DBNull.Value;
             ValidateText(text);
-            var (body, lower, upper) = StripArrayBounds(text);
-            var fields = SplitArray(body);
-            if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
-                throw InvalidText();
-            var values = new KingbaseComposite?[fields.Length];
-            for (var index = 0; index < fields.Length; index++)
-                if (fields[index] is { } field)
-                    values[index] = (KingbaseComposite)DecodeProviderSpecific(compositeElement, field, dateStyle, intervalStyle);
+            var bounds = ParseArrayBounds(text, out var body);
+            var position = 0;
+            var values = ParseProviderArrayBody(body, ref position, typeof(KingbaseComposite),
+                field => (KingbaseComposite)DecodeProviderSpecific(compositeElement, field, dateStyle, intervalStyle), 0);
+            if (position != body.Length) throw InvalidText();
+            ValidateArrayBounds(bounds, values);
             return values;
         }
         if (TryMoneyArray(oid, out var moneyElement))
         {
             if (text is null) return DBNull.Value;
             ValidateText(text);
-            var (body, lower, upper) = StripArrayBounds(text);
-            var fields = SplitArray(body);
-            if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
-                throw InvalidText();
-            var values = new decimal?[fields.Length];
-            for (var index = 0; index < fields.Length; index++)
-                if (fields[index] is { } field)
-                    values[index] = (decimal)Decode(moneyElement, field, dateStyle, intervalStyle);
+            var bounds = ParseArrayBounds(text, out var body);
+            var position = 0;
+            var values = ParseProviderArrayBody(body, ref position, typeof(decimal?),
+                field => (decimal)Decode(moneyElement, field, dateStyle, intervalStyle), 0);
+            if (position != body.Length) throw InvalidText();
+            ValidateArrayBounds(bounds, values);
             return values;
         }
         var family = NetworkFamily(oid);
@@ -131,15 +127,13 @@ internal sealed class PgTextCodecs
             if (text is null) return DBNull.Value;
             ValidateText(text);
             var type = _catalog.ByOid[oid];
-            var (body, lower, upper) = StripArrayBounds(text);
-            var fields = SplitArray(body);
-            if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
-                throw InvalidText();
             var elementType = arrayFamily == 1 ? typeof(KingbaseInet?) : typeof(KingbaseMacAddress?);
-            var values = Array.CreateInstance(elementType, fields.Length);
-            for (var index = 0; index < fields.Length; index++)
-                if (fields[index] is { } field)
-                    values.SetValue(DecodeProviderSpecific(type.ElementTypeOid, field, dateStyle, intervalStyle), index);
+            var bounds = ParseArrayBounds(text, out var body);
+            var position = 0;
+            var values = ParseProviderArrayBody(body, ref position, elementType,
+                field => DecodeProviderSpecific(type.ElementTypeOid, field, dateStyle, intervalStyle), 0);
+            if (position != body.Length) throw InvalidText();
+            ValidateArrayBounds(bounds, values);
             return values;
         }
         if (PgNativeTemporalText.Supports(name))
@@ -631,6 +625,116 @@ internal sealed class PgTextCodecs
         var result = Array.CreateInstance(elementType, lengths);
         for (var i = 0; i < items.Count; i++) CopyNested((Array)items[i]!, result, i, childLengths!);
         return result;
+    }
+
+    static bool AllowsNull(Type elementType) =>
+        !elementType.IsValueType || Nullable.GetUnderlyingType(elementType) is not null;
+
+    static void ValidateArrayBounds(List<(int Lower, int Upper)> bounds, Array values)
+    {
+        if (bounds.Count == 0) return;
+        if (bounds.Count != values.Rank) throw InvalidText();
+        for (var i = 0; i < bounds.Count; i++)
+            if ((long)bounds[i].Upper - bounds[i].Lower + 1 != values.GetLength(i)) throw InvalidText();
+    }
+
+    Array ParseProviderArrayBody(string text, ref int position, Type elementType, Func<string, object?> decode, int depth)
+    {
+        if (depth > 32 || position >= text.Length || text[position] != '{') throw InvalidText();
+        position++;
+        if (position < text.Length && text[position] == '}')
+        {
+            position++;
+            return Array.CreateInstance(elementType, 0);
+        }
+        var items = new List<object?>();
+        int[]? childLengths = null;
+        var rank = 0;
+        while (true)
+        {
+            if (position >= text.Length) throw InvalidText();
+            if (text[position] == '{')
+            {
+                var child = ParseProviderArrayBody(text, ref position, elementType, decode, depth + 1);
+                if (rank == 0)
+                {
+                    rank = child.Rank + 1;
+                    childLengths = new int[child.Rank];
+                    for (var i = 0; i < child.Rank; i++) childLengths[i] = child.GetLength(i);
+                }
+                else
+                {
+                    if (child.Rank != rank - 1 || childLengths is null) throw InvalidText();
+                    for (var i = 0; i < child.Rank; i++) if (child.GetLength(i) != childLengths[i]) throw InvalidText();
+                }
+                items.Add(child);
+            }
+            else
+            {
+                if (rank != 0) throw InvalidText();
+                items.Add(ParseProviderArrayToken(text, ref position, elementType, decode));
+            }
+            if (position >= text.Length) throw InvalidText();
+            if (text[position] == ',') { position++; continue; }
+            if (text[position] == '}') { position++; break; }
+            throw InvalidText();
+        }
+        if (rank == 0)
+        {
+            var values = Array.CreateInstance(elementType, items.Count);
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i] is not { } item)
+                {
+                    if (!AllowsNull(elementType)) throw new NotSupportedException("A NULL array element requires a nullable or reference element type.");
+                    continue;
+                }
+                values.SetValue(item, i);
+            }
+            return values;
+        }
+        var lengths = new int[rank];
+        lengths[0] = items.Count;
+        for (var i = 1; i < rank; i++) lengths[i] = childLengths![i - 1];
+        var result = Array.CreateInstance(elementType, lengths);
+        for (var i = 0; i < items.Count; i++) CopyNested((Array)items[i]!, result, i, childLengths!);
+        return result;
+    }
+
+    object? ParseProviderArrayToken(string text, ref int position, Type elementType, Func<string, object?> decode)
+    {
+        if (text[position] == '"')
+        {
+            position++;
+            var value = new StringBuilder();
+            var closed = false;
+            while (position < text.Length)
+            {
+                var c = text[position++];
+                if (c == '\\')
+                {
+                    if (position >= text.Length) throw InvalidText();
+                    value.Append(text[position++]);
+                }
+                else if (c == '"') { closed = true; break; }
+                else value.Append(c);
+            }
+            if (!closed) throw InvalidText();
+            return decode(value.ToString());
+        }
+        var start = position;
+        while (position < text.Length && text[position] != ',' && text[position] != '}')
+        {
+            if (text[position] == '{' || text[position] == '"') throw InvalidText();
+            position++;
+        }
+        var token = text.Substring(start, position - start);
+        if (token.Length == 0 || token == "NULL")
+        {
+            if (!AllowsNull(elementType)) throw new NotSupportedException("A NULL array element requires a nullable or reference element type.");
+            return null;
+        }
+        return decode(token);
     }
 
     object? ParseArrayToken(string text, ref int position, uint elementOid, Type elementType,
