@@ -4,7 +4,8 @@ internal sealed partial class PgQuerySession
 {
     internal async Task<RowExchange> BeginRowsAsync(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
         CancellationToken token = default, Action? validateSession = null, PgPreparedStatement? statement = null,
-        Action<PgPreparedStatement>? attachStatement = null, Action? beforeExecute = null, CancellationToken callerToken = default)
+        Action<PgPreparedStatement>? attachStatement = null, Action? beforeExecute = null, CancellationToken callerToken = default,
+        IReadOnlyList<short>? resultFormats = null)
     {
         token.ThrowIfCancellationRequested();
         if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) throw new InvalidOperationException("A PG query exchange is already active.");
@@ -13,10 +14,17 @@ internal sealed partial class PgQuerySession
         {
             ThrowIfDisposed(); ResetCommandOutcome(); ResetCancellation(); validateSession?.Invoke();
             if (statement is not null && statement.Sql != sql) throw new ArgumentException("The prepared statement does not match this SQL.", nameof(statement));
-            plan = statement is not null ? await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token).ConfigureAwait(false) :
+            if (resultFormats is not null)
+            {
+                if (statement is not null) throw new NotSupportedException("Binary results with prepared statements are not implemented.");
+                using var staging = LinkStaging(token);
+                plan = new ExecutionPlan(this, await PgExtendedRequest.CreateAsync(sql, catalog, parameters,
+                    staging is null ? token : staging.Token, resultFormats: resultFormats).ConfigureAwait(false), PgQueryExchange.Extended, null);
+            }
+            else plan = statement is not null ? await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token).ConfigureAwait(false) :
                 await CreateAutoPlanOwnedAsync(sql, catalog, parameters, token, validateSession, attachStatement).ConfigureAwait(false);
             beforeExecute?.Invoke();
-            rows = new RowExchange(this, validateSession, plan, callerToken);
+            rows = new RowExchange(this, validateSession, plan, callerToken, catalog);
             await rows.StartAsync(plan.Request, token).ConfigureAwait(false);
             return rows;
         }
@@ -28,12 +36,13 @@ internal sealed partial class PgQuerySession
     }
 
     internal sealed class RowExchange(PgQuerySession owner, Action? validate, ExecutionPlan? plan = null,
-        CancellationToken caller = default) : IDisposable
+        CancellationToken caller = default, PgTypeCatalog? catalog = null) : IDisposable
     {
         readonly byte[] _small = new byte[4];
         readonly byte[] _discard = new byte[8192];
         readonly object _terminal = new();
         readonly long _writeBaseline = owner.WriteAttempts;
+        readonly PgTypeCatalog? _catalog = catalog;
         PgServerError? _error;
         int _phase;
         int _controlFrames;
@@ -49,6 +58,8 @@ internal sealed partial class PgQuerySession
         bool _description;
         bool _empty;
         bool _prefetched;
+        byte[]? _decodedField;
+        int _decodedOffset;
         internal PgTextResult Header { get; private set; } = new(Array.Empty<PgColumnDescription>(), Array.Empty<IReadOnlyList<string?>>(), null);
         internal bool IsSynchronized { get; private set; }
         internal long RowSequence { get; private set; }
@@ -120,6 +131,12 @@ internal sealed partial class PgQuerySession
                 if (count == 0 || _fieldRemaining == 0) return 0;
                 return await GuardAsync(async () =>
                 {
+                    if (_decodedField is not null)
+                    {
+                        var copied = Math.Min(count, _fieldRemaining);
+                        Array.Copy(_decodedField, _decodedOffset, buffer, offset, copied);
+                        _decodedOffset += copied; _fieldRemaining -= copied; return copied;
+                    }
                     var received = await owner._wire.ReadRowPayloadAsync(buffer, offset, Math.Min(count, _fieldRemaining), token).ConfigureAwait(false);
                     if (received == 0) throw InvalidExchange(); _fieldRemaining -= received; return received;
                 }).ConfigureAwait(false);
@@ -148,7 +165,7 @@ internal sealed partial class PgQuerySession
                     await ExactPayloadAsync(2, token).ConfigureAwait(false);
                     if (ReadUInt16(_small, 0) != Header.Columns.Count || owner._wire.RowPayloadRemaining < 4 * Header.Columns.Count ||
                         (Header.Columns.Count == 0 && owner._wire.RowPayloadRemaining != 0)) throw InvalidExchange();
-                    _row = true; _ordinal = -1; _fieldLength = _fieldRemaining = 0; RowSequence = checked(RowSequence + 1);
+                    _row = true; _ordinal = -1; _fieldLength = _fieldRemaining = 0; _decodedField = null; _decodedOffset = 0; RowSequence = checked(RowSequence + 1);
                     Snapshot(); validate?.Invoke(); owner.ThrowIfDisposed(); return true;
                 }
                 CountControl(message); if (Control(message)) continue;
@@ -193,12 +210,40 @@ internal sealed partial class PgQuerySession
                 var futureHeaders = 4 * (Header.Columns.Count - _ordinal - 2);
                 if (length < -1 || Math.Max(0, length) > owner._wire.RowPayloadRemaining - futureHeaders ||
                     (futureHeaders == 0 && Math.Max(0, length) != owner._wire.RowPayloadRemaining)) throw InvalidExchange();
-                _ordinal++; _fieldLength = length; _fieldRemaining = Math.Max(0, length);
+                _ordinal++;
+                _decodedField = null; _decodedOffset = 0;
+                var column = Header.Columns[_ordinal];
+                if (column.Format == 0)
+                {
+                    _fieldLength = length; _fieldRemaining = Math.Max(0, length);
+                }
+                else if (column.Format == 1)
+                {
+                    if (length < 0) { _fieldLength = -1; _fieldRemaining = 0; continue; }
+                    var raw = new byte[length];
+                    var position = 0;
+                    while (position < raw.Length)
+                    {
+                        var received = await owner._wire.ReadRowPayloadAsync(raw, position, raw.Length - position, token).ConfigureAwait(false);
+                        if (received == 0) throw InvalidExchange();
+                        position += received;
+                    }
+                    owner._parameters.TryGetValue("DateStyle", out var dateStyle);
+                    owner._parameters.TryGetValue("IntervalStyle", out var intervalStyle);
+                    var text = PgBinaryResultCodecs.ToText(_catalog ?? throw InvalidExchange(), column.TypeOid, raw, dateStyle, intervalStyle);
+                    var decoded = PgBinary.Utf8.GetBytes(text);
+                    _decodedField = decoded; _decodedOffset = 0; _fieldLength = decoded.Length; _fieldRemaining = decoded.Length;
+                }
+                else throw InvalidExchange();
             }
             return _fieldLength;
         }
         async Task SkipFieldAsync(CancellationToken token)
         {
+            if (_decodedField is not null)
+            {
+                _decodedField = null; _decodedOffset = 0; _fieldRemaining = 0; return;
+            }
             while (_fieldRemaining != 0)
             {
                 var count = await owner._wire.ReadRowPayloadAsync(_discard, 0, Math.Min(_discard.Length, _fieldRemaining), token).ConfigureAwait(false);

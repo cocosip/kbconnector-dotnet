@@ -9,6 +9,7 @@ internal static class PgBinaryResultCodecs
 {
     const int MaxDepth = 32;
     const int MaxArrayElements = 1024 * 1024;
+    const uint UnknownOid = 705;
     static readonly HashSet<string> Supported = new(StringComparer.Ordinal)
     {
         "bool", "int2", "int4", "int8", "oid", "float4", "float8", "text", "varchar", "bpchar",
@@ -34,7 +35,7 @@ internal static class PgBinaryResultCodecs
         if (type.Kind == 'd')
             return type.BaseTypeOid != 0 && SupportsCore(catalog, type.BaseTypeOid, depth + 1, dateStyle, intervalStyle);
         if (type.Kind is 'e' or 's') return true;
-        if (type.Kind == 'c') return true;
+        if (type.Kind == 'c' || type.Kind == 'p' && (type.Name == "record" || oid == PgTextCodecs.RecordOid)) return true;
         if (type.Kind == 'r')
             return type.RangeSubtypeOid != 0 && SupportsCore(catalog, type.RangeSubtypeOid, depth + 1, dateStyle, intervalStyle);
         if (type.Category == 'A' && !(type.Kind == 'b' && type.Namespace == "pg_catalog" &&
@@ -52,6 +53,7 @@ internal static class PgBinaryResultCodecs
 
     static string ToTextCore(PgTypeCatalog catalog, uint oid, ReadOnlySpan<byte> bytes, int depth, string? dateStyle, string? intervalStyle)
     {
+        if (oid == UnknownOid) return StrictText(bytes);
         if (depth > MaxDepth || !catalog.ByOid.TryGetValue(oid, out var type))
             throw new NotSupportedException("The binary PG result column type is not in the session catalog.");
         if (type.Kind == 'd')
@@ -66,7 +68,8 @@ internal static class PgBinaryResultCodecs
             catch (Exception error) when (error is FormatException or ArgumentException or InvalidCastException or NotSupportedException)
             { throw Invalid(); }
         }
-        if (type.Kind == 'c') return CompositeToText(catalog, bytes, depth, dateStyle, intervalStyle);
+        if (type.Kind == 'c' || type.Kind == 'p' && (type.Name == "record" || oid == PgTextCodecs.RecordOid))
+            return CompositeToText(catalog, bytes, depth, dateStyle, intervalStyle);
         if (type.Kind == 'r') return RangeToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
         if (type.Category == 'A' && !(type.Kind == 'b' && type.Namespace == "pg_catalog" &&
             type.Name is "int2vector" or "oidvector"))

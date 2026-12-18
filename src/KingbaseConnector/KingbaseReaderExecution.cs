@@ -67,7 +67,8 @@ internal sealed partial class KingbaseReaderExecution
         _session = session; _queries = session.Queries; _generation = generation; _writes = _queries.WriteAttempts;
         _abort = _token.Register(Abort);
     }
-    internal async Task StartAsync(PgParameterBindings bindings, PgPreparedStatement? prepared, Action<PgPreparedStatement> attach)
+    internal async Task StartAsync(PgParameterBindings bindings, PgPreparedStatement? prepared, Action<PgPreparedStatement> attach,
+        IReadOnlyList<short>? resultFormats = null)
     {
         _caller.ThrowIfCancellationRequested();
         // Before the request reaches the wire there is nothing to drain, so a caller cancellation still aborts.
@@ -85,7 +86,7 @@ internal sealed partial class KingbaseReaderExecution
             ValidateSession();
         }
         _rows = await _session!.Queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, start.Token, ValidateSession, prepared, attach,
-            callerToken: _caller).ConfigureAwait(false);
+            callerToken: _caller, resultFormats: resultFormats).ConfigureAwait(false);
         _header = DecorateHeader(_rows.Header);
         if (_metadata is not null) PgColumnMetadata.VerifyStable(_metadata, [_header]);
         await ValidateHeaderAsync().ConfigureAwait(false);

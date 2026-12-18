@@ -138,8 +138,8 @@ public sealed partial class KingbaseCommand : DbCommand
     Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
     {
         var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
-        if (streaming && BinaryResults) streaming = false;
-        if (streaming && _batch is not null && _batch.BatchCommands.Snapshot().Any(command => command.BinaryResults)) streaming = false;
+        if (streaming && BinaryResults && (_batch is not null || _type != CommandType.Text ||
+            _text is { } binaryText && binaryText.IndexOf(';') >= 0)) streaming = false;
         return streaming
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
             : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);

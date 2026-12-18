@@ -11,6 +11,7 @@ public sealed partial class KingbaseCommand
         KingbaseConnection connection; KingbaseTransaction? transaction; string text; int timeout;
         CancellationTokenSource cancel; PgPreparedStatement? prepared; long preparedGeneration;
         KingbaseBatchCommand[]? batchCommands;
+        bool binaryResults;
         lock (_sync)
         {
             EnsureEditable();
@@ -41,6 +42,7 @@ public sealed partial class KingbaseCommand
             };
             timeout = _timeout ?? connection.DefaultCommandTimeout;
             prepared = _prepared; preparedGeneration = _preparedGeneration;
+            binaryResults = _binaryResults;
             cancel = new CancellationTokenSource(); _cancel = cancel; _executing = true;
         }
         var execution = new KingbaseReaderExecution(this, connection, cancel, caller, timeout, behavior);
@@ -79,14 +81,30 @@ public sealed partial class KingbaseCommand
             }
             else
             {
-                var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
+                IReadOnlyList<short>? resultFormats = null;
+                if (binaryResults)
+                {
+                    if (bindings.Parameters.Any(p => p.Value is PgParameterInput))
+                        throw new NotSupportedException("BinaryResults with streaming input parameters is not implemented.");
+                    var described = await queries.DescribeAsync(bindings.Sql, session.Catalog,
+                        bindings.Parameters.Select(p => p.TypeOid).ToArray(), caller).ConfigureAwait(false);
+                    if (described.Count == 1 && described[0].Columns.Count > 0)
+                    {
+                        var dateStyle = queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
+                        var intervalStyle = queries.Parameters.TryGetValue("IntervalStyle", out var interval) ? interval : null;
+                        var candidate = described[0].Columns.Select(column =>
+                            (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
+                        if (candidate.Any(format => format == 1)) resultFormats = candidate;
+                    }
+                }
+                var usePrepared = !binaryResults && prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                     preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                     prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
                 if (!usePrepared) lock (_sync) _prepared = null;
                 await execution.StartAsync(bindings, usePrepared ? prepared : null, statement =>
                 {
                     lock (_sync) if (!_disposed) { _prepared = statement; _preparedGeneration = generation; }
-                }).ConfigureAwait(false);
+                }, resultFormats).ConfigureAwait(false);
             }
             }
             var reader = new KingbaseDataReader(execution, session.Catalog, behavior,

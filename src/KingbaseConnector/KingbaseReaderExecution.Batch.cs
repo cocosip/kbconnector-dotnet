@@ -72,24 +72,44 @@ internal sealed partial class KingbaseReaderExecution
             routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine,
             allowUnusedParameters: _allowUnusedBatchParameters);
             _bindings = bindings;
+            var binaryResults = command.BinaryResults;
+            if (binaryResults && (command.CommandType != CommandType.Text || bindings.IsMultiStatement))
+                throw new NotSupportedException("Batch BinaryResults supports single-statement Text commands.");
+            if (binaryResults && bindings.Parameters.Any(p => p.Value is PgParameterInput))
+                throw new NotSupportedException("Batch BinaryResults with streaming input parameters is not implemented.");
             var statement = command.Prepared;
-            var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
+            var usePrepared = !binaryResults && statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
                 command.PreparedGeneration == _generation && statement.Sql == bindings.Sql && statement.LexicalStatus == status &&
                 statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
             if (!usePrepared) command.Prepared = null;
             // Each batch item carries its own described shape, so KeyInfo is resolved per statement rather than once.
             _metadata = null;
+            IReadOnlyList<PgTextResult>? discovery = null;
             try
             {
                 if ((_behavior & CommandBehavior.KeyInfo) != 0)
                 {
-                    var discovery = await _queries.DescribeAsync(bindings.Sql, _session.Catalog,
+                    discovery = await _queries.DescribeAsync(bindings.Sql, _session.Catalog,
                         bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, _caller).ConfigureAwait(false);
                     _metadata = await KingbaseCommand.EnrichMetadataCoreAsync(_session, discovery, bindings.Sql, token).ConfigureAwait(false);
                 }
+                IReadOnlyList<short>? resultFormats = null;
+                if (binaryResults)
+                {
+                    var described = discovery ?? await _queries.DescribeAsync(bindings.Sql, _session.Catalog,
+                        bindings.Parameters.Select(p => p.TypeOid).ToArray(), token, _caller).ConfigureAwait(false);
+                    if (described.Count == 1 && described[0].Columns.Count > 0)
+                    {
+                        var dateStyle = _queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
+                        var intervalStyle = _queries.Parameters.TryGetValue("IntervalStyle", out var interval) ? interval : null;
+                        var candidate = described[0].Columns.Select(column =>
+                            (short)(PgBinaryResultCodecs.Supports(_session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
+                        if (candidate.Any(format => format == 1)) resultFormats = candidate;
+                    }
+                }
                 _rows = await _queries.BeginRowsAsync(bindings.Sql, _session.Catalog, bindings.Parameters, token, ValidateSession, usePrepared ? statement : null,
                     prepared => { lock (_command.SyncRoot) if (Volatile.Read(ref _finished) == 0) { command.Prepared = prepared; command.PreparedGeneration = _generation; } },
-                    CheckStatementDeadline, _caller).ConfigureAwait(false);
+                    CheckStatementDeadline, _caller, resultFormats).ConfigureAwait(false);
                 break;
             }
             catch (PgQueryException error) when (!retried && routine && !command.ProcedureCall && error.ServerError.SqlState == "42809")

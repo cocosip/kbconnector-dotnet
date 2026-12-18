@@ -1,3 +1,5 @@
+using System.Data;
+
 namespace KingbaseConnector.IntegrationTests;
 
 /// <summary>E236 LIVE: binary result fields for arrays, declared composites, ranges and enum labels.</summary>
@@ -132,6 +134,64 @@ public sealed class ComplexBinaryResultLiveTests
         batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT CAST(42 AS INT), CAST('hi' AS pg_catalog.text)") { BinaryResults = true });
         batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT CAST(7 AS INT)") { BinaryResults = true });
         using var reader = await batch.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(42, reader.GetInt32(0));
+        Assert.Equal("hi", reader.GetString(1));
+        Assert.False(await reader.ReadAsync(token));
+        Assert.True(await reader.NextResultAsync(token));
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(7, reader.GetInt32(0));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BinaryResultsDecodeAnonymousRecordColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        using var command = new KingbaseCommand("SELECT ROW(1, 'x'), ROW(NULL, 'a b')", connection) { BinaryResults = true };
+        using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(new[] { "1", "x" }, Assert.IsType<string[]>(reader.GetValue(0)));
+        Assert.Equal(new[] { null, "a b" }, Assert.IsType<string[]>(reader.GetValue(1)));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task StreamingBinaryResultsDecodeScalarColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        using var command = new KingbaseCommand(
+            "SELECT CAST(42 AS INT), CAST(:v AS pg_catalog.bytea), CAST('hi' AS pg_catalog.text)", connection) { BinaryResults = true };
+        command.Parameters.AddWithValue("v", new byte[] { 0x00, 0xFF, 0x41 });
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(42, reader.GetInt32(0));
+        Assert.Equal(new byte[] { 0x00, 0xFF, 0x41 }, reader.GetFieldValue<byte[]>(1));
+        Assert.Equal("hi", reader.GetString(2));
+        Assert.False(await reader.ReadAsync(token));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task StreamingBatchBinaryResultsDecodeScalarColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        using var batch = connection.CreateBatch();
+        batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT CAST(42 AS INT), CAST('hi' AS pg_catalog.text)") { BinaryResults = true });
+        batch.BatchCommands.Add(new KingbaseBatchCommand("SELECT CAST(7 AS INT)") { BinaryResults = true });
+        using var reader = await batch.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
         Assert.True(await reader.ReadAsync(token));
         Assert.Equal(42, reader.GetInt32(0));
         Assert.Equal("hi", reader.GetString(1));
