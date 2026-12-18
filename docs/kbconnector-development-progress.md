@@ -169,6 +169,8 @@ Remaining LIVE gaps:
 
 E249 verification commands/results are recorded in section 1; focused `TargetSessionAttributesTests`, `MultirangeCodecTests`, `RangeInferenceLiveTests`, `HoldableCursorLiveTests`, `CompositeCodecLiveTests`, `BinaryResultExecutionTests`, `PgBinaryResultCodecTests`, `PgBinaryCopyTypeCodecTests`, `ArrayCodecTests`, `RecordCodecTests`, `CustomMappingTests`, `CopyExecutionTests`, `CustomMappingLiveTests`, `MultiplexingLiveTests`, `GeometryBinaryLiveTests`, `FullTextBinaryLiveTests`, `ComplexBinaryResultLiveTests`, `ComplexBinaryCopyLiveTests`, `MultiStatementExecutionTests`, `MultiStatementLiveTests`, `BinaryTypeLiveTests`, `PackageDeriveParametersTests`, `PackageRoutineLiveTests`, `RoutineOutputExecutionTests`, `TargetSessionAttributesLiveTests`, `TlsLiveTests`, `RangeNetworkLiveTests` and `NetworkValueLiveTests` pass. Earlier increment rows are retained here as a concise changelog only; detailed historical slice logs are intentionally not kept in this tracker.
 
+One final full LIVE run hit the previously observed transient Oracle `GracefulCancelLiveTests.StreamingReaderCancellationDrainsAndKeepsTheBackendSession` timeout; the immediate full rerun passed **899/899** with no code change.
+
 ## 6. Historical profiles and unresolved dependencies
 
 The supplied development environment had four private V9 profiles (PostgreSQL, Oracle, MySQL and SQL Server PG-wire modes). Exact endpoints, identities and credentials remain external and were never committed. The 2026-12-18 V009R001C010 LIVE run recorded in section 1 is the current-code acceptance record; earlier E29/E133/E183 records are historical.
