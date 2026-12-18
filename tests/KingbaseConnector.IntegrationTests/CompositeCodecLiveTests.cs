@@ -55,6 +55,8 @@ public sealed class CompositeCodecLiveTests
                 Assert.Equal(2, composite.FieldCount);
                 Assert.Equal("1", composite.Fields[0].Text);
                 Assert.Equal("x y", composite.Fields[1].Text);
+                Assert.Equal(1, composite.GetFieldValue<int>(0));
+                Assert.Equal("x y", composite.GetFieldValue<string>("b"));
                 if (mode != KingbaseCompatibilityMode.SqlServer)
                 {
                     var array = Assert.IsType<KingbaseComposite[]>(reader.GetFieldValue<KingbaseComposite[]>(1));

@@ -86,7 +86,7 @@ internal sealed class PgTextCodecs
                 var raw = rawFields[index];
                 var value = raw is null ? null : DecodeProviderSpecific(field.TypeOid, raw, dateStyle, intervalStyle);
                 var typeName = fieldType.Namespace == "pg_catalog" ? fieldType.Name : fieldType.Namespace + "." + fieldType.Name;
-                values[index] = new KingbaseCompositeField(field.Name, typeName, raw, value);
+                values[index] = new KingbaseCompositeField(field.Name, typeName, raw, value, field.TypeOid);
             }
             return new KingbaseComposite(values);
         }

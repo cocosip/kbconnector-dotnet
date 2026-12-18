@@ -87,8 +87,14 @@ public sealed class RecordCodecTests
         Assert.Equal(composite.Fields, composite.Fields);
         Assert.Equal("id", composite.Fields[0].Name);
         Assert.Equal("int4", composite.Fields[0].DataTypeName);
+        Assert.Equal(8002u, composite.Fields[0].DataTypeOid);
         Assert.Equal("42", composite.Fields[0].Text);
         Assert.Equal(42, composite.Fields[0].Value);
+        Assert.Equal(42, composite.GetFieldValue<int>(0));
+        Assert.Equal("a,b", composite.GetFieldValue<string>("label"));
+        Assert.True(composite.TryGetFieldValue<string>("label", out var labelValue));
+        Assert.Equal("a,b", labelValue);
+        Assert.IsType<KingbaseComposite>(composite.GetFieldValue<KingbaseComposite>(2));
         Assert.Equal("label", composite.Fields[1].Name);
         Assert.Equal("text", composite.Fields[1].DataTypeName);
         Assert.Equal("a,b", composite.Fields[1].Value);

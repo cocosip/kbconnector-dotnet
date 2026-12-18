@@ -149,7 +149,7 @@ public readonly struct KingbaseRange : IEquatable<KingbaseRange>
 
     static bool IsBoundText(string bound) => bound.IndexOf('\0') < 0;
 
-    internal KingbaseRange WithTypedBounds(object? lowerValue, object? upperValue) =>
+    public KingbaseRange WithTypedBounds(object? lowerValue, object? upperValue) =>
         new(IsEmpty, Lower, Upper, LowerInclusive, UpperInclusive, lowerValue, upperValue);
 
     /// <summary>Compares the empty flag, both boundary texts and both inclusivity flags.</summary>

@@ -105,9 +105,24 @@ internal sealed class PgParameterBindings
         }
         if (p.ExplicitProviderType is { } provider)
         {
-            var resolved = Lookup(provider, catalog);
-            if (selected is not null && selected.Oid != resolved.Oid) throw InvalidBinding();
-            selected ??= resolved;
+            if (provider == KingbaseDbType.Range)
+            {
+                if (selected is not null)
+                {
+                    if (selected.Kind != 'r') throw InvalidBinding();
+                }
+                else
+                {
+                    selected = ResolveRange(p, catalog);
+                    if (selected is null) throw KingbaseParameterTypes.Unsupported();
+                }
+            }
+            else
+            {
+                var resolved = Lookup(provider, catalog);
+                if (selected is not null && selected.Oid != resolved.Oid) throw InvalidBinding();
+                selected ??= resolved;
+            }
         }
         if (p.ExplicitDbType is { } dbType)
         {
@@ -127,6 +142,8 @@ internal sealed class PgParameterBindings
         if (selected is not null) return selected;
         if (p.Value is null or DBNull) throw new ArgumentException("SQL NULL requires an explicit parameter type.");
         var inferred = KingbaseParameterTypes.Infer(p.Value) ?? throw KingbaseParameterTypes.Unsupported();
+        if (inferred == KingbaseDbType.Range)
+            return ResolveRange(p, catalog) ?? throw KingbaseParameterTypes.Unsupported();
         return Lookup(inferred, catalog);
     }
 
@@ -136,6 +153,22 @@ internal sealed class PgParameterBindings
         if (elementType is null || !catalog.ByElement.TryGetValue(elementType.Oid, out var arrayType))
             throw KingbaseParameterTypes.Unsupported();
         return arrayType;
+    }
+
+    static PgTypeDescription? ResolveRange(KingbaseParameter p, PgTypeCatalog catalog)
+    {
+        if (p.Value is not KingbaseRange range) return null;
+        var bound = range.LowerValue ?? range.UpperValue;
+        if (bound is null) return null;
+        var subtypeName = bound switch
+        {
+            int => "int4", long => "int8", decimal or KingbaseNumeric => "numeric",
+            KingbaseDate => "date", KingbaseTimestamp => "timestamp", KingbaseTimestampTz or DateTimeOffset => "timestamptz",
+            _ => null
+        };
+        if (subtypeName is null || !catalog.ByName.TryGetValue("pg_catalog." + subtypeName, out var subtype)) return null;
+        return catalog.ByOid.Values.Where(type => type.Kind == 'r' && type.RangeSubtypeOid == subtype.Oid)
+            .OrderBy(type => type.Name, StringComparer.Ordinal).FirstOrDefault();
     }
 
     static PgTypeDescription Lookup(KingbaseDbType provider, PgTypeCatalog catalog)
