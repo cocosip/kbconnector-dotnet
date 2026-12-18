@@ -149,6 +149,82 @@ public sealed class ClientCertificateTests
         }
     }
 
+    [Fact]
+    public async Task MutualTlsHandshakePresentsCombinedPemCertificateAndKey()
+    {
+        var (certPem, keyPem) = ClientPem();
+        var path = Path.Combine(Path.GetTempPath(), "kbconnector-client-" + Guid.NewGuid().ToString("N") + ".pem");
+        await File.WriteAllTextAsync(path, certPem + "\n" + keyPem);
+        try { await MutualTlsAsync(path, null, "", new byte[] { 9, 10, 11 }); }
+        finally { try { File.Delete(path); } catch { } }
+    }
+
+    [Fact]
+    public async Task MutualTlsHandshakePresentsEncryptedPemKeyAndRejectsWrongPassword()
+    {
+        var (certPem, keyPem) = EncryptedClientPem("client-secret");
+        var certPath = Path.Combine(Path.GetTempPath(), "kbconnector-client-" + Guid.NewGuid().ToString("N") + ".pem");
+        var keyPath = Path.Combine(Path.GetTempPath(), "kbconnector-client-" + Guid.NewGuid().ToString("N") + ".key");
+        var combinedPath = Path.Combine(Path.GetTempPath(), "kbconnector-client-" + Guid.NewGuid().ToString("N") + ".combined.pem");
+        await File.WriteAllTextAsync(certPath, certPem);
+        await File.WriteAllTextAsync(keyPath, keyPem);
+        await File.WriteAllTextAsync(combinedPath, certPem + "\n" + keyPem);
+        try
+        {
+            await MutualTlsAsync(certPath, keyPath, "client-secret", new byte[] { 12, 13, 14 });
+            await MutualTlsAsync(combinedPath, null, "client-secret", new byte[] { 15, 16, 17 });
+            await Assert.ThrowsAsync<AuthenticationException>(() => PgTransport.ConnectAsync("localhost", 1,
+                KingbaseSslMode.Require, CancellationToken.None, clientCertificate: certPath,
+                clientCertificatePassword: "wrong-secret", clientKey: keyPath));
+            await Assert.ThrowsAsync<AuthenticationException>(() => PgTransport.ConnectAsync("localhost", 1,
+                KingbaseSslMode.Require, CancellationToken.None, clientCertificate: combinedPath,
+                clientCertificatePassword: "wrong-secret"));
+        }
+        finally
+        {
+            try { File.Delete(certPath); } catch { }
+            try { File.Delete(keyPath); } catch { }
+            try { File.Delete(combinedPath); } catch { }
+        }
+    }
+
+    static async Task MutualTlsAsync(string certPath, string? keyPath, string password, byte[] payload)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var serverCertificate = ServerCertificate();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var peer = Task.Run(async () =>
+        {
+            using var accepted = await listener.AcceptTcpClientAsync(guard.Token);
+            using var network = accepted.GetStream();
+            var request = new byte[8];
+            await network.ReadExactlyAsync(request, guard.Token);
+            await network.WriteAsync(new byte[] { (byte)'S' }, guard.Token);
+            using var ssl = new SslStream(network, leaveInnerStreamOpen: true);
+            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = serverCertificate,
+                ClientCertificateRequired = true,
+                RemoteCertificateValidationCallback = (_, certificate, _, _) => certificate is not null
+            }, guard.Token);
+            Assert.NotNull(ssl.RemoteCertificate);
+            var received = new byte[payload.Length];
+            await ssl.ReadExactlyAsync(received, guard.Token);
+            Assert.Equal(payload, received);
+            await ssl.WriteAsync(new byte[] { 4, 5 }, guard.Token);
+        }, guard.Token);
+        using var transport = await PgTransport.ConnectAsync("localhost", port, KingbaseSslMode.Require, guard.Token,
+            clientCertificate: certPath, clientCertificatePassword: password, clientKey: keyPath ?? "");
+        Assert.True(Assert.IsType<SslStream>(transport.Stream).IsEncrypted);
+        await transport.Stream.WriteAsync(payload, guard.Token);
+        var reply = new byte[2];
+        await transport.Stream.ReadExactlyAsync(reply, guard.Token);
+        Assert.Equal(new byte[] { 4, 5 }, reply);
+        await peer.WaitAsync(guard.Token);
+    }
+
     static byte[] ClientPfx(string password)
     {
         using var rsa = RSA.Create(2048);
@@ -165,6 +241,16 @@ public sealed class ClientCertificateTests
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
         using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
         return (generated.ExportCertificatePem(), rsa.ExportPkcs8PrivateKeyPem());
+    }
+
+    static (string Cert, string Key) EncryptedClientPem(string password)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=kbconnector-encrypted-pem-client", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 10000);
+        return (generated.ExportCertificatePem(), rsa.ExportEncryptedPkcs8PrivateKeyPem(password, pbe));
     }
 
     static X509Certificate2 ServerCertificate()

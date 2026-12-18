@@ -30,6 +30,21 @@ public sealed class MoneyTests
         Assert.Equal(expected, new PgTextCodecs(catalog).Decode(Oid(catalog, "pg_catalog.money"), text));
     }
 
+    [Theory]
+    [InlineData("1.234,56 kr", 1234.56)]
+    [InlineData("kr 1.234,56", 1234.56)]
+    [InlineData("-1.234,56 kr", -1234.56)]
+    [InlineData("kr -1.234,56", -1234.56)]
+    [InlineData("(1.234,56 kr)", -1234.56)]
+    [InlineData("1 234,56 kr", 1234.56)]
+    [InlineData("1.234,56kr", 1234.56)]
+    [InlineData("1.234,56 zł", 1234.56)]
+    public async Task MoneyTextDecodesLocalizedLetterCurrencyForms(string text, decimal expected)
+    {
+        var catalog = await LoadAll(KingbaseCompatibilityMode.PostgreSql);
+        Assert.Equal(expected, new PgTextCodecs(catalog).Decode(Oid(catalog, "pg_catalog.money"), text));
+    }
+
     [Fact]
     public async Task MoneyTextCoversTheInt64Range()
     {
@@ -52,6 +67,10 @@ public sealed class MoneyTests
     [InlineData("$12,34.56")]
     [InlineData("$1,2345.00")]
     [InlineData("$1.")]
+    [InlineData("1.234,56 kr extra")]
+    [InlineData("1.234kr56")]
+    [InlineData("kr1.234,56kr")]
+    [InlineData("1.234,56 abcdefghi")]
     public async Task MalformedMoneyTextIsRejected(string text)
     {
         var catalog = await LoadAll(KingbaseCompatibilityMode.PostgreSql);

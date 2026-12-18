@@ -110,8 +110,17 @@ public sealed class LargeObjectExecutionTests
     internal static async Task<(string Sql, string?[] Values)> Request(Stream stream, CancellationToken token)
     {
         var frames = await ReadExtended(stream, token); var parse = frames[0]; var end = Array.IndexOf(parse, (byte)0, 6); var sql = Encoding.UTF8.GetString(parse, 6, end - 6);
-        var bind = frames[1]; var count = BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9)); var values = new string?[count]; var offset = 11;
-        for (var i = 0; i < count; i++) { var length = BinaryPrimitives.ReadInt32BigEndian(bind.AsSpan(offset)); offset += 4; if (length < 0) continue; values[i] = Encoding.UTF8.GetString(bind, offset, length); offset += length; }
+        var bind = frames[1]; var formatCount = BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(7));
+        var countOffset = 9 + 2 * formatCount; var count = BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(countOffset));
+        var values = new string?[count]; var offset = countOffset + 2;
+        for (var i = 0; i < count; i++)
+        {
+            var length = BinaryPrimitives.ReadInt32BigEndian(bind.AsSpan(offset)); offset += 4;
+            if (length < 0) continue;
+            var binary = (formatCount == 1 ? BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9)) : formatCount > i ? BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9 + 2 * i)) : 0) == 1;
+            values[i] = binary ? "\\x" + Convert.ToHexString(bind, offset, length).ToLowerInvariant() : Encoding.UTF8.GetString(bind, offset, length);
+            offset += length;
+        }
         return (sql, values);
     }
     internal static async Task Function(Stream stream, string name, string?[] values, byte[] response, CancellationToken token)

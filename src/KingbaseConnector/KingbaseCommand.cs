@@ -130,23 +130,12 @@ public sealed partial class KingbaseCommand : DbCommand
     Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
     {
         var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
-        // Mapping routine outputs needs the first result row before the caller consumes it; that slice stays buffered.
-        if (streaming && HasBufferedRoutineOutputs()) streaming = false;
+        // Multi-statement blocks return buffered results; parameterless blocks use the simple query protocol.
+        if (streaming && _type == CommandType.Text && _text is { } raw && raw.IndexOf(';') >= 0)
+            streaming = false;
         return streaming
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
             : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
-    }
-
-    // ponytail: routine outputs buffer the whole result instead of capturing only the first row; split them if rows grow large.
-    bool HasBufferedRoutineOutputs()
-    {
-        lock (_sync)
-        {
-            if (_batch is null) return _type == CommandType.StoredProcedure && HasOutputParameters(_parameters);
-            foreach (var command in _batch.BatchCommands.Snapshot())
-                if (command.CommandType == CommandType.StoredProcedure && HasOutputParameters(command.Parameters)) return true;
-            return false;
-        }
     }
 
     internal static bool HasOutputParameters(KingbaseParameterCollection parameters)
@@ -259,8 +248,17 @@ public sealed partial class KingbaseCommand : DbCommand
         if (outputs.Count == 0) return;
         if (results.Count == 0 || results[0].Rows.Count == 0)
             throw new InvalidOperationException("The routine returned no row to map output parameters from.");
-        var result = results[0];
-        var row = result.Rows[0];
+        MapRoutineOutputs(results[0].Columns, results[0].Rows[0], catalog, parameters, connection, session, generation);
+    }
+
+    internal static void MapRoutineOutputs(IReadOnlyList<PgColumnDescription> columns, IReadOnlyList<string?> row,
+        PgTypeCatalog catalog, KingbaseParameterCollection parameters, KingbaseConnection? connection = null,
+        PgPhysicalSession? session = null, long generation = 0)
+    {
+        var outputs = new List<KingbaseParameter>();
+        foreach (KingbaseParameter parameter in parameters)
+            if (parameter.Direction is ParameterDirection.Output or ParameterDirection.InputOutput) outputs.Add(parameter);
+        if (outputs.Count == 0) return;
         var codecs = new PgTextCodecs(catalog);
         var values = new object?[outputs.Count];
         for (var outputIndex = 0; outputIndex < outputs.Count; outputIndex++)
@@ -268,10 +266,10 @@ public sealed partial class KingbaseCommand : DbCommand
             var parameter = outputs[outputIndex];
             var name = (parameter.ParameterName ?? "").TrimStart('@', ':');
             var index = -1;
-            for (var i = 0; i < result.Columns.Count; i++)
-                if (string.Equals(result.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
+            for (var i = 0; i < columns.Count; i++)
+                if (string.Equals(columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) { index = i; break; }
             if (index < 0) throw new InvalidOperationException($"The routine result has no column for the '{name}' output parameter.");
-            var typeOid = result.Columns[index].TypeOid;
+            var typeOid = columns[index].TypeOid;
             values[outputIndex] = row[index] is { } cursorName && connection is not null && session is not null &&
                 catalog.ByOid.TryGetValue(typeOid, out var columnType) &&
                 columnType.Namespace == "pg_catalog" && columnType.Name == "refcursor" &&
@@ -394,7 +392,11 @@ public sealed partial class KingbaseCommand : DbCommand
                 ? status switch { "on" => true, "off" => false, _ => null } : null;
             CheckMode();
             var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
-                _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, _type == CommandType.StoredProcedure);
+                _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null,
+                _type == CommandType.StoredProcedure, allowMultipleStatements: _type == CommandType.Text);
+            var multiStatement = bindings.IsMultiStatement;
+            if (multiStatement && operation == Operation.Prepare)
+                throw new NotSupportedException("Multiple statements cannot be prepared.");
             largeObjectControl |= bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
             // Only ordinary statement text drains. Driver control operations and raw transaction-ending SQL
             // (COMMIT/END/ABORT/ROLLBACK) keep the prompt abort-and-retire contract and their outcome rules.
@@ -421,8 +423,10 @@ public sealed partial class KingbaseCommand : DbCommand
             }
             var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                 preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
-                prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
+                !multiStatement && prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
             var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;
+            if (multiStatement && (schemaOnly || (behavior & CommandBehavior.KeyInfo) != 0))
+                throw new NotSupportedException("Multiple statements require buffered Default reader execution without schema enrichment.");
             IReadOnlyList<PgTextResult>? metadataBefore = null;
             if ((behavior & CommandBehavior.KeyInfo) != 0)
             {
@@ -434,6 +438,22 @@ public sealed partial class KingbaseCommand : DbCommand
             IReadOnlyList<PgTextResult> results;
             if (schemaOnly)
                 results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+            else if (multiStatement && bindings.Parameters.Count > 0)
+            {
+                var collected = new List<PgTextResult>();
+                foreach (var statement in bindings.Statements)
+                {
+                    var step = PgParameterBindings.Create(statement, _parameters, session.Catalog, session.Identity.EffectiveMode,
+                        conforming, allowUnusedParameters: true);
+                    if (step.IsMultiStatement) throw new NotSupportedException("Nested multiple statements are unsupported.");
+                    var stepResults = await queries.ExecuteExtendedAsync(step.Sql, session.Catalog, step.Parameters,
+                        abortToken, gracefulCaller).ConfigureAwait(false);
+                    collected.AddRange(stepResults);
+                }
+                results = collected;
+            }
+            else if (multiStatement)
+                results = await queries.ExecuteAsync(bindings.Sql, abortToken, callerToken: gracefulCaller).ConfigureAwait(false);
             else if (usePrepared)
                 results = await queries.ExecutePreparedAsync(prepared!, session.Catalog, bindings.Parameters, abortToken, gracefulCaller).ConfigureAwait(false);
             else if (_transactionOperation == KingbaseTransactionOperation.None)

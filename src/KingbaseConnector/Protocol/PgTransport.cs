@@ -175,16 +175,20 @@ internal sealed class PgTransport : IDisposable
                 {
 #if NET8_0_OR_GREATER
                     var certText = new System.Text.UTF8Encoding(false, true).GetString(data);
-                    var keyData = keyPath.Length == 0 ? data : await ReadBoundedAsync(keyPath, token).ConfigureAwait(false);
+                    var combined = keyPath.Length == 0;
+                    var keyData = combined ? data : await ReadBoundedAsync(keyPath, token).ConfigureAwait(false);
                     try
                     {
                         var keyText = new System.Text.UTF8Encoding(false, true).GetString(keyData);
                         if (!certText.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal) ||
                             !keyText.Contains("-----BEGIN", StringComparison.Ordinal)) throw new FormatException();
-                        var pemCertificate = certText.Contains("ENCRYPTED PRIVATE KEY", StringComparison.Ordinal) ||
-                            keyText.Contains("ENCRYPTED PRIVATE KEY", StringComparison.Ordinal)
-                            ? X509Certificate2.CreateFromEncryptedPem(certText, keyText, password)
-                            : X509Certificate2.CreateFromPem(certText, keyText);
+                        var encrypted = certText.Contains("ENCRYPTED PRIVATE KEY", StringComparison.Ordinal) ||
+                            keyText.Contains("ENCRYPTED PRIVATE KEY", StringComparison.Ordinal);
+                        var pemCertificate = combined
+                            ? (encrypted ? X509Certificate2.CreateFromEncryptedPemFile(path, password)
+                                : X509Certificate2.CreateFromPemFile(path))
+                            : (encrypted ? X509Certificate2.CreateFromEncryptedPem(certText, keyText, password)
+                                : X509Certificate2.CreateFromPem(certText, keyText));
                         try
                         {
                             var pkcs12 = pemCertificate.Export(X509ContentType.Pfx, (string?)null);

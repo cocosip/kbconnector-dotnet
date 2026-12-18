@@ -7,30 +7,39 @@ namespace KingbaseConnector.Protocol;
 
 internal sealed class PgParameterBindings
 {
-    PgParameterBindings(string sql, PgQueryParameter[] parameters, bool endsTransaction, bool invalidatesLargeObjects, bool changesLargeObjectScopes)
+    PgParameterBindings(string sql, PgQueryParameter[] parameters, bool endsTransaction, bool invalidatesLargeObjects,
+        bool changesLargeObjectScopes, int statementCount, IReadOnlyList<string> statements)
     {
         Sql = sql;
         Parameters = Array.AsReadOnly(parameters);
         EndsTransaction = endsTransaction;
         InvalidatesLargeObjects = invalidatesLargeObjects;
         ChangesLargeObjectScopes = changesLargeObjectScopes;
+        StatementCount = statementCount;
+        Statements = statements;
     }
     internal string Sql { get; }
     internal IReadOnlyList<PgQueryParameter> Parameters { get; }
     internal bool EndsTransaction { get; }
     internal bool InvalidatesLargeObjects { get; }
     internal bool ChangesLargeObjectScopes { get; }
+    internal int StatementCount { get; }
+    internal bool IsMultiStatement => StatementCount > 1;
+    internal IReadOnlyList<string> Statements { get; }
     internal static PgParameterBindings Create(string sql, KingbaseParameterCollection parameters,
         PgTypeCatalog catalog, KingbaseCompatibilityMode mode, bool? standardConformingStrings,
-        IEnumerable<KingbaseParameter>? selected = null, bool allowInputOutput = false)
+        IEnumerable<KingbaseParameter>? selected = null, bool allowInputOutput = false, bool allowMultipleStatements = false,
+        bool allowUnusedParameters = false)
     {
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
         if (catalog is null) throw new ArgumentNullException(nameof(catalog));
         if (parameters.Count > 1024) throw InvalidBinding();
         var snapshot = (selected ?? parameters.Cast<KingbaseParameter>()).Select(p => p.Snapshot()).ToArray();
-        var plan = PgParameterPlan.Create(sql, snapshot.Select(p => (string?)p.ParameterName).ToArray(), mode, standardConformingStrings);
+        var plan = PgParameterPlan.Create(sql, snapshot.Select(p => (string?)p.ParameterName).ToArray(), mode,
+            standardConformingStrings, allowMultipleStatements: allowMultipleStatements, allowUnusedParameters: allowUnusedParameters);
         var codecs = new PgTextCodecs(catalog);
         var values = new PgQueryParameter[plan.ParameterIndexes.Count];
+        var hasStreamingInput = snapshot.Any(p => p.Value is Stream or TextReader);
         var inputs = new List<object>();
         var textBytes = PgFrontendMessages.CStringLength(plan.Sql);
         for (var i = 0; i < values.Length; i++)
@@ -56,15 +65,18 @@ internal sealed class PgParameterBindings
             var text = codecs.Encode(type.Oid, p.Value);
             textBytes += text is null ? 0 : PgBinary.Utf8.GetByteCount(text);
             if (textBytes > 1024 * 1024) throw InvalidBinding();
-            values[i] = new PgQueryParameter(type.Oid, p.Value);
+            var binary = !hasStreamingInput && clrType == typeof(byte[]) &&
+                type.Name is "bytea" or "binary" or "varbinary";
+            values[i] = new PgQueryParameter(type.Oid, p.Value, binary);
         }
         // Validate all inputs and aggregate size before copying any mutable buffer.
         for (var i = 0; i < values.Length; i++)
         {
-            if (values[i].Value is byte[] bytes) values[i] = new PgQueryParameter(values[i].TypeOid, (byte[])bytes.Clone());
-            else if (values[i].Value is BitArray bits) values[i] = new PgQueryParameter(values[i].TypeOid, bits.Clone());
+            if (values[i].Value is byte[] bytes) values[i] = new PgQueryParameter(values[i].TypeOid, (byte[])bytes.Clone(), values[i].Binary);
+            else if (values[i].Value is BitArray bits) values[i] = new PgQueryParameter(values[i].TypeOid, bits.Clone(), values[i].Binary);
         }
-        return new PgParameterBindings(plan.Sql, values, plan.EndsTransaction, plan.InvalidatesLargeObjects, plan.ChangesLargeObjectScopes);
+        return new PgParameterBindings(plan.Sql, values, plan.EndsTransaction, plan.InvalidatesLargeObjects,
+            plan.ChangesLargeObjectScopes, plan.StatementCount, plan.Statements);
     }
 
     static PgTypeDescription Resolve(KingbaseParameter p, PgTypeCatalog catalog)

@@ -151,7 +151,7 @@ public sealed class PublicExecutionTests
         await connection.OpenAsync(guard.Token);
         using var command = new KingbaseCommand("SELECT :missing", connection);
         await Assert.ThrowsAsync<ArgumentException>(() => command.ExecuteScalarAsync(guard.Token));
-        command.CommandText = "SELECT 1; SELECT 2";
+        command.CommandText = "SELECT :missing; SELECT 2";
         await Assert.ThrowsAsync<ArgumentException>(() => command.ExecuteNonQueryAsync(guard.Token));
         command.CommandText = "SELECT 1";
         using var canceled = new CancellationTokenSource(); canceled.Cancel();

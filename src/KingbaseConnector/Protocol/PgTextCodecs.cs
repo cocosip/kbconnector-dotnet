@@ -884,6 +884,19 @@ internal sealed class PgTextCodecs
             negative = true;
             trimmed = trimmed.Substring(1, trimmed.Length - 2).Trim();
         }
+        var letterRuns = 0;
+        var letterRunStart = -1;
+        var letterRunEnd = -1;
+        for (var i = 0; i < trimmed.Length; i++)
+        {
+            if (!char.IsLetter(trimmed[i])) continue;
+            var start = i;
+            while (i < trimmed.Length && char.IsLetter(trimmed[i])) i++;
+            letterRuns++;
+            letterRunStart = start;
+            letterRunEnd = i;
+        }
+        if (letterRuns > 1) return false;
         var hasCurrency = false;
         var cleaned = new StringBuilder(trimmed.Length);
         foreach (var c in trimmed)
@@ -892,11 +905,39 @@ internal sealed class PgTextCodecs
             if (c is ' ' or '\t' or '\u00A0' or '\u202F' or '\'' or '\u2019') continue;
             cleaned.Append(c);
         }
-        if (!hasCurrency || cleaned.Length == 0) return false;
+        if (cleaned.Length == 0) return false;
         var body = cleaned.ToString();
+        if (body.IndexOf('+') >= 0) return false;
+        var minusCount = 0;
+        foreach (var c in body) if (c == '-') minusCount++;
+        if (minusCount > 1) return false;
         if (body.StartsWith("-", StringComparison.Ordinal)) { negative = true; body = body.Substring(1); }
         if (body.EndsWith("-", StringComparison.Ordinal)) { negative = true; body = body.Substring(0, body.Length - 1); }
-        if (body.Length == 0 || body.IndexOf('-') >= 0 || body.IndexOf('+') >= 0) return false;
+        // Some locales (for example "kr") use a letter currency code instead of a symbol. Accept one bounded
+        // contiguous code only at the number's edge, after an optional sign on either side.
+        var leadingLetters = 0;
+        while (leadingLetters < body.Length && char.IsLetter(body[leadingLetters])) leadingLetters++;
+        var trailingLetters = 0;
+        while (trailingLetters < body.Length && char.IsLetter(body[body.Length - 1 - trailingLetters])) trailingLetters++;
+        if (leadingLetters > 0 && trailingLetters > 0) return false;
+        if (leadingLetters is > 0 and <= 8)
+        {
+            if (letterRuns != 1 || HasNumberPart(trimmed.Substring(0, letterRunStart)) &&
+                HasNumberPart(trimmed.Substring(letterRunEnd))) return false;
+            hasCurrency = true;
+            body = body.Substring(leadingLetters);
+        }
+        else if (trailingLetters is > 0 and <= 8)
+        {
+            if (letterRuns != 1 || HasNumberPart(trimmed.Substring(0, letterRunStart)) &&
+                HasNumberPart(trimmed.Substring(letterRunEnd))) return false;
+            hasCurrency = true;
+            body = body.Substring(0, body.Length - trailingLetters);
+        }
+        if (!hasCurrency) return false;
+        if (body.StartsWith("-", StringComparison.Ordinal)) { negative = true; body = body.Substring(1); }
+        if (body.EndsWith("-", StringComparison.Ordinal)) { negative = true; body = body.Substring(0, body.Length - 1); }
+        if (body.Length == 0 || body.IndexOf('-') >= 0) return false;
         if (body.Any(c => c is not (>= '0' and <= '9') and not '.' and not ',')) return false;
         var lastDot = body.LastIndexOf('.'); var lastComma = body.LastIndexOf(',');
         char? decimalSeparator = null;
@@ -924,6 +965,13 @@ internal sealed class PgTextCodecs
         if (!decimal.TryParse(plain, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value)) return false;
         result = negative ? -value : value;
         return true;
+    }
+
+    static bool HasNumberPart(string text)
+    {
+        foreach (var c in text)
+            if (c is (>= '0' and <= '9') or '.' or ',') return true;
+        return false;
     }
 
     // SQL Server mode's sys.money text is its own numeric form with four fractional digits.

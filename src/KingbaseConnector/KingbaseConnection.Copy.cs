@@ -55,7 +55,7 @@ public sealed partial class KingbaseConnection
                 physical.Queries.Parameters.TryGetValue("standard_conforming_strings", out var status);
                 var plan = PgParameterPlan.Create(sql, Array.Empty<string?>(), physical.Identity.EffectiveMode,
                     status switch { "on" => true, "off" => false, _ => null }, clientCopy: true);
-                if (plan.FirstKeyword != "COPY") throw new ArgumentException("A single COPY statement is required.", nameof(sql));
+                if (plan.StatementCount != 1 || plan.FirstKeyword != "COPY") throw new ArgumentException("A single COPY statement is required.", nameof(sql));
                 if (import.HasValue && plan.CopyIsImport != import) throw new ArgumentException("The COPY endpoint does not match the requested direction.", nameof(sql));
                 preflight?.Invoke(physical);
                 var (session, generation) = BeginExecution(marker, cancel);

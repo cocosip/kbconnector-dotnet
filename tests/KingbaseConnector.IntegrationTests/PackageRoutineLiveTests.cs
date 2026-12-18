@@ -83,6 +83,35 @@ public sealed class PackageRoutineLiveTests
     });
 
     [LiveFact(writes: true)]
+    public Task DerivedParametersUsePackageDeclarationDefaults() => WithSchema(async (connection, token) =>
+    {
+        await Package(connection,
+            "CREATE OR REPLACE PACKAGE kb_pkg_live.default_pkg AS FUNCTION add(x INT DEFAULT 5, y INT DEFAULT 7) RETURN INT; END default_pkg;",
+            "CREATE OR REPLACE PACKAGE BODY kb_pkg_live.default_pkg AS FUNCTION add(x INT DEFAULT 5, y INT DEFAULT 7) RETURN INT IS BEGIN RETURN x + y; END add; END default_pkg;",
+            token);
+        using var command = new KingbaseCommand("kb_pkg_live.default_pkg.add", connection);
+        KingbaseCommandBuilder.DeriveParameters(command);
+        Assert.Equal(2, command.Parameters.Count);
+        Assert.All(command.Parameters.Cast<KingbaseParameter>(), parameter =>
+        {
+            Assert.Equal(ParameterDirection.Input, parameter.Direction);
+            Assert.True(parameter.UseDefault);
+        });
+        Assert.Equal(12, await command.ExecuteScalarAsync(token));
+        var x = (KingbaseParameter)command.Parameters[0];
+        x.UseDefault = false;
+        x.Value = 3;
+        Assert.Equal(10, await command.ExecuteScalarAsync(token));
+        await using (var transaction = await connection.BeginTransactionAsync(token))
+        {
+            using var inside = new KingbaseCommand("kb_pkg_live.default_pkg.add", connection) { Transaction = transaction };
+            KingbaseCommandBuilder.DeriveParameters(inside);
+            Assert.Equal(12, await inside.ExecuteScalarAsync(token));
+            await transaction.CommitAsync(token);
+        }
+    });
+
+    [LiveFact(writes: true)]
     public Task PackageFunctionAcceptsNullInputAndReturnsNullOutput() => WithSchema(async (connection, token) =>
     {
         await Package(connection,

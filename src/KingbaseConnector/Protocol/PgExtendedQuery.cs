@@ -1,9 +1,10 @@
 namespace KingbaseConnector.Protocol;
 
-internal sealed class PgQueryParameter(uint typeOid, object? value)
+internal sealed class PgQueryParameter(uint typeOid, object? value, bool binary = false)
 {
     internal uint TypeOid { get; } = typeOid;
     internal object? Value { get; } = value;
+    internal bool Binary { get; } = binary;
 }
 
 internal static class PgExtendedQuery
@@ -57,16 +58,29 @@ internal static class PgExtendedQuery
         var bindLength = 13L + nameBytes + 4L * snapshot.Length;
         if (parseLength + bindLength + 22 > MaxBytes) throw TooLarge();
         var values = new string?[snapshot.Length];
+        var binaryValues = new byte[]?[snapshot.Length];
         var lengths = new int[snapshot.Length];
+        var hasBinary = snapshot.Any(parameter => parameter is { Binary: true });
+        var formatBytes = hasBinary ? 2L * snapshot.Length : 0;
         for (var i = 0; i < snapshot.Length; i++)
         {
             var parameter = snapshot[i] ?? throw new ArgumentException("PG query parameters cannot contain null entries.", nameof(parameters));
+            if (parameter.Binary)
+            {
+                if (parameter.Value is null or DBNull) { lengths[i] = -1; continue; }
+                if (parameter.Value is not byte[] bytes) throw new InvalidOperationException("A binary PG parameter requires a Byte[] value.");
+                binaryValues[i] = bytes; lengths[i] = bytes.Length;
+                bindLength += bytes.Length;
+                if (parseLength + bindLength + formatBytes + 22 > MaxBytes) throw TooLarge();
+                continue;
+            }
             values[i] = codecs.Encode(parameter.TypeOid, parameter.Value);
             lengths[i] = values[i] is null ? -1 : PgBinary.Utf8.GetByteCount(values[i]!);
             bindLength += Math.Max(0, lengths[i]);
-            if (parseLength + bindLength + 22 > MaxBytes) throw TooLarge();
+            if (parseLength + bindLength + formatBytes + 22 > MaxBytes) throw TooLarge();
         }
 
+        bindLength += formatBytes;
         var bind = new byte[(int)bindLength];
         byte[][] messages = [bind, [(byte)'D', 0, 0, 0, 6, (byte)'P', 0],
             [(byte)'E', 0, 0, 0, 9, 0, 0, 0, 0, 0], PgFrontendMessages.Sync()];
@@ -74,12 +88,20 @@ internal static class PgExtendedQuery
         bind[0] = (byte)'B';
         PgBinary.WriteInt32(bind, 1, bind.Length - 1);
         PgBinary.Utf8.GetBytes(name, 0, name.Length, bind, 6);
-        WriteCount(bind, 9 + nameBytes, snapshot.Length);
-        var offset = 11 + nameBytes;
+        WriteCount(bind, 7 + nameBytes, hasBinary ? snapshot.Length : 0);
+        var formatOffset = 9 + nameBytes;
+        if (hasBinary)
+        {
+            for (var i = 0; i < snapshot.Length; i++) WriteCount(bind, formatOffset + 2 * i, snapshot[i].Binary ? 1 : 0);
+        }
+        var countOffset = 9 + nameBytes + (int)formatBytes;
+        WriteCount(bind, countOffset, snapshot.Length);
+        var offset = countOffset + 2;
         for (var i = 0; i < snapshot.Length; i++)
         {
             PgBinary.WriteInt32(bind, offset, lengths[i]);
             offset += 4;
+            if (binaryValues[i] is { } bytes) { bytes.CopyTo(bind, offset); offset += bytes.Length; continue; }
             if (values[i] is not { } text) continue;
             offset += PgBinary.Utf8.GetBytes(text, 0, text.Length, bind, offset);
         }

@@ -8,25 +8,35 @@ internal sealed class PgParameterPlan
     const int MaxBytes = 1024 * 1024;
     const int MaxParameters = 1024;
 
-    PgParameterPlan(string sql, List<int> indexes, bool endsTransaction, string? firstKeyword, bool? copyIsImport)
+    PgParameterPlan(string sql, List<int> indexes, bool endsTransaction, bool invalidatesLargeObjects,
+        bool changesLargeObjectScopes, string? firstKeyword, bool? copyIsImport, int statementCount,
+        List<string> statements)
     {
         Sql = sql;
         ParameterIndexes = indexes.AsReadOnly();
         EndsTransaction = endsTransaction;
+        InvalidatesLargeObjects = invalidatesLargeObjects;
+        ChangesLargeObjectScopes = changesLargeObjectScopes;
         FirstKeyword = firstKeyword;
         CopyIsImport = copyIsImport;
+        StatementCount = statementCount;
+        Statements = statements.AsReadOnly();
     }
 
     internal string Sql { get; }
     internal IReadOnlyList<int> ParameterIndexes { get; }
     internal bool EndsTransaction { get; }
+    internal bool InvalidatesLargeObjects { get; }
+    internal bool ChangesLargeObjectScopes { get; }
     internal string? FirstKeyword { get; }
-    internal bool InvalidatesLargeObjects => FirstKeyword is "ROLLBACK" or "ABORT";
-    internal bool ChangesLargeObjectScopes => FirstKeyword is "SAVEPOINT" or "SAVE" or "RELEASE";
     internal bool? CopyIsImport { get; }
+    internal int StatementCount { get; }
+    internal bool IsMultiStatement => StatementCount > 1;
+    internal IReadOnlyList<string> Statements { get; }
 
     internal static PgParameterPlan Create(string sql, IReadOnlyList<string?> parameterNames,
-        KingbaseCompatibilityMode mode, bool? standardConformingStrings, bool clientCopy = false)
+        KingbaseCompatibilityMode mode, bool? standardConformingStrings, bool clientCopy = false,
+        bool allowMultipleStatements = false, bool allowUnusedParameters = false)
     {
         if (sql is null) throw new ArgumentNullException(nameof(sql));
         if (parameterNames is null) throw new ArgumentNullException(nameof(parameterNames));
@@ -43,7 +53,15 @@ internal sealed class PgParameterPlan
         Dictionary<string, int>? named = null;
         var slots = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var native = false;
-        var terminated = false;
+        var afterSemicolon = false;
+        var statementHasTokens = false;
+        var statementCount = 0;
+        var statements = new List<string>();
+        var statementStart = 0;
+        var anyEndsTransaction = false;
+        var anyInvalidatesLargeObjects = false;
+        var anyChangesLargeObjectScopes = false;
+        string? firstKeyword = null;
         bool? previousStringEscapes = null;
         var gapNewline = false;
         var output = new StringBuilder();
@@ -81,14 +99,28 @@ internal sealed class PgParameterPlan
                 while (i < sql.Length && sql[i] is not ('\r' or '\n')) i++;
                 continue;
             }
-            if (terminated) throw InvalidPlan();
-            if (leading && !IdentifierStart(c)) leading = false;
+            if (afterSemicolon)
+            {
+                if (!allowMultipleStatements || statementCount == 0 || c == ';') throw InvalidPlan();
+                afterSemicolon = false;
+            }
             if (c == ';')
             {
-                terminated = true;
+                if (statementHasTokens)
+                {
+                    statements.Add(sql.Substring(statementStart, i - statementStart));
+                    FinishStatement();
+                }
+                else if (statementCount != 0) throw InvalidPlan();
+                afterSemicolon = true;
+                previousStringEscapes = null;
+                gapNewline = false;
                 i++;
+                statementStart = i;
                 continue;
             }
+            statementHasTokens = true;
+            if (leading && !IdentifierStart(c)) leading = false;
             if (c == '\'')
             {
                 copy?.Literal();
@@ -210,17 +242,35 @@ internal sealed class PgParameterPlan
             copy?.Symbol(c);
             i++;
         }
-        if (used.Any(value => !value)) throw InvalidPlan();
+        if (!allowUnusedParameters && used.Any(value => !value)) throw InvalidPlan();
         if (native) indexes.AddRange(Enumerable.Range(0, names.Length));
+        if (statementHasTokens)
+        {
+            statements.Add(sql.Substring(statementStart));
+            FinishStatement();
+        }
         output.Append(sql, copied, sql.Length - copied);
         var planned = output.ToString();
         if (planned.Length >= MaxBytes || PgFrontendMessages.CStringLength(planned) > MaxBytes) throw InvalidPlan();
-        var controlWords = leadingWords.Where(word => word is not ("WORK" or "TRANSACTION")).ToArray();
-        var endsTransaction = controlWords.Length == 3 && controlWords[0] is "COMMIT" or "END" or "ABORT" or "ROLLBACK" &&
-            controlWords[1] == "AND" && controlWords[2] == "CHAIN";
-        if (endsTransaction && mode != KingbaseCompatibilityMode.PostgreSql)
+        if (anyEndsTransaction && mode != KingbaseCompatibilityMode.PostgreSql)
             throw new NotSupportedException("Transaction chaining for this compatibility mode is not implemented.");
-        return new PgParameterPlan(planned, indexes, endsTransaction, leadingWords.FirstOrDefault(), copy?.IsImport);
+        return new PgParameterPlan(planned, indexes, anyEndsTransaction, anyInvalidatesLargeObjects,
+            anyChangesLargeObjectScopes, firstKeyword, copy?.IsImport, statementCount, statements);
+
+        void FinishStatement()
+        {
+            if (!statementHasTokens) throw InvalidPlan();
+            statementCount++;
+            var controlWords = leadingWords.Where(word => word is not ("WORK" or "TRANSACTION")).ToArray();
+            if (controlWords.Length == 3 && controlWords[0] is "COMMIT" or "END" or "ABORT" or "ROLLBACK" &&
+                controlWords[1] == "AND" && controlWords[2] == "CHAIN") anyEndsTransaction = true;
+            if (leadingWords.FirstOrDefault() is "ROLLBACK" or "ABORT") anyInvalidatesLargeObjects = true;
+            if (leadingWords.FirstOrDefault() is "SAVEPOINT" or "SAVE" or "RELEASE") anyChangesLargeObjectScopes = true;
+            firstKeyword ??= leadingWords.FirstOrDefault();
+            leadingWords.Clear();
+            leading = true;
+            statementHasTokens = false;
+        }
     }
 
     static Dictionary<string, int> IndexNames(string?[] names)

@@ -43,6 +43,7 @@ internal sealed partial class KingbaseReaderExecution
             if (_failed || Volatile.Read(ref _finished) != 0) throw new InvalidOperationException("The streaming batch has terminated.");
             _connection.ValidateReaderOwner(_command, _session!, _generation, _reader);
             _batchIndex++; _batch!.FailedCommandIndex = _batchIndex; _acknowledged = false; _rows = null; _bindings = null;
+            _capturedFirstRow = null; _capturedFirstRowPending = false; _servingCapturedRow = false;
             _batchWrites = _queries!.ExecutionWriteAttempts;
         }
         token.ThrowIfCancellationRequested(); ValidateSession();
@@ -96,8 +97,17 @@ internal sealed partial class KingbaseReaderExecution
             }
         }
         if (_metadata is not null) PgColumnMetadata.VerifyStable(_metadata, [DecorateHeader(_rows.Header)]);
-        if (_rows.IsSynchronized) AcknowledgeCurrent();
-        await ValidateHeaderAsync().ConfigureAwait(false);
+        if (routine && KingbaseCommand.HasOutputParameters(command.Parameters))
+        {
+            await ValidateHeaderAsync().ConfigureAwait(false);
+            await CaptureFirstRowAsync(command.Parameters, token).ConfigureAwait(false);
+            if (_rows.IsSynchronized) AcknowledgeCurrent();
+        }
+        else
+        {
+            if (_rows.IsSynchronized) AcknowledgeCurrent();
+            await ValidateHeaderAsync().ConfigureAwait(false);
+        }
     }
     async Task ValidateHeaderAsync()
     {

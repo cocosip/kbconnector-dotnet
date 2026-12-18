@@ -70,7 +70,7 @@ public sealed class RoutineOutputExecutionTests
     }
 
     [Fact]
-    public Task StreamingStoredProcedureWithOutputFallsBackToMappedFirstRow() => Run(async (stream, token) =>
+    public Task StreamingStoredProcedureWithOutputMapsFirstRow() => Run(async (stream, token) =>
     {
         var frames = await ReadExtended(stream, token);
         Assert.Contains("SELECT * FROM \"pg_temp\".\"sum\"($1)", Encoding.UTF8.GetString(frames[0]), StringComparison.Ordinal);
@@ -84,6 +84,7 @@ public sealed class RoutineOutputExecutionTests
         command.Parameters.Add(total);
         using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token))
         {
+            Assert.Equal(12, total.Value);
             Assert.True(await reader.ReadAsync(token));
             Assert.Equal(12, reader.GetInt32(0));
             Assert.True(await reader.ReadAsync(token));
@@ -92,6 +93,34 @@ public sealed class RoutineOutputExecutionTests
         }
         Assert.Equal(12, total.Value);
     });
+
+    [Fact]
+    public Task StreamingStoredProcedureWithOutputWaitsOnlyForItsFirstRow()
+    {
+        var releaseNextRow = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        return Run(async (stream, token) =>
+        {
+            var frames = await ReadExtended(stream, token);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), NamedDescription("total", ParseTypeOid(frames[0]), 4),
+                Row(["12"])), token);
+            await releaseNextRow.Task.WaitAsync(token);
+            await stream.WriteAsync(Join(Row(["13"]), Complete(), Ready()), token);
+        }, async (connection, token) =>
+        {
+            using var command = new KingbaseCommand("pg_temp.sum", connection) { CommandType = CommandType.StoredProcedure };
+            var total = new KingbaseParameter { ParameterName = "total", Direction = ParameterDirection.Output, DbType = DbType.Int32 };
+            command.Parameters.Add(new KingbaseParameter("value", 5));
+            command.Parameters.Add(total);
+            using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+            Assert.Equal(12, total.Value);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(12, reader.GetInt32(0));
+            releaseNextRow.TrySetResult(true);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(13, reader.GetInt32(0));
+            Assert.False(await reader.ReadAsync(token));
+        });
+    }
 
     [Fact]
     public Task StreamingStoredProcedureWithoutOutputsRunsOnTheStreamingPath() => Run(async (stream, token) =>
@@ -151,7 +180,7 @@ public sealed class RoutineOutputExecutionTests
     });
 
     [Fact]
-    public Task StreamingBatchWithRoutineOutputFallsBackToMappedBufferedResults() => Run(async (stream, token) =>
+    public Task StreamingBatchWithRoutineOutputMapsFirstRow() => Run(async (stream, token) =>
     {
         var frames = await ReadExtended(stream, token);
         await stream.WriteAsync(Join(Frame('1'), Frame('2'), NamedDescription("total", ParseTypeOid(frames[0]), 4),
@@ -164,7 +193,8 @@ public sealed class RoutineOutputExecutionTests
         var routine = batch.CreateBatchCommand();
         routine.CommandText = "pg_temp.sum";
         routine.CommandType = CommandType.StoredProcedure;
-        routine.Parameters.Add(new KingbaseParameter("total", 5) { Direction = ParameterDirection.InputOutput, DbType = DbType.Int32 });
+        var total = new KingbaseParameter("total", 5) { Direction = ParameterDirection.InputOutput, DbType = DbType.Int32 };
+        routine.Parameters.Add(total);
         batch.BatchCommands.Add(routine);
         var table = batch.CreateBatchCommand();
         table.CommandText = "pg_temp.Items";
@@ -172,11 +202,13 @@ public sealed class RoutineOutputExecutionTests
         batch.BatchCommands.Add(table);
         using (var reader = await batch.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token))
         {
+            Assert.Equal(12, total.Value);
             Assert.True(await reader.ReadAsync(token));
             Assert.Equal(12, reader.GetInt32(0));
             Assert.True(await reader.NextResultAsync(token));
             Assert.True(await reader.ReadAsync(token));
             Assert.Equal(42, reader.GetInt32(0));
         }
+        Assert.Equal(12, total.Value);
     });
 }

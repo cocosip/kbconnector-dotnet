@@ -7,8 +7,8 @@ namespace KingbaseConnector.ProtocolTests;
 public sealed class PgParameterPlanTests
 {
     static PgParameterPlan Plan(string sql, string?[]? names = null, bool? conforming = true,
-        KingbaseCompatibilityMode mode = KingbaseCompatibilityMode.PostgreSql) =>
-        PgParameterPlan.Create(sql, names ?? [], mode, conforming);
+        KingbaseCompatibilityMode mode = KingbaseCompatibilityMode.PostgreSql, bool allowMultiple = false) =>
+        PgParameterPlan.Create(sql, names ?? [], mode, conforming, allowMultipleStatements: allowMultiple);
 
     [Fact]
     public void NamedParametersReuseSlotsInOccurrenceOrderWithoutMutatingCollection()
@@ -127,6 +127,72 @@ public sealed class PgParameterPlanTests
         Assert.DoesNotContain("secret", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Null(error.InnerException);
     }
+
+    [Fact]
+    public void ParameterlessMultipleStatementsKeepOrderAndAggregateControlFlags()
+    {
+        var plan = Plan("BEGIN; SAVEPOINT s; ROLLBACK; COMMIT AND CHAIN; SELECT 1", allowMultiple: true);
+        Assert.True(plan.IsMultiStatement);
+        Assert.Equal(5, plan.StatementCount);
+        Assert.True(plan.EndsTransaction);
+        Assert.True(plan.InvalidatesLargeObjects);
+        Assert.True(plan.ChangesLargeObjectScopes);
+        Assert.Equal("BEGIN", plan.FirstKeyword);
+        Assert.Equal("BEGIN; SAVEPOINT s; ROLLBACK; COMMIT AND CHAIN; SELECT 1", plan.Sql);
+        Assert.Empty(plan.ParameterIndexes);
+        Assert.Equal(new[] { "BEGIN", "SAVEPOINT s", "ROLLBACK", "COMMIT AND CHAIN", "SELECT 1" },
+            plan.Statements.Select(statement => statement.Trim()));
+    }
+
+    [Theory]
+    [InlineData("SELECT 1;")]
+    [InlineData("SELECT 1; -- trailing comment")]
+    [InlineData("SELECT 1; /* trailing comment */")]
+    [InlineData("; -- empty")]
+    public void SingleAndTrailingStatementsRemainSingleStatementPlans(string sql)
+    {
+        var plan = Plan(sql, allowMultiple: true);
+        Assert.Equal(plan.FirstKeyword is null ? 0 : 1, plan.StatementCount);
+        Assert.False(plan.IsMultiStatement);
+    }
+
+    [Fact]
+    public void ParameterizedMultipleStatementsRetainOriginalSlicesAndGlobalSlots()
+    {
+        var plan = Plan("SELECT :p; UPDATE t SET a = :q, b = :p", ["p", "q"], allowMultiple: true);
+        Assert.True(plan.IsMultiStatement);
+        Assert.Equal(2, plan.StatementCount);
+        Assert.Equal(new[] { "SELECT :p", "UPDATE t SET a = :q, b = :p" },
+            plan.Statements.Select(statement => statement.Trim()));
+        Assert.Equal(new[] { 0, 1 }, plan.ParameterIndexes);
+    }
+
+    [Fact]
+    public void NativePositionalMultipleStatementsKeepStatementSlices()
+    {
+        var plan = Plan("SELECT $1; SELECT $1 + 1", [null], allowMultiple: true);
+        Assert.Equal(2, plan.StatementCount);
+        Assert.Equal(new[] { "SELECT $1", "SELECT $1 + 1" },
+            plan.Statements.Select(statement => statement.Trim()));
+        Assert.Equal(new[] { 0 }, plan.ParameterIndexes);
+    }
+
+    [Fact]
+    public void SemicolonsInsideQuotesAndCommentsDoNotSplitStatements()
+    {
+        var plan = Plan("SELECT ';' /* ; */; -- ;\nSELECT 1;", allowMultiple: true);
+        Assert.Equal(2, plan.StatementCount);
+        Assert.Equal(new[] { "SELECT ';' /* ; */", "-- ;\nSELECT 1" },
+            plan.Statements.Select(statement => statement.Trim().Trim('\n').Trim()));
+    }
+
+    [Theory]
+    [InlineData("SELECT 1;;")]
+    [InlineData("; SELECT 1")]
+    [InlineData("SELECT 1; ; SELECT 2")]
+    [InlineData("SELECT 1; SELECT 'unterminated")]
+    public void EmptyOrUnterminatedMultipleStatementsReject(string sql) =>
+        Assert.Throws<ArgumentException>(() => Plan(sql, allowMultiple: true));
 
     [Theory]
     [InlineData(KingbaseCompatibilityMode.Auto)]

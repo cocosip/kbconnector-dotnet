@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Data;
 using System.Globalization;
 using System.Text;
@@ -79,9 +80,18 @@ public sealed class PgParameterBindingsTests
         Assert.Equal("SELECT $1,$2,$1", bound.Sql);
         Assert.Equal(42, bound.Parameters[0].Value);
         Assert.Equal(new byte[] { 0, 255 }, Assert.IsType<byte[]>(bound.Parameters[1].Value));
+        Assert.True(bound.Parameters[1].Binary);
         var frames = PgExtendedQuery.Encode(bound.Sql, await CatalogTask, bound.Parameters);
-        Assert.Contains("\\x00ff", Encoding.UTF8.GetString(frames[1]), StringComparison.Ordinal);
-        Assert.DoesNotContain("99", Encoding.UTF8.GetString(frames[1]), StringComparison.Ordinal);
+        var bind = frames[1];
+        Assert.Equal(2, BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(7)));
+        Assert.Equal(0, BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9)));
+        Assert.Equal(1, BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(11)));
+        var offset = 15;
+        offset += 4 + BinaryPrimitives.ReadInt32BigEndian(bind.AsSpan(offset));
+        Assert.Equal(2, BinaryPrimitives.ReadInt32BigEndian(bind.AsSpan(offset)));
+        offset += 4;
+        Assert.Equal(new byte[] { 0, 255 }, bind.AsSpan(offset, 2).ToArray());
+        Assert.DoesNotContain("\\x00ff", Encoding.UTF8.GetString(bind), StringComparison.Ordinal);
     }
 
     [Fact]

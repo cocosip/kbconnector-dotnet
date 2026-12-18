@@ -41,6 +41,9 @@ internal sealed partial class KingbaseReaderExecution
     PgParameterBindings? _bindings;
     PgTextResult? _header;
     IReadOnlyList<PgTextResult>? _metadata;
+    IReadOnlyList<string?>? _capturedFirstRow;
+    bool _capturedFirstRowPending;
+    bool _servingCapturedRow;
     bool _acknowledged;
     bool _failed;
     bool _cleaning;
@@ -86,6 +89,8 @@ internal sealed partial class KingbaseReaderExecution
         _header = DecorateHeader(_rows.Header);
         if (_metadata is not null) PgColumnMetadata.VerifyStable(_metadata, [_header]);
         await ValidateHeaderAsync().ConfigureAwait(false);
+        if (_command.CommandType == CommandType.StoredProcedure && KingbaseCommand.HasOutputParameters(_command.Parameters))
+            await CaptureFirstRowAsync(_command.Parameters, start.Token).ConfigureAwait(false);
         if (_connection.HasCallbackFailure(_session, _generation))
         { await DrainAsync().ConfigureAwait(false); ThrowCallbacks(); }
         CheckCancellation(CancellationToken.None);
@@ -164,9 +169,16 @@ internal sealed partial class KingbaseReaderExecution
     }, CancellationToken.None);
     internal Task<bool> ReadAsync(CancellationToken token) => RunAsync(async call =>
     {
-        _onRow = false; ResetColumn();
+        _onRow = false; ResetColumn(); _servingCapturedRow = false;
         if (_hidden) return false;
         if (_returnedRow && (_behavior & CommandBehavior.SingleRow) != 0) { await DrainAllCoreAsync(call).ConfigureAwait(false); return false; }
+        if (_capturedFirstRowPending)
+        {
+            _capturedFirstRowPending = false;
+            _servingCapturedRow = true;
+            _onRow = true; _returnedRow = true; _hasRows = true;
+            return true;
+        }
         var read = _peeked || await _rows!.ReadRowAsync(call).ConfigureAwait(false); _peeked = false;
         _header = DecorateHeader(_rows!.Header);
         _onRow = read; _returnedRow |= read; _hasRows |= read; return read;
@@ -174,11 +186,12 @@ internal sealed partial class KingbaseReaderExecution
     internal Task<bool> NextResultAsync(CancellationToken token) => RunAsync(async call =>
     {
         _onRow = false; _peeked = false; ResetColumn();
+        _capturedFirstRow = null; _capturedFirstRowPending = false; _servingCapturedRow = false;
         if ((_behavior & (CommandBehavior.SingleResult | CommandBehavior.SingleRow)) != 0)
         { await DrainAllCoreAsync(call).ConfigureAwait(false); _hidden = true; return false; }
         await _rows!.DrainAsync(call).ConfigureAwait(false); AcknowledgeCurrent();
         if (HasMoreBatchItems)
-        { await StartNextBatchItemAsync(call).ConfigureAwait(false); _header = DecorateHeader(_rows!.Header); _hasRows = false; _returnedRow = false; return true; }
+        { await StartNextBatchItemAsync(call).ConfigureAwait(false); _header = DecorateHeader(_rows!.Header); _hasRows = _capturedFirstRowPending; _returnedRow = false; return true; }
         _hidden = true; return false;
     }, token);
     void ResetColumn() { _ordinal = -1; _materialized = false; _value = null; _field = null; _childVersion++; }
@@ -193,6 +206,14 @@ internal sealed partial class KingbaseReaderExecution
     async Task<int> SelectAsync(int ordinal, CancellationToken token)
     {
         if (!_onRow) throw new InvalidOperationException("The Kingbase reader is not positioned on a row.");
+        if (_servingCapturedRow)
+        {
+            if (ordinal < _ordinal) throw new InvalidOperationException("Sequential columns cannot move backwards.");
+            if (ordinal != _ordinal) { ResetColumn(); _ordinal = ordinal; }
+            var text = _capturedFirstRow![ordinal];
+            _value = text; _materialized = true;
+            return text is null ? -1 : PgBinary.Utf8.GetByteCount(text);
+        }
         var length = await _rows!.SelectColumnAsync(ordinal, token).ConfigureAwait(false);
         if (ordinal != _ordinal) { ResetColumn(); _ordinal = ordinal; }
         return length;
@@ -225,6 +246,31 @@ internal sealed partial class KingbaseReaderExecution
             _materialized = true;
             _field = null; _childVersion++;
         }
+    }
+
+    async Task CaptureFirstRowAsync(KingbaseParameterCollection parameters, CancellationToken token)
+    {
+        if (!await _rows!.ReadRowAsync(token).ConfigureAwait(false))
+            throw new InvalidOperationException("The routine returned no row to map output parameters from.");
+        var columns = _rows.Header.Columns;
+        var row = new string?[columns.Count];
+        for (var ordinal = 0; ordinal < columns.Count; ordinal++)
+        {
+            var length = await _rows.SelectColumnAsync(ordinal, token).ConfigureAwait(false);
+            if (length < 0) continue;
+            var bytes = new byte[length]; var position = 0;
+            while (position < bytes.Length)
+            {
+                var read = await _rows.ReadColumnAsync(bytes, position, bytes.Length - position, token).ConfigureAwait(false);
+                if (read == 0) throw new IOException("The PG stream ended before a complete field.");
+                position += read;
+            }
+            var value = PgBinary.Utf8.GetString(bytes);
+            if (value.IndexOf('\0') >= 0) throw new IOException("A streaming PG text field contains NUL.");
+            row[ordinal] = value;
+        }
+        KingbaseCommand.MapRoutineOutputs(columns, row, _session!.Catalog, parameters, _connection, _session, _generation);
+        _capturedFirstRow = row; _capturedFirstRowPending = true; _hasRows = true; _servingCapturedRow = false;
     }
 
     async Task DrainAsync()

@@ -128,41 +128,99 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         "WHERE p.proname::pg_catalog.text = :p_routine " +
         "ORDER BY p.oid, x.position";
 
+    // V009R001C010 exposes the package detail function in pg_catalog and its arguments as a single oidvector.
+    // Older V9 builds use the sys_catalog function and join sys_proc; DerivePackageParameters falls back here
+    // only when the old query reports undefined_function (42883).
+    const string PackageLookupLayoutQuery =
+        "SELECT (pg_catalog.count(*) > 0)::pg_catalog.text FROM pg_catalog.pg_proc p " +
+        "JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace " +
+        "WHERE p.proname::pg_catalog.text = 'sys_get_package_function_detail' " +
+        "AND n.nspname::pg_catalog.text = 'sys_catalog'";
+
+    static bool HasLegacyPackageLookup(KingbaseConnection connection)
+    {
+        using var probe = new KingbaseCommand(PackageLookupLayoutQuery, connection);
+        var value = Convert.ToString(probe.ExecuteScalar(), CultureInfo.InvariantCulture);
+        return string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(value, "t", StringComparison.OrdinalIgnoreCase);
+    }
+
+    const string PackageRoutineDetailQuery =
+        "SELECT d.oid::pg_catalog.text AS SPECIFIC_NAME, d.proname::pg_catalog.text AS ROUTINE_NAME, " +
+        "d.prokind::pg_catalog.text AS ROUTINE_KIND, a.position::pg_catalog.int4 AS ORDINAL_POSITION, " +
+        "a.parameter_name, a.parameter_mode, t.typname::pg_catalog.text AS UDT_NAME, " +
+        "NULL::pg_catalog.text AS PARAMETER_DEFAULT, d.prosrc " +
+        "FROM pg_catalog.sys_get_package_function_detail(:p_schema, :p_package) d " +
+        "LEFT JOIN LATERAL (" +
+        "SELECT x.position, NULLIF((d.proargnames)[x.position::pg_catalog.int4]::pg_catalog.text, '') AS parameter_name, " +
+        "CASE WHEN d.proargmodes IS NULL THEN 'IN' " +
+        "WHEN (d.proargmodes)[x.position::pg_catalog.int4]::pg_catalog.text IN ('i', 'v') THEN 'IN' " +
+        "WHEN (d.proargmodes)[x.position::pg_catalog.int4]::pg_catalog.text = 'o' THEN 'OUT' " +
+        "WHEN (d.proargmodes)[x.position::pg_catalog.int4]::pg_catalog.text = 'b' THEN 'INOUT' " +
+        "WHEN (d.proargmodes)[x.position::pg_catalog.int4]::pg_catalog.text = 't' THEN 'TABLE' END AS parameter_mode, " +
+        "x.type_oid FROM pg_catalog.unnest(d.proargtypes) WITH ORDINALITY x(type_oid, position)) a ON true " +
+        "LEFT JOIN sys_catalog.sys_type t ON t.oid OPERATOR(pg_catalog.=) a.type_oid " +
+        "WHERE d.proname::pg_catalog.text = :p_routine " +
+        "ORDER BY d.oid, a.position";
+
     static void DerivePackageParameters(KingbaseCommand command, KingbaseConnection connection,
         string schema, string package, string routine, string[]? argumentTypes, IReadOnlyDictionary<string, string>? namedArgumentTypes)
     {
         var found = new DataTable();
         found.Columns.Add("SPECIFIC_NAME", typeof(string));
         var bySpecific = new Dictionary<string, DataTable>(StringComparer.Ordinal);
-        using (var lookup = new KingbaseCommand(PackageRoutineQuery, connection))
+        var declarations = new Dictionary<string, string>(StringComparer.Ordinal);
+        var legacy = HasLegacyPackageLookup(connection);
+        using (var lookup = new KingbaseCommand(legacy ? PackageRoutineQuery : PackageRoutineDetailQuery, connection))
         {
             lookup.Parameters.AddWithValue("p_schema", schema);
             lookup.Parameters.AddWithValue("p_package", package);
             lookup.Parameters.AddWithValue("p_routine", routine);
-            using var reader = lookup.ExecuteReader();
-            while (reader.Read())
+            try { ReadRows(lookup, detail: !legacy); }
+            catch (KingbaseException error) when (legacy && error.SqlState == "42883")
             {
-                var specific = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)
-                    ?? throw new InvalidOperationException("The package routine lookup returned no identity.");
-                if (!bySpecific.TryGetValue(specific, out var table))
-                {
-                    table = new DataTable();
-                    table.Columns.Add("ORDINAL_POSITION", typeof(int));
-                    table.Columns.Add("PARAMETER_NAME", typeof(string));
-                    table.Columns.Add("PARAMETER_MODE", typeof(string));
-                    table.Columns.Add("UDT_NAME", typeof(string));
-                    table.Columns.Add("PARAMETER_DEFAULT", typeof(string));
-                    bySpecific.Add(specific, table);
-                    found.Rows.Add(specific);
-                }
-                if (reader.IsDBNull(3)) continue;
-                table.Rows.Add(
-                    Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture),
-                    reader.IsDBNull(4) ? null : Convert.ToString(reader.GetValue(4), CultureInfo.InvariantCulture),
-                    reader.IsDBNull(5) ? null : Convert.ToString(reader.GetValue(5), CultureInfo.InvariantCulture),
-                    reader.IsDBNull(6) ? null : Convert.ToString(reader.GetValue(6), CultureInfo.InvariantCulture),
-                    reader.IsDBNull(7) ? null : Convert.ToString(reader.GetValue(7), CultureInfo.InvariantCulture));
+                lookup.CommandText = PackageRoutineDetailQuery;
+                ReadRows(lookup, detail: true);
             }
+
+            void ReadRows(KingbaseCommand query, bool detail)
+            {
+                using var reader = query.ExecuteReader();
+                while (reader.Read())
+                {
+                    var specific = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)
+                        ?? throw new InvalidOperationException("The package routine lookup returned no identity.");
+                    if (!bySpecific.TryGetValue(specific, out var table))
+                    {
+                        table = new DataTable();
+                        table.Columns.Add("ORDINAL_POSITION", typeof(int));
+                        table.Columns.Add("PARAMETER_NAME", typeof(string));
+                        table.Columns.Add("PARAMETER_MODE", typeof(string));
+                        table.Columns.Add("UDT_NAME", typeof(string));
+                        table.Columns.Add("PARAMETER_DEFAULT", typeof(string));
+                        bySpecific.Add(specific, table);
+                        found.Rows.Add(specific);
+                    }
+                    if (detail && reader.FieldCount > 8 && !reader.IsDBNull(8))
+                        declarations[specific] = Convert.ToString(reader.GetValue(8), CultureInfo.InvariantCulture) ?? "";
+                    if (reader.IsDBNull(3)) continue;
+                    table.Rows.Add(
+                        Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture),
+                        reader.IsDBNull(4) ? null : Convert.ToString(reader.GetValue(4), CultureInfo.InvariantCulture),
+                        reader.IsDBNull(5) ? null : Convert.ToString(reader.GetValue(5), CultureInfo.InvariantCulture),
+                        reader.IsDBNull(6) ? null : Convert.ToString(reader.GetValue(6), CultureInfo.InvariantCulture),
+                        detail ? null : reader.IsDBNull(7) ? null : Convert.ToString(reader.GetValue(7), CultureInfo.InvariantCulture));
+                }
+            }
+        }
+        foreach (var declaration in declarations)
+        {
+            if (!bySpecific.TryGetValue(declaration.Key, out var table)) continue;
+            var flags = ParseDefaultedArguments(declaration.Value);
+            if (flags.Length != table.Rows.Count) continue;
+            for (var index = 0; index < flags.Length; index++)
+                if (flags[index] && table.Rows[index]["PARAMETER_DEFAULT"] is DBNull)
+                    table.Rows[index]["PARAMETER_DEFAULT"] = "declared";
         }
         if (found.Rows.Count == 0)
             throw new InvalidOperationException($"The routine '{routine}' was not found.");
@@ -185,6 +243,77 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
         }
         command.CommandType = CommandType.StoredProcedure;
         Populate(command, parameters);
+    }
+
+    // The detail function exposes the declaration text, not proargdefaults. Extract only argument defaults
+    // from the top-level argument list; quoted text and nested expressions stay opaque.
+    static bool[] ParseDefaultedArguments(string declaration)
+    {
+        var open = declaration.IndexOf('(');
+        if (open < 0) return Array.Empty<bool>();
+        var segments = new List<string>();
+        var current = new StringBuilder();
+        var depth = 0;
+        char quote = '\0';
+        for (var i = open + 1; i < declaration.Length; i++)
+        {
+            var c = declaration[i];
+            if (quote != '\0')
+            {
+                current.Append(c);
+                if (c == quote)
+                {
+                    if (i + 1 < declaration.Length && declaration[i + 1] == quote) current.Append(declaration[++i]);
+                    else quote = '\0';
+                }
+                continue;
+            }
+            if (c is '\'' or '"') { quote = c; current.Append(c); continue; }
+            if (c == '(') depth++;
+            else if (c == ')')
+            {
+                if (depth == 0) { segments.Add(current.ToString()); break; }
+                depth--;
+            }
+            else if (c == ',' && depth == 0)
+            {
+                segments.Add(current.ToString());
+                current.Clear();
+                continue;
+            }
+            current.Append(c);
+        }
+        if (segments.Count == 0 && current.Length > 0) segments.Add(current.ToString());
+        return segments.Select(HasTopLevelDefault).ToArray();
+    }
+
+    static bool HasTopLevelDefault(string segment)
+    {
+        var depth = 0;
+        char quote = '\0';
+        for (var i = 0; i < segment.Length; i++)
+        {
+            var c = segment[i];
+            if (quote != '\0')
+            {
+                if (c == quote)
+                {
+                    if (i + 1 < segment.Length && segment[i + 1] == quote) i++;
+                    else quote = '\0';
+                }
+                continue;
+            }
+            if (c is '\'' or '"') { quote = c; continue; }
+            if (c == '(') { depth++; continue; }
+            if (c == ')') { depth = Math.Max(0, depth - 1); continue; }
+            if (depth != 0) continue;
+            if (c == ':' && i + 1 < segment.Length && segment[i + 1] == '=') return true;
+            if ((c is 'D' or 'd') && i + 7 <= segment.Length &&
+                string.Equals(segment.Substring(i, 7), "DEFAULT", StringComparison.OrdinalIgnoreCase) &&
+                (i == 0 || !char.IsLetterOrDigit(segment[i - 1]) && segment[i - 1] != '_') &&
+                (i + 7 == segment.Length || !char.IsLetterOrDigit(segment[i + 7]) && segment[i + 7] != '_')) return true;
+        }
+        return false;
     }
 
     internal static void Populate(KingbaseCommand command, DataTable table)

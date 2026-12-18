@@ -89,8 +89,15 @@ internal static class LargeObjectAssetProbe
         async Task Function(Stream stream, string name, string[] values, string result, int oid)
         {
             var frames = await ReadFrames(stream, "PBDES", token); var end = Array.IndexOf(frames[0], (byte)0, 6); var sql = Encoding.UTF8.GetString(frames[0], 6, end - 6); Check(sql.StartsWith("SELECT pg_catalog." + name + "(", StringComparison.Ordinal));
-            var bind = frames[1]; Check(BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9)) == values.Length); var offset = 11;
-            foreach (var value in values) { var count = BinaryPrimitives.ReadInt32BigEndian(bind.AsSpan(offset)); offset += 4; Check(count >= 0 && Encoding.UTF8.GetString(bind, offset, count) == value); offset += count; }
+            var bind = frames[1]; var formatCount = BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(7));
+            var countOffset = 9 + 2 * formatCount; Check(BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(countOffset)) == values.Length); var offset = countOffset + 2;
+            for (var index = 0; index < values.Length; index++)
+            {
+                var count = BinaryPrimitives.ReadInt32BigEndian(bind.AsSpan(offset)); offset += 4;
+                var binary = (formatCount == 1 ? BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9)) : formatCount > index ? BinaryPrimitives.ReadInt16BigEndian(bind.AsSpan(9 + 2 * index)) : 0) == 1;
+                var actual = binary ? "\\x" + Convert.ToHexString(bind, offset, count).ToLowerInvariant() : Encoding.UTF8.GetString(bind, offset, count);
+                Check(count >= 0 && actual == values[index]); offset += count;
+            }
             await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, oid, oid == 15003 ? 8 : oid == 15005 ? -1 : 4), Row(result), Complete(), Frame('Z', [(byte)'T'])), token);
         }
     }

@@ -35,7 +35,7 @@ public sealed class BinaryTypeLiveTests
     [LiveTheory(true)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public Task ScalarWritesRoundTripRawBytesThroughHexText(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    public Task ScalarWritesRoundTripRawBytes(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
     {
         await using var connection = await Open(settings, token);
         await Execute(connection, "CREATE TEMPORARY TABLE kb_binary_write(v varbinary(16), n varbinary(16))", token);
@@ -55,6 +55,23 @@ public sealed class BinaryTypeLiveTests
         while (await reader.ReadAsync(token)) rows.Add((BitConverter.ToString((byte[])reader.GetValue(0)), reader.IsDBNull(1)));
         Assert.Equal(new[] { "", "00-FF" }, rows.Select(row => row.Value).OrderBy(value => value, StringComparer.Ordinal));
         Assert.All(rows, row => Assert.True(row.Null));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task ByteaScalarParametersRoundTripRawBytes(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = await Open(settings, token);
+        await using var command = new KingbaseCommand("SELECT CAST(:v AS pg_catalog.bytea)", connection);
+        var expected = new byte[] { 0x00, 0xFF, 0x00, 0x41 };
+        command.Parameters.AddWithValue("v", expected);
+        using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(expected, reader.GetFieldValue<byte[]>(0));
+        Assert.False(await reader.ReadAsync(token));
     });
 
     [LiveTheory(true)]

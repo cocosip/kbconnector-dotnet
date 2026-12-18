@@ -17,8 +17,29 @@ public sealed class PackageDeriveParametersTests
         return Join(pieces.ToArray());
     }
 
+    static byte[] DetailResult(params string?[][] rows)
+    {
+        var pieces = new List<byte[]> { Frame('1'), Frame('2'), Description(9, 9004) };
+        pieces.AddRange(rows.Select(row => Row(row)));
+        pieces.Add(Complete());
+        pieces.Add(Ready());
+        return Join(pieces.ToArray());
+    }
+
+    static byte[] ProbeResult(bool legacy) => Join(Frame('1'), Frame('2'), Description(1, 9004), Row([legacy ? "true" : "false"]), Complete(), Ready());
+
+    static async Task ReadPackageProbe(Stream stream, CancellationToken token, bool legacy)
+    {
+        var frames = await ReadExtended(stream, token);
+        var sql = Encoding.UTF8.GetString(frames[0]);
+        Assert.Contains("pg_catalog.pg_proc", sql, StringComparison.Ordinal);
+        Assert.Contains("sys_get_package_function_detail", sql, StringComparison.Ordinal);
+        await stream.WriteAsync(ProbeResult(legacy), token);
+    }
+
     static async Task ReadPackageLookup(Stream stream, CancellationToken token)
     {
+        await ReadPackageProbe(stream, token, legacy: true);
         var frames = await ReadExtended(stream, token);
         var sql = Encoding.UTF8.GetString(frames[0]);
         Assert.Contains("sys_catalog.sys_get_package_function_detail", sql, StringComparison.Ordinal);
@@ -98,6 +119,35 @@ public sealed class PackageDeriveParametersTests
             KingbaseCommandBuilder.DeriveParameters(named, new Dictionary<string, string> { ["x"] = "text" });
             Assert.Equal("text", Assert.IsType<KingbaseParameter>(Assert.Single(named.Parameters.Cast<KingbaseParameter>())).DataTypeName);
         }
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task PackageLookupUsesPgCatalogDetailAndParsesDeclarationDefaults()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            await ReadPackageProbe(stream, guard.Token, legacy: false);
+            var frames = await ReadExtended(stream, guard.Token);
+            var sql = Encoding.UTF8.GetString(frames[0]);
+            Assert.Contains("pg_catalog.sys_get_package_function_detail", sql, StringComparison.Ordinal);
+            Assert.Contains("d.prosrc", sql, StringComparison.Ordinal);
+            await stream.WriteAsync(DetailResult(
+                ["501", "f_def", "f", "1", "x", "IN", "int4", null, "FUNCTION f_def(x INT DEFAULT 5) RETURN INT;"]), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var command = new KingbaseCommand("kb_schema.kb_pkg.f_def", connection);
+        KingbaseCommandBuilder.DeriveParameters(command);
+        var parameter = Assert.IsType<KingbaseParameter>(Assert.Single(command.Parameters.Cast<KingbaseParameter>()));
+        Assert.Equal("x", parameter.ParameterName);
+        Assert.Equal(ParameterDirection.Input, parameter.Direction);
+        Assert.Equal("int4", parameter.DataTypeName);
+        Assert.True(parameter.UseDefault);
         connection.Close(); await peer.WaitAsync(guard.Token);
     }
 

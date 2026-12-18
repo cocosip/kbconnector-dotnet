@@ -121,10 +121,13 @@ public sealed class RangeNetworkLiveTests
                 await using var reader = await command.ExecuteReaderAsync(token);
                 Assert.True(await reader.ReadAsync(token));
                 Assert.Equal(typeof(string), reader.GetFieldType(0));
-                Assert.Equal(typeof(string), reader.GetProviderSpecificFieldType(0));
+                Assert.Equal(typeof(KingbaseInet), reader.GetProviderSpecificFieldType(0));
+                Assert.Equal(typeof(KingbaseMacAddress), reader.GetProviderSpecificFieldType(3));
                 Assert.Equal("inet", reader.GetDataTypeName(0));
                 // The raw inet output omits an all-bits prefix; only the explicit text cast adds '/32'.
                 Assert.Equal("192.168.1.5", reader.GetString(0));
+                Assert.Equal("192.168.1.5", Assert.IsType<KingbaseInet>(reader.GetProviderSpecificValue(0)).Text);
+                Assert.Equal("192.168.1.5", reader.GetFieldValue<KingbaseInet>(0).Text);
                 Assert.Equal("192.168.1.5/24", reader.GetString(1));
                 Assert.Equal("cidr", reader.GetDataTypeName(2));
                 Assert.Equal("192.168.1.0/24", reader.GetString(2));
