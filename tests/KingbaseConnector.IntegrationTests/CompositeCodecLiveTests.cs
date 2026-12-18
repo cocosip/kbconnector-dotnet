@@ -78,44 +78,52 @@ public sealed class CompositeCodecLiveTests
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task NestedCompositeAndNullArrayElementsDecode(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
     {
         var schema = "kb_composite_nested_" + mode.ToString().ToLowerInvariant();
+        var includeArray = mode != KingbaseCompatibilityMode.SqlServer;
         await using (var setup = new KingbaseConnection(settings.ConnectionString))
         {
             await setup.OpenAsync(token);
             await Scalar(setup, "DROP SCHEMA IF EXISTS " + schema + " CASCADE", token);
             await Scalar(setup, "CREATE SCHEMA " + schema, token);
             await Scalar(setup, "CREATE TYPE " + schema + ".pair AS (a integer, b varchar(20))", token);
-            await Scalar(setup, "CREATE TYPE " + schema + ".outer_t AS (p " + schema + ".pair, xs " + schema + ".pair[])", token);
+            await Scalar(setup, "CREATE TYPE " + schema + ".outer_t AS (p " + schema + ".pair" +
+                (includeArray ? ", xs " + schema + ".pair[]" : "") + ")", token);
         }
         try
         {
             await using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
             using var command = new KingbaseCommand(
-                "SELECT ROW(ROW(1,'a')::" + schema + ".pair, ARRAY[ROW(2,'b')::" + schema + ".pair, NULL]::" + schema + ".pair[])::" + schema + ".outer_t AS value",
+                includeArray
+                    ? "SELECT ROW(ROW(1,'a')::" + schema + ".pair, ARRAY[ROW(2,'b')::" + schema + ".pair, NULL]::" + schema + ".pair[])::" + schema + ".outer_t AS value"
+                    : "SELECT ROW(ROW(1,'a')::" + schema + ".pair)::" + schema + ".outer_t AS value",
                 connection);
             using var reader = await command.ExecuteReaderAsync(token);
             Assert.True(await reader.ReadAsync(token));
             var value = reader.GetFieldValue<KingbaseComposite>(0);
-            Assert.Equal(2, value.FieldCount);
+            Assert.Equal(includeArray ? 2 : 1, value.FieldCount);
             var nested = value.GetFieldValue<KingbaseComposite>("p");
             Assert.Equal(1, nested.GetFieldValue<int>(0));
             Assert.Equal("a", nested.GetFieldValue<string>(1));
-            var array = value.GetFieldValue<KingbaseComposite[]>("xs");
-            Assert.Equal(2, array.Length);
-            Assert.Equal(2, array[0].GetFieldValue<int>(0));
-            Assert.Null(array[1]);
-            await reader.DisposeAsync();
-            using var bind = new KingbaseCommand("SELECT @p AS value", connection);
-            bind.Parameters.Add(new KingbaseParameter("p", array) { DataTypeName = schema + ".pair[]" });
-            using var boundReader = await bind.ExecuteReaderAsync(token);
-            Assert.True(await boundReader.ReadAsync(token));
-            var roundTrip = boundReader.GetFieldValue<KingbaseComposite[]>(0);
-            Assert.Equal(2, roundTrip.Length);
-            Assert.Equal(2, roundTrip[0].GetFieldValue<int>(0));
-            Assert.Null(roundTrip[1]);
+            if (includeArray)
+            {
+                var array = value.GetFieldValue<KingbaseComposite[]>("xs");
+                Assert.Equal(2, array.Length);
+                Assert.Equal(2, array[0].GetFieldValue<int>(0));
+                Assert.Null(array[1]);
+                await reader.DisposeAsync();
+                using var bind = new KingbaseCommand("SELECT @p AS value", connection);
+                bind.Parameters.Add(new KingbaseParameter("p", array) { DataTypeName = schema + ".pair[]" });
+                using var boundReader = await bind.ExecuteReaderAsync(token);
+                Assert.True(await boundReader.ReadAsync(token));
+                var roundTrip = boundReader.GetFieldValue<KingbaseComposite[]>(0);
+                Assert.Equal(2, roundTrip.Length);
+                Assert.Equal(2, roundTrip[0].GetFieldValue<int>(0));
+                Assert.Null(roundTrip[1]);
+            }
         }
         finally
         {
