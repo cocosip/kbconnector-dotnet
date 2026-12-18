@@ -1,4 +1,5 @@
 using KingbaseConnector;
+using System.Text;
 
 namespace KingbaseConnector.IntegrationTests;
 
@@ -204,6 +205,65 @@ public sealed class ComplexBinaryCopyLiveTests
         Assert.Equal(3u, row[2]);
         Assert.Equal(4u, row[3]);
         Assert.Null(await output.ReadRowAsync(token));
+    });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task FieldLevelBinaryCopyStreamsRows(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        await Execute(connection, "CREATE TEMPORARY TABLE kb_field_copy (b pg_catalog.bytea, t pg_catalog.text, n int4)", token);
+        var data = Enumerable.Range(0, 70000).Select(i => (byte)(i % 251)).ToArray();
+        using (var input = await connection.BeginBinaryImportByTypeNameAsync(
+            "COPY kb_field_copy FROM STDIN (FORMAT BINARY)", ["pg_catalog.bytea", "pg_catalog.text", "int4"], token))
+        {
+            await input.BeginRowAsync(token);
+            await input.WriteFieldAsync(new MemoryStream(data, writable: false), data.Length, token);
+            await input.WriteFieldAsync("hello", token);
+            await input.WriteFieldAsync(7, token);
+            await input.EndRowAsync(token);
+            await input.BeginRowAsync(token);
+            await input.WriteFieldAsync(null, token);
+            await input.WriteFieldAsync("next", token);
+            await input.WriteFieldAsync(8, token);
+            await input.EndRowAsync(token);
+            Assert.Equal(2UL, await input.CompleteAsync(token));
+        }
+        using var output = await connection.BeginBinaryExportByTypeNameAsync(
+            "COPY kb_field_copy TO STDOUT (FORMAT BINARY)", ["pg_catalog.bytea", "pg_catalog.text", "int4"], token);
+        Assert.Equal(3, output.ColumnCount);
+        var rows = new List<byte[]?[]>();
+        while (true)
+        {
+            var row = new byte[]?[output.ColumnCount];
+            var ended = false;
+            for (var i = 0; i < output.ColumnCount; i++)
+            {
+                var field = await output.ReadFieldAsync(token);
+                if (field is null)
+                {
+                    if (output.EndOfCopy) { ended = true; break; }
+                    continue;
+                }
+                using var buffer = new MemoryStream();
+                await field.CopyToAsync(buffer, token);
+                row[i] = buffer.ToArray();
+            }
+            if (ended) break;
+            rows.Add(row);
+        }
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(data, rows[0][0]);
+        Assert.Equal("hello", Encoding.UTF8.GetString(rows[0][1]!));
+        Assert.Equal(new byte[] { 0, 0, 0, 7 }, rows[0][2]);
+        Assert.Null(rows[1][0]);
+        Assert.Equal("next", Encoding.UTF8.GetString(rows[1][1]!));
+        Assert.Equal(new byte[] { 0, 0, 0, 8 }, rows[1][2]);
+        Assert.Equal(2UL, output.RowsCopied);
     });
 
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)

@@ -7,9 +7,13 @@ internal sealed class PgBinaryCopyRows
     readonly string[]? _codecs;
     readonly PgTypeCatalog? _catalog;
     readonly uint[]? _oids;
-    int ColumnCount => _codecs?.Length ?? _oids!.Length;
+    internal int ColumnCount => _codecs?.Length ?? _oids!.Length;
+    internal bool EndOfCopy => _ended;
     int _busy;
     bool _disposed, _trailer, _ended;
+    bool _rowOpen, _fieldOpen;
+    int _rowFieldCount, _rowFieldIndex, _rowBudget;
+    KingbaseBinaryField? _currentField;
     ulong _rows;
     internal ulong? RowsCopied => _copy.RowsCopied;
     internal PgBinaryCopyRows(KingbaseCopyStream copy, string[] codecs)
@@ -53,6 +57,7 @@ internal sealed class PgBinaryCopyRows
         {
             if (values is null) throw new ArgumentNullException(nameof(values));
             if (values.Length != ColumnCount) throw new ArgumentException("Binary COPY row has the wrong column count.", nameof(values));
+            if (_rowOpen || _fieldOpen) throw new InvalidOperationException("A binary COPY row is already open.");
             if (_rows == ulong.MaxValue) throw Invalid();
             var budget = PgBinaryCopyCodec.MaxRowBytes;
             for (var i = 0; i < values.Length; i++)
@@ -82,6 +87,7 @@ internal sealed class PgBinaryCopyRows
         try
         {
             if (_ended) return null;
+            if (_rowOpen || _fieldOpen) throw new InvalidOperationException("A field-level binary COPY row is in progress.");
             var count = new byte[2]; await ReadExactlyAsync(count, token).ConfigureAwait(false);
             if (count[0] == 255 && count[1] == 255)
             {
@@ -114,6 +120,139 @@ internal sealed class PgBinaryCopyRows
             Volatile.Write(ref _busy, 0);
         }
     }
+    internal async Task BeginRowAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested(); Enter();
+        var dispatch = false;
+        try
+        {
+            if (_ended) throw new InvalidOperationException("The binary COPY export has ended.");
+            if (_rowOpen) throw new InvalidOperationException("A binary COPY row is already open.");
+            if (_rows == ulong.MaxValue) throw Invalid();
+            token.ThrowIfCancellationRequested(); dispatch = true;
+            await _copy.WriteAsync(new byte[] { (byte)(ColumnCount >> 8), (byte)ColumnCount }, 0, 2, token).ConfigureAwait(false);
+            _rowOpen = true; _rowFieldCount = ColumnCount; _rowFieldIndex = 0; _rowBudget = PgBinaryCopyCodec.MaxRowBytes;
+        }
+        catch { if (dispatch) { _copy.Abort(); await CleanupAsync().ConfigureAwait(false); } throw; }
+        finally { Volatile.Write(ref _busy, 0); }
+    }
+    internal async Task WriteFieldAsync(object? value, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested(); Enter();
+        byte[]? bytes = null; var dispatch = false;
+        try
+        {
+            if (!_rowOpen || _rowFieldIndex >= _rowFieldCount)
+                throw new InvalidOperationException("No binary COPY row field is open.");
+            bytes = _catalog is null
+                ? PgBinaryCopyCodec.Encode(_codecs![_rowFieldIndex], value, _rowBudget)
+                : PgBinaryCopyTypeCodec.Encode(_catalog, _oids![_rowFieldIndex], value, _rowBudget);
+            token.ThrowIfCancellationRequested(); dispatch = true;
+            var length = new byte[4]; PgBinary.WriteInt32(length, 0, bytes?.Length ?? -1);
+            await _copy.WriteAsync(length, 0, 4, token).ConfigureAwait(false);
+            if (bytes is not null && bytes.Length != 0) await _copy.WriteAsync(bytes, 0, bytes.Length, token).ConfigureAwait(false);
+            _rowBudget -= bytes?.Length ?? 0; _rowFieldIndex++;
+        }
+        catch { if (dispatch) { _copy.Abort(); await CleanupAsync().ConfigureAwait(false); } throw; }
+        finally { if (bytes is not null) Array.Clear(bytes, 0, bytes.Length); Volatile.Write(ref _busy, 0); }
+    }
+    internal async Task WriteFieldStreamAsync(Stream source, long length, CancellationToken token)
+    {
+        if (source is null) throw new ArgumentNullException(nameof(source));
+        token.ThrowIfCancellationRequested(); Enter();
+        var dispatch = false;
+        try
+        {
+            if (!_rowOpen || _rowFieldIndex >= _rowFieldCount)
+                throw new InvalidOperationException("No binary COPY row field is open.");
+            if (length < 0 || length > _rowBudget || length > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(length));
+            token.ThrowIfCancellationRequested(); dispatch = true;
+            var size = new byte[4]; PgBinary.WriteInt32(size, 0, (int)length);
+            await _copy.WriteAsync(size, 0, 4, token).ConfigureAwait(false);
+            var buffer = new byte[32 * 1024]; var remaining = length;
+            try
+            {
+                while (remaining != 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var read = await source.ReadAsync(buffer, 0, (int)Math.Min(buffer.Length, remaining), token).ConfigureAwait(false);
+                    if (read == 0) throw new EndOfStreamException("The streaming binary COPY field ended before its declared length.");
+                    await _copy.WriteAsync(buffer, 0, read, token).ConfigureAwait(false);
+                    remaining -= read;
+                }
+            }
+            finally { Array.Clear(buffer, 0, buffer.Length); }
+            _rowBudget -= (int)length; _rowFieldIndex++;
+        }
+        catch { if (dispatch) { _copy.Abort(); await CleanupAsync().ConfigureAwait(false); } throw; }
+        finally { Volatile.Write(ref _busy, 0); }
+    }
+    internal async Task EndRowAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested(); Enter();
+        try
+        {
+            if (!_rowOpen || _rowFieldIndex != _rowFieldCount)
+                throw new InvalidOperationException("The binary COPY row is incomplete.");
+            _rowOpen = false; _rows++;
+        }
+        finally { Volatile.Write(ref _busy, 0); }
+    }
+    internal async Task<KingbaseBinaryField?> ReadFieldAsync(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested(); Enter();
+        try
+        {
+            if (_ended) return null;
+            if (_fieldOpen) throw new InvalidOperationException("The current binary COPY field is not fully consumed.");
+            if (_rowOpen && _rowFieldIndex == _rowFieldCount) { _rowOpen = false; _rows++; }
+            if (!_rowOpen)
+            {
+                var count = new byte[2]; await ReadExactlyAsync(count, token).ConfigureAwait(false);
+                if (count[0] == 255 && count[1] == 255)
+                {
+                    _trailer = true;
+                    if (await _copy.ReadAsync(new byte[1], 0, 1, token).ConfigureAwait(false) != 0) throw Invalid();
+                    _ended = true; return null;
+                }
+                if (((count[0] << 8) | count[1]) != ColumnCount || _rows == ulong.MaxValue) throw Invalid();
+                _rowOpen = true; _rowFieldCount = ColumnCount; _rowFieldIndex = 0;
+            }
+            var length = new byte[4]; await ReadExactlyAsync(length, token).ConfigureAwait(false);
+            var size = PgBinary.ReadInt32(length, 0);
+            if (size == -1) { _rowFieldIndex++; return null; }
+            if (size < 0 || size > PgBinaryCopyCodec.MaxRowBytes) throw Invalid();
+            var field = new KingbaseBinaryField(this, size);
+            if (size == 0) { _rowFieldIndex++; return field; }
+            _fieldOpen = true; _currentField = field;
+            return field;
+        }
+        catch { if (RowsCopied.HasValue) _ended = true; await CleanupAsync().ConfigureAwait(false); throw; }
+        finally { Volatile.Write(ref _busy, 0); }
+    }
+    internal async Task<int> ReadFieldChunkAsync(KingbaseBinaryField field, byte[] buffer, int offset, int count, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (buffer is null) throw new ArgumentNullException(nameof(buffer));
+        if (offset < 0 || count < 0 || offset > buffer.Length - count) throw new ArgumentOutOfRangeException(nameof(count));
+        Enter();
+        try
+        {
+            if (!ReferenceEquals(field, _currentField))
+            {
+                if (field._remaining == 0) return 0;
+                throw new InvalidOperationException("The binary COPY field is no longer active.");
+            }
+            if (count == 0) return 0;
+            var received = await _copy.ReadAsync(buffer, offset, Math.Min(count, field._remaining), token).ConfigureAwait(false);
+            if (received == 0) throw Invalid();
+            field._remaining -= received;
+            if (field._remaining == 0) { _fieldOpen = false; _currentField = null; _rowFieldIndex++; }
+            return received;
+        }
+        catch { if (RowsCopied.HasValue) _ended = true; await CleanupAsync().ConfigureAwait(false); throw; }
+        finally { Volatile.Write(ref _busy, 0); }
+    }
     internal async Task<ulong> CompleteAsync(CancellationToken token)
     {
         token.ThrowIfCancellationRequested(); _copy.RejectCallbackReentry();
@@ -121,6 +260,7 @@ internal sealed class PgBinaryCopyRows
         Enter();
         try
         {
+            if (_rowOpen || _fieldOpen) throw new InvalidOperationException("A binary COPY row is still open.");
             await _copy.WriteAsync(new byte[] { 255,255 }, 0, 2, token).ConfigureAwait(false);
             return await _copy.CompleteAsync(token).ConfigureAwait(false);
         }
