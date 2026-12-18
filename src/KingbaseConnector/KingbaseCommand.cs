@@ -409,7 +409,7 @@ public sealed partial class KingbaseCommand : DbCommand
             CheckMode();
             var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
                 _type == CommandType.StoredProcedure ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null,
-                _type == CommandType.StoredProcedure, allowMultipleStatements: _type == CommandType.Text);
+                _type == CommandType.StoredProcedure, allowMultipleStatements: _type == CommandType.Text, mappings: _connection?.TypeMappings);
             var multiStatement = bindings.IsMultiStatement;
             largeObjectControl |= bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
             List<PgParameterBindings>? multiSteps = null;
@@ -419,7 +419,7 @@ public sealed partial class KingbaseCommand : DbCommand
                 foreach (var statement in bindings.Statements)
                 {
                     var step = PgParameterBindings.Create(statement, _parameters, session.Catalog, session.Identity.EffectiveMode,
-                        conforming, allowUnusedParameters: true);
+                        conforming, allowUnusedParameters: true, mappings: _connection?.TypeMappings);
                     if (step.IsMultiStatement) throw new NotSupportedException("Nested multiple statements are unsupported.");
                     multiSteps.Add(step);
                 }
@@ -582,7 +582,7 @@ public sealed partial class KingbaseCommand : DbCommand
             if (_transactionOperation is not KingbaseTransactionOperation.None and not KingbaseTransactionOperation.Begin)
             {
                 connection.ThrowCallbackFailure(session, generation);
-                return new KingbaseDataReader(results, session.Catalog);
+                return new KingbaseDataReader(results, session.Catalog, mappings: _connection?.TypeMappings);
             }
             if (_transactionOperation == KingbaseTransactionOperation.None) CheckCancellation();
             ValidateResultSchema?.Invoke(results, session.Catalog);
@@ -598,11 +598,12 @@ public sealed partial class KingbaseCommand : DbCommand
             var capturedSession = session;
             if (scalar && connection.HasCallbackFailure(session, generation))
             {
-                using var validation = new KingbaseDataReader(results, session.Catalog);
+                using var validation = new KingbaseDataReader(results, session.Catalog, mappings: _connection?.TypeMappings);
                 _ = Scalar(validation);
             }
             reader = new KingbaseDataReader(results, session.Catalog, behavior,
-                r => connection.ReleaseReader(r, capturedSession, generation, (behavior & CommandBehavior.CloseConnection) != 0));
+                r => connection.ReleaseReader(r, capturedSession, generation, (behavior & CommandBehavior.CloseConnection) != 0),
+                _connection?.TypeMappings);
             connection.ThrowCallbackFailure(session, generation);
             connection.PublishReader(this, session, generation, reader);
             return reader;

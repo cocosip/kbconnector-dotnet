@@ -60,6 +60,10 @@ internal sealed partial class PgQuerySession
         bool _prefetched;
         byte[]? _decodedField;
         int _decodedOffset;
+        PgBinaryResultCodecs.BinaryStreamKind _streamKind;
+        byte _hexPrefix0, _hexPrefix1;
+        int _rawRemaining, _hexNibble, _hexPrefixRemaining, _streamRawPos, _streamRawCount;
+        byte[]? _streamRaw;
         internal PgTextResult Header { get; private set; } = new(Array.Empty<PgColumnDescription>(), Array.Empty<IReadOnlyList<string?>>(), null);
         internal bool IsSynchronized { get; private set; }
         internal long RowSequence { get; private set; }
@@ -137,6 +141,30 @@ internal sealed partial class PgQuerySession
                         Array.Copy(_decodedField, _decodedOffset, buffer, offset, copied);
                         _decodedOffset += copied; _fieldRemaining -= copied; return copied;
                     }
+                    if (_streamKind == PgBinaryResultCodecs.BinaryStreamKind.Hex)
+                    {
+                        var written = 0;
+                        while (written < count && _fieldRemaining > 0)
+                        {
+                            if (_hexPrefixRemaining > 0)
+                            {
+                                buffer[offset + written++] = _hexPrefixRemaining == 2 ? _hexPrefix0 : _hexPrefix1;
+                                _hexPrefixRemaining--; _fieldRemaining--; continue;
+                            }
+                            if (_hexNibble == 0)
+                            {
+                                if (_streamRawPos == _streamRawCount) await RefillStreamRawAsync(token).ConfigureAwait(false);
+                                buffer[offset + written++] = HexDigit(_streamRaw![_streamRawPos] >> 4);
+                                _hexNibble = 1; _fieldRemaining--;
+                            }
+                            else
+                            {
+                                buffer[offset + written++] = HexDigit(_streamRaw![_streamRawPos++] & 0x0F);
+                                _hexNibble = 0; _fieldRemaining--;
+                            }
+                        }
+                        return written;
+                    }
                     var received = await owner._wire.ReadRowPayloadAsync(buffer, offset, Math.Min(count, _fieldRemaining), token).ConfigureAwait(false);
                     if (received == 0) throw InvalidExchange(); _fieldRemaining -= received; return received;
                 }).ConfigureAwait(false);
@@ -165,7 +193,7 @@ internal sealed partial class PgQuerySession
                     await ExactPayloadAsync(2, token).ConfigureAwait(false);
                     if (ReadUInt16(_small, 0) != Header.Columns.Count || owner._wire.RowPayloadRemaining < 4 * Header.Columns.Count ||
                         (Header.Columns.Count == 0 && owner._wire.RowPayloadRemaining != 0)) throw InvalidExchange();
-                    _row = true; _ordinal = -1; _fieldLength = _fieldRemaining = 0; _decodedField = null; _decodedOffset = 0; RowSequence = checked(RowSequence + 1);
+                    _row = true; _ordinal = -1; _fieldLength = _fieldRemaining = 0; _decodedField = null; _decodedOffset = 0; ResetStream(); RowSequence = checked(RowSequence + 1);
                     Snapshot(); validate?.Invoke(); owner.ThrowIfDisposed(); return true;
                 }
                 CountControl(message); if (Control(message)) continue;
@@ -211,7 +239,7 @@ internal sealed partial class PgQuerySession
                 if (length < -1 || Math.Max(0, length) > owner._wire.RowPayloadRemaining - futureHeaders ||
                     (futureHeaders == 0 && Math.Max(0, length) != owner._wire.RowPayloadRemaining)) throw InvalidExchange();
                 _ordinal++;
-                _decodedField = null; _decodedOffset = 0;
+                _decodedField = null; _decodedOffset = 0; ResetStream();
                 var column = Header.Columns[_ordinal];
                 if (column.Format == 0)
                 {
@@ -220,6 +248,27 @@ internal sealed partial class PgQuerySession
                 else if (column.Format == 1)
                 {
                     if (length < 0) { _fieldLength = -1; _fieldRemaining = 0; continue; }
+                    var stream = PgBinaryResultCodecs.StreamKind(_catalog ?? throw InvalidExchange(), column.TypeOid);
+                    if (stream.Kind == PgBinaryResultCodecs.BinaryStreamKind.Utf8)
+                    {
+                        _fieldLength = length; _fieldRemaining = length; continue;
+                    }
+                    if (stream.Kind == PgBinaryResultCodecs.BinaryStreamKind.Jsonb)
+                    {
+                        if (length < 1) throw InvalidExchange();
+                        var prefix = new byte[1];
+                        if (await owner._wire.ReadRowPayloadAsync(prefix, 0, 1, token).ConfigureAwait(false) != 1 || prefix[0] != 1)
+                            throw InvalidExchange();
+                        _fieldLength = length - 1; _fieldRemaining = length - 1; continue;
+                    }
+                    if (stream.Kind == PgBinaryResultCodecs.BinaryStreamKind.Hex)
+                    {
+                        _streamKind = stream.Kind; _hexPrefix0 = stream.Prefix0; _hexPrefix1 = stream.Prefix1;
+                        _hexPrefixRemaining = 2; _rawRemaining = length; _hexNibble = 0;
+                        _streamRawPos = _streamRawCount = 0;
+                        _fieldLength = checked(2 + 2 * length); _fieldRemaining = _fieldLength;
+                        continue;
+                    }
                     var raw = new byte[length];
                     var position = 0;
                     while (position < raw.Length)
@@ -244,6 +293,17 @@ internal sealed partial class PgQuerySession
             {
                 _decodedField = null; _decodedOffset = 0; _fieldRemaining = 0; return;
             }
+            if (_streamKind == PgBinaryResultCodecs.BinaryStreamKind.Hex)
+            {
+                _streamRawPos = _streamRawCount = 0;
+                while (_rawRemaining != 0)
+                {
+                    var count = await owner._wire.ReadRowPayloadAsync(_discard, 0, Math.Min(_discard.Length, _rawRemaining), token).ConfigureAwait(false);
+                    if (count == 0) throw InvalidExchange();
+                    _rawRemaining -= count;
+                }
+                _fieldRemaining = 0; ResetStream(); return;
+            }
             while (_fieldRemaining != 0)
             {
                 var count = await owner._wire.ReadRowPayloadAsync(_discard, 0, Math.Min(_discard.Length, _fieldRemaining), token).ConfigureAwait(false);
@@ -259,6 +319,21 @@ internal sealed partial class PgQuerySession
                 var received = await owner._wire.ReadRowPayloadAsync(_small, position, count - position, token).ConfigureAwait(false);
                 if (received == 0) throw InvalidExchange(); position += received;
             }
+        }
+        async Task RefillStreamRawAsync(CancellationToken token)
+        {
+            if (_rawRemaining == 0) throw InvalidExchange();
+            _streamRaw ??= new byte[4096];
+            var size = Math.Min(_streamRaw.Length, _rawRemaining);
+            var received = await owner._wire.ReadRowPayloadAsync(_streamRaw, 0, size, token).ConfigureAwait(false);
+            if (received == 0) throw InvalidExchange();
+            _streamRawPos = 0; _streamRawCount = received; _rawRemaining -= received;
+        }
+        static byte HexDigit(int value) => (byte)(value < 10 ? '0' + value : 'a' + value - 10);
+        void ResetStream()
+        {
+            _streamKind = PgBinaryResultCodecs.BinaryStreamKind.None;
+            _rawRemaining = _hexNibble = _hexPrefixRemaining = _streamRawPos = _streamRawCount = 0;
         }
         async Task ReadToReadyAsync(CancellationToken token)
         {

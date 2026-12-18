@@ -15,6 +15,7 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     IReadOnlyList<PgTextResult>? _results;
     readonly PgTypeCatalog _catalog;
     readonly PgTextCodecs _codecs;
+    readonly KingbaseTypeMappingRegistry? _mappings;
     readonly int _recordsAffected;
     readonly bool _singleRow;
     readonly bool _singleResult;
@@ -24,15 +25,18 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     Dictionary<int, object>? _partialValues;
     readonly KingbaseReaderExecution? _streaming;
 
-    internal KingbaseDataReader(KingbaseReaderExecution execution, PgTypeCatalog catalog, CommandBehavior behavior, Action<KingbaseDataReader> onClose)
-        : this(new[] { execution.Header! }, catalog, behavior, onClose) => _streaming = execution;
+    internal KingbaseDataReader(KingbaseReaderExecution execution, PgTypeCatalog catalog, CommandBehavior behavior, Action<KingbaseDataReader> onClose,
+        KingbaseTypeMappingRegistry? mappings = null)
+        : this(new[] { execution.Header! }, catalog, behavior, onClose, mappings) => _streaming = execution;
 
     internal KingbaseDataReader(IReadOnlyList<PgTextResult> results, PgTypeCatalog catalog,
-        CommandBehavior behavior = CommandBehavior.Default, Action<KingbaseDataReader>? onClose = null)
+        CommandBehavior behavior = CommandBehavior.Default, Action<KingbaseDataReader>? onClose = null,
+        KingbaseTypeMappingRegistry? mappings = null)
     {
         if (results is null) throw new ArgumentNullException(nameof(results));
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _codecs = new PgTextCodecs(catalog);
+        _mappings = mappings;
         _singleRow = (behavior & CommandBehavior.SingleRow) != 0;
         _singleResult = (behavior & (CommandBehavior.SingleRow | CommandBehavior.SingleResult)) != 0;
         _onClose = onClose;
@@ -121,7 +125,19 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     public override Type GetFieldType(int ordinal) => _codecs.GetFieldType(Column(ordinal).TypeOid);
     public override Type GetProviderSpecificFieldType(int ordinal) => _codecs.GetProviderSpecificFieldType(Column(ordinal).TypeOid);
     public override object GetValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, false, CancellationToken.None).GetAwaiter().GetResult()
-        : _codecs.Decode(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
+        : DecodeBufferedValue(ordinal);
+    object DecodeBufferedValue(int ordinal)
+    {
+        var column = Column(ordinal);
+        var type = _catalog.ByOid[column.TypeOid];
+        var value = DecodeBufferedDefaultValue(ordinal);
+        return _mappings?.MapFromProvider(type, value) ?? value;
+    }
+    object DecodeBufferedDefaultValue(int ordinal)
+    {
+        var column = Column(ordinal);
+        return _codecs.Decode(column.TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
+    }
     public override object GetProviderSpecificValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, true, CancellationToken.None).GetAwaiter().GetResult()
         : _codecs.DecodeProviderSpecific(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
     Task<object> StreamingValueAsync(int ordinal, bool provider, CancellationToken token) { Column(ordinal); return _streaming!.ValueAsync(ordinal, _codecs, provider, token); }
@@ -129,7 +145,10 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     {
         var type = _catalog.ByOid[Column(ordinal).TypeOid];
         if (_streaming is not null) return _streaming.TypedValueAsync<T>(ordinal, _codecs, type, CancellationToken.None).GetAwaiter().GetResult();
-        return ConvertFieldValue<T>(type, provider => provider ? GetProviderSpecificValue(ordinal) : GetValue(ordinal), _codecs.ResolveName(type.Oid));
+        if (_mappings is not null && _mappings.TryGetByServerType(type, out var mapping) &&
+            (typeof(T) == mapping.ClrType || typeof(T).IsAssignableFrom(mapping.ClrType)))
+            return (T)_mappings.MapFromProvider(type, GetProviderSpecificValue(ordinal))!;
+        return ConvertFieldValue<T>(type, provider => provider ? GetProviderSpecificValue(ordinal) : DecodeBufferedDefaultValue(ordinal), _codecs.ResolveName(type.Oid));
     }
     internal static T ConvertFieldValue<T>(PgTypeDescription type, Func<bool, object> value, string? resolvedCodec = null)
     {

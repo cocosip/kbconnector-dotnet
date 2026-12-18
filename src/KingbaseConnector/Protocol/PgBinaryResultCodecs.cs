@@ -7,6 +7,7 @@ namespace KingbaseConnector.Protocol;
 // Unsupported column types are left on the text result format; no unknown binary layout is guessed.
 internal static class PgBinaryResultCodecs
 {
+    internal enum BinaryStreamKind { None, Utf8, Jsonb, Hex }
     const int MaxDepth = 32;
     const int MaxArrayElements = 1024 * 1024;
     const uint UnknownOid = 705;
@@ -16,6 +17,7 @@ internal static class PgBinaryResultCodecs
         "bytea", "uuid", "numeric", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
         "json", "jsonb", "bit", "varbit", "xml", "money", "binary", "varbinary", "sqlserver_money",
         "sqlserver_bit", "int16", "sbyte", "byte", "uint4", "uint8", "inet", "cidr", "macaddr", "macaddr8",
+        "xid8", "jsonpath", "pg_lsn", "point", "line", "lseg", "box", "circle", "path", "polygon", "tsvector", "tsquery",
         "oracle_date", "sqlserver_date", "sqlserver_datetime", "sqlserver_datetime2", "sqlserver_smalldatetime",
         "sqlserver_time", "mysql_date", "mysql_datetime", "mysql_time", "mysql_timestamp", "mysql_year"
     };
@@ -28,6 +30,23 @@ internal static class PgBinaryResultCodecs
 
     internal static bool Supports(PgTypeCatalog catalog, uint oid, string? dateStyle = null, string? intervalStyle = null) =>
         SupportsCore(catalog, oid, 0, dateStyle, intervalStyle);
+
+    internal static (BinaryStreamKind Kind, byte Prefix0, byte Prefix1) StreamKind(PgTypeCatalog catalog, uint oid)
+    {
+        if (!catalog.ByOid.TryGetValue(oid, out var type)) return (BinaryStreamKind.None, 0, 0);
+        if (type.Kind == 'd') return StreamKind(catalog, type.BaseTypeOid);
+        if (type.Kind is 'e' or 's') return (BinaryStreamKind.Utf8, 0, 0);
+        if (type.Kind is 'c' or 'r' || type.Category == 'A') return (BinaryStreamKind.None, 0, 0);
+        var codec = ScalarCodec(catalog, type);
+        return codec switch
+        {
+            "text" or "varchar" or "bpchar" or "json" or "jsonpath" or "xml" or "name" or "char" => (BinaryStreamKind.Utf8, 0, 0),
+            "jsonb" or "jsonpath" => (BinaryStreamKind.Jsonb, 0, 0),
+            "bytea" => (BinaryStreamKind.Hex, (byte)'\\', (byte)'x'),
+            "binary" or "varbinary" => (BinaryStreamKind.Hex, (byte)'0', (byte)'x'),
+            _ => (BinaryStreamKind.None, 0, 0)
+        };
+    }
 
     static bool SupportsCore(PgTypeCatalog catalog, uint oid, int depth, string? dateStyle, string? intervalStyle)
     {
@@ -91,7 +110,7 @@ internal static class PgBinaryResultCodecs
         string? text;
         try { text = new PgTextCodecs(catalog).Encode(oid, value); }
         catch (Exception error) when (error is FormatException or OverflowException or ArgumentException or InvalidCastException or NotSupportedException)
-        { throw new IOException("Invalid binary PG result value."); }
+        { throw new IOException("Invalid binary PG result value: " + error.Message); }
         return text ?? throw new IOException("Invalid binary PG result value.");
     }
 

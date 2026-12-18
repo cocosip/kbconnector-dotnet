@@ -140,7 +140,7 @@ public sealed class RecordCodecTests
         finally { collection.Clear(); }
     }
 
-    static async Task<PgTypeCatalog> CompositeCatalog()
+    internal static async Task<PgTypeCatalog> CompositeCatalog()
     {
         var types = new[]
         {

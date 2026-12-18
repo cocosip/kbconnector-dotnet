@@ -139,22 +139,46 @@ internal sealed class PgBinaryCopyRows
     internal async Task WriteFieldAsync(object? value, CancellationToken token)
     {
         token.ThrowIfCancellationRequested(); Enter();
-        byte[]? bytes = null; var dispatch = false;
+        byte[]? bytes = null; FileStream? temp = null; var dispatch = false;
         try
         {
             if (!_rowOpen || _rowFieldIndex >= _rowFieldCount)
                 throw new InvalidOperationException("No binary COPY row field is open.");
-            bytes = _catalog is null
-                ? PgBinaryCopyCodec.Encode(_codecs![_rowFieldIndex], value, _rowBudget)
-                : PgBinaryCopyTypeCodec.Encode(_catalog, _oids![_rowFieldIndex], value, _rowBudget);
+            if (value is null or DBNull)
+            {
+                token.ThrowIfCancellationRequested(); dispatch = true;
+                var nullLength = new byte[4]; PgBinary.WriteInt32(nullLength, 0, -1);
+                await _copy.WriteAsync(nullLength, 0, 4, token).ConfigureAwait(false);
+                _rowFieldIndex++; return;
+            }
+            if (_catalog is null)
+            {
+                bytes = PgBinaryCopyCodec.Encode(_codecs![_rowFieldIndex], value, _rowBudget);
+                token.ThrowIfCancellationRequested(); dispatch = true;
+                var length = new byte[4]; PgBinary.WriteInt32(length, 0, bytes?.Length ?? -1);
+                await _copy.WriteAsync(length, 0, 4, token).ConfigureAwait(false);
+                if (bytes is not null && bytes.Length != 0) await _copy.WriteAsync(bytes, 0, bytes.Length, token).ConfigureAwait(false);
+                _rowBudget -= bytes?.Length ?? 0; _rowFieldIndex++; return;
+            }
+            temp = PgBinaryCopyTypeCodec.CreateTemporaryFile();
+            var encoded = await PgBinaryCopyTypeCodec.WriteFieldAsync(temp, _catalog, _oids![_rowFieldIndex], value, _rowBudget, token).ConfigureAwait(false);
+            if (encoded > _rowBudget || encoded > int.MaxValue) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
             token.ThrowIfCancellationRequested(); dispatch = true;
-            var length = new byte[4]; PgBinary.WriteInt32(length, 0, bytes?.Length ?? -1);
-            await _copy.WriteAsync(length, 0, 4, token).ConfigureAwait(false);
-            if (bytes is not null && bytes.Length != 0) await _copy.WriteAsync(bytes, 0, bytes.Length, token).ConfigureAwait(false);
-            _rowBudget -= bytes?.Length ?? 0; _rowFieldIndex++;
+            var size = new byte[4]; PgBinary.WriteInt32(size, 0, (int)encoded);
+            await _copy.WriteAsync(size, 0, 4, token).ConfigureAwait(false);
+            temp.Position = 0;
+            var buffer = new byte[32 * 1024];
+            try
+            {
+                int read;
+                while ((read = await temp.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false)) != 0)
+                    await _copy.WriteAsync(buffer, 0, read, token).ConfigureAwait(false);
+            }
+            finally { Array.Clear(buffer, 0, buffer.Length); }
+            _rowBudget -= (int)encoded; _rowFieldIndex++;
         }
         catch { if (dispatch) { _copy.Abort(); await CleanupAsync().ConfigureAwait(false); } throw; }
-        finally { if (bytes is not null) Array.Clear(bytes, 0, bytes.Length); Volatile.Write(ref _busy, 0); }
+        finally { if (bytes is not null) Array.Clear(bytes, 0, bytes.Length); temp?.Dispose(); Volatile.Write(ref _busy, 0); }
     }
     internal async Task WriteFieldStreamAsync(Stream source, long length, CancellationToken token)
     {

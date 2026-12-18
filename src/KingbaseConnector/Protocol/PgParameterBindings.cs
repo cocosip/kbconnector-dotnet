@@ -29,12 +29,14 @@ internal sealed class PgParameterBindings
     internal static PgParameterBindings Create(string sql, KingbaseParameterCollection parameters,
         PgTypeCatalog catalog, KingbaseCompatibilityMode mode, bool? standardConformingStrings,
         IEnumerable<KingbaseParameter>? selected = null, bool allowInputOutput = false, bool allowMultipleStatements = false,
-        bool allowUnusedParameters = false)
+        bool allowUnusedParameters = false, KingbaseTypeMappingRegistry? mappings = null)
     {
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
         if (catalog is null) throw new ArgumentNullException(nameof(catalog));
         if (parameters.Count > 1024) throw InvalidBinding();
         var snapshot = (selected ?? parameters.Cast<KingbaseParameter>()).Select(p => p.Snapshot()).ToArray();
+        if (mappings is not null)
+            for (var i = 0; i < snapshot.Length; i++) snapshot[i] = mappings.TransformParameter(snapshot[i], catalog);
         var plan = PgParameterPlan.Create(sql, snapshot.Select(p => (string?)p.ParameterName).ToArray(), mode,
             standardConformingStrings, allowMultipleStatements: allowMultipleStatements, allowUnusedParameters: allowUnusedParameters);
         var codecs = new PgTextCodecs(catalog);

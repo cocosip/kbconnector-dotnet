@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Text;
 
 namespace KingbaseConnector.Protocol;
 
@@ -159,6 +160,20 @@ internal static class PgBinaryCopyCodec
         }
         if (PgBinaryCopyNetwork.Supports(name)) return PgBinaryCopyNetwork.Encode(name, value, budget);
         if (name == "xml") return PgBinaryCopyXml.Encode(value, budget);
+        if (name is "point" or "line" or "lseg" or "box" or "circle" or "path" or "polygon")
+            return EncodeGeometry(name, value);
+        if (name == "tsvector") return EncodeTsVector(value);
+        if (name == "tsquery") return EncodeTsQuery(value);
+        if (name == "pg_lsn")
+        {
+            if (value is not string lsn) throw new InvalidCastException("Binary COPY input requires a pg_lsn string.");
+            var parts = lsn.Split('/');
+            if (parts.Length != 2 || !uint.TryParse(parts[0], System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out var high) ||
+                !uint.TryParse(parts[1], System.Globalization.NumberStyles.AllowHexSpecifier, System.Globalization.CultureInfo.InvariantCulture, out var low))
+                throw new InvalidCastException("Binary COPY input requires a pg_lsn value in X/Y hexadecimal form.");
+            var lsnBytes = new byte[8]; PgBinary.WriteInt32(lsnBytes, 0, unchecked((int)high)); PgBinary.WriteInt32(lsnBytes, 4, unchecked((int)low));
+            return lsnBytes;
+        }
         if (name == "numeric") return PgBinaryCopyNumeric.Encode(value, budget);
         if (PgBinaryCopyTemporal.Supports(name)) return PgBinaryCopyTemporal.Encode(name, value, budget);
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Encode(value, budget);
@@ -166,15 +181,15 @@ internal static class PgBinaryCopyCodec
             "bool" when value is bool => 1, "int2" when value is short => 2,
             "int4" when value is int => 4, "int8" when value is long => 8, "oid" or "xid" or "cid" when value is uint => 4,
             "sbyte" when value is sbyte => 1, "byte" when value is byte => 1,
-            "uint4" when value is uint => 4, "uint8" when value is ulong => 8,
+            "uint4" when value is uint => 4, "uint8" or "xid8" when value is ulong => 8,
             "float4" when value is float => 4, "float8" when value is double => 8, "uuid" when value is Guid => 16,
             "bytea" or "binary" or "varbinary" when value is byte[] bytes => bytes.Length,
-            "text" or "varchar" or "bpchar" or "json" or "jsonb" when value is string text && text.IndexOf('\0') < 0 => checked(PgBinary.Utf8.GetByteCount(text) + (name == "jsonb" ? 1 : 0)),
+            "text" or "varchar" or "bpchar" or "json" or "jsonb" or "jsonpath" when value is string text && text.IndexOf('\0') < 0 => checked(PgBinary.Utf8.GetByteCount(text) + (name is "jsonb" or "jsonpath" ? 1 : 0)),
             _ => throw new InvalidCastException("Binary COPY input requires the exact supported CLR type and valid text.") };
         if (length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
         if (value is string s)
         {
-            var bytes = new byte[length]; var offset = name == "jsonb" ? 1 : 0;
+            var bytes = new byte[length]; var offset = name is "jsonb" or "jsonpath" ? 1 : 0;
             if (offset != 0) bytes[0] = 1;
             PgBinary.Utf8.GetBytes(s, 0, s.Length, bytes, offset); return bytes;
         }
@@ -212,6 +227,15 @@ internal static class PgBinaryCopyCodec
             if (bytes.Length != 1 || bytes[0] > 1) throw Invalid();
             return bytes[0] == 1;
         }
+        if (name == "pg_lsn")
+        {
+            if (bytes.Length != 8) throw Invalid();
+            return $"{unchecked((uint)PgBinary.ReadInt32(bytes, 0)):X}/{unchecked((uint)PgBinary.ReadInt32(bytes, 4)):X}";
+        }
+        if (name is "point" or "line" or "lseg" or "box" or "circle" or "path" or "polygon")
+            return DecodeGeometry(name, bytes);
+        if (name == "tsvector") return DecodeTsVector(bytes);
+        if (name == "tsquery") return DecodeTsQuery(bytes);
         if (name == "int16")
         {
             if (bytes.Length != 16) throw Invalid();
@@ -230,7 +254,7 @@ internal static class PgBinaryCopyCodec
         var size = name switch
         {
             "bool" or "sbyte" or "byte" => 1, "int2" => 2, "int4" or "oid" or "xid" or "cid" or "float4" or "uint4" => 4,
-            "int8" or "float8" or "uint8" => 8, "uuid" => 16, _ => -1
+            "int8" or "float8" or "uint8" or "xid8" => 8, "uuid" => 16, _ => -1
         };
         if (size != -1 && bytes.Length != size) throw Invalid();
         switch (name)
@@ -244,15 +268,15 @@ internal static class PgBinaryCopyCodec
             case "xid": case "cid": return (uint)PgBinary.ReadInt32(bytes, 0);
             case "int8": ulong number = 0; foreach (var b in bytes) number = (number << 8) | b; return (long)number;
             case "uint4": return (uint)PgBinary.ReadInt32(bytes, 0);
-            case "uint8": ulong wide = 0; foreach (var b in bytes) wide = (wide << 8) | b; return wide;
+            case "uint8": case "xid8": ulong wide = 0; foreach (var b in bytes) wide = (wide << 8) | b; return wide;
             case "float4": return BitConverter.ToSingle(Network((byte[])bytes.Clone()), 0);
             case "float8": return BitConverter.ToDouble(Network((byte[])bytes.Clone()), 0);
             case "uuid": var uuid = (byte[])bytes.Clone(); GuidOrder(uuid); return new Guid(uuid);
             case "bytea": return (byte[])bytes.Clone();
             case "binary": case "varbinary": return (byte[])bytes.Clone();
-            case "text": case "varchar": case "bpchar": case "json": case "jsonb": case "xml":
+            case "text": case "varchar": case "bpchar": case "json": case "jsonb": case "jsonpath": case "xml":
                 string text;
-                var offset = name == "jsonb" ? 1 : 0;
+                var offset = name is "jsonb" or "jsonpath" ? 1 : 0;
                 if (offset != 0 && (bytes.Length == 0 || bytes[0] != 1)) throw Invalid();
                 try { text = PgBinary.Utf8.GetString(bytes, offset, bytes.Length - offset); } catch (System.Text.DecoderFallbackException) { throw Invalid(); }
                 return text.IndexOf('\0') < 0 ? text : throw Invalid();
@@ -261,5 +285,348 @@ internal static class PgBinaryCopyCodec
     }
     static byte[] Network(byte[] bytes) { if (BitConverter.IsLittleEndian) Array.Reverse(bytes); return bytes; }
     static void GuidOrder(byte[] bytes) { Array.Reverse(bytes, 0, 4); Array.Reverse(bytes, 4, 2); Array.Reverse(bytes, 6, 2); }
+    static byte[] EncodeGeometry(string name, object value)
+    {
+        if (value is not string text) throw new InvalidCastException("Binary COPY geometry input requires its server text form.");
+        var numbers = GeometryNumbers(text);
+        if (name == "path")
+        {
+            if (numbers.Length % 2 != 0) throw new InvalidCastException("Invalid geometry path.");
+            var closed = text.TrimStart().StartsWith("(", StringComparison.Ordinal);
+            var bytes = new byte[5 + 8 * numbers.Length]; bytes[0] = closed ? (byte)1 : (byte)0;
+            PgBinary.WriteInt32(bytes, 1, numbers.Length / 2);
+            for (var i = 0; i < numbers.Length; i++) WriteGeometryDouble(bytes, 5 + 8 * i, numbers[i]);
+            return bytes;
+        }
+        if (name == "polygon")
+        {
+            if (numbers.Length % 2 != 0) throw new InvalidCastException("Invalid geometry polygon.");
+            var bytes = new byte[4 + 8 * numbers.Length]; PgBinary.WriteInt32(bytes, 0, numbers.Length / 2);
+            for (var i = 0; i < numbers.Length; i++) WriteGeometryDouble(bytes, 4 + 8 * i, numbers[i]);
+            return bytes;
+        }
+        var expected = name == "point" ? 2 : name is "line" or "circle" ? 3 : 4;
+        if (numbers.Length != expected) throw new InvalidCastException("Invalid geometry value.");
+        var fixedBytes = new byte[8 * expected];
+        for (var i = 0; i < numbers.Length; i++) WriteGeometryDouble(fixedBytes, 8 * i, numbers[i]);
+        return fixedBytes;
+    }
+    static string DecodeGeometry(string name, byte[] bytes)
+    {
+        static string Point(byte[] data, int offset) => "(" + GeometryDouble(data, offset).ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "," +
+            GeometryDouble(data, offset + 8).ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ")";
+        static void Length(byte[] data, int expected) { if (data.Length != expected) throw Invalid(); }
+        if (name == "point") { Length(bytes, 16); return Point(bytes, 0); }
+        if (name == "line")
+        {
+            Length(bytes, 24);
+            return "{" + string.Join(",", Enumerable.Range(0, 3).Select(i => GeometryDouble(bytes, 8 * i).ToString("R", System.Globalization.CultureInfo.InvariantCulture))) + "}";
+        }
+        if (name == "lseg") { Length(bytes, 32); return "[" + Point(bytes, 0) + "," + Point(bytes, 16) + "]"; }
+        if (name == "box") { Length(bytes, 32); return Point(bytes, 0) + "," + Point(bytes, 16); }
+        if (name == "circle") { Length(bytes, 24); return "<" + Point(bytes, 0) + "," + GeometryDouble(bytes, 16).ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ">"; }
+        if (name == "path")
+        {
+            if (bytes.Length < 5) throw Invalid();
+            var count = PgBinary.ReadInt32(bytes, 1); if (count < 0 || bytes.Length != 5 + 16 * count) throw Invalid();
+            var points = string.Join(",", Enumerable.Range(0, count).Select(i => Point(bytes, 5 + 16 * i)));
+            return bytes[0] == 0 ? "[" + points + "]" : "(" + points + ")";
+        }
+        if (name == "polygon")
+        {
+            if (bytes.Length < 4) throw Invalid();
+            var count = PgBinary.ReadInt32(bytes, 0); if (count < 0 || bytes.Length != 4 + 16 * count) throw Invalid();
+            return "(" + string.Join(",", Enumerable.Range(0, count).Select(i => Point(bytes, 4 + 16 * i))) + ")";
+        }
+        throw Invalid();
+    }
+    static double[] GeometryNumbers(string text) => text.Split([',', '(', ')', '[', ']', '{', '}', '<', '>', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+        .Select(part => double.Parse(part, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+    static void WriteGeometryDouble(byte[] bytes, int offset, double value)
+    {
+        var little = BitConverter.GetBytes(value); if (BitConverter.IsLittleEndian) Array.Reverse(little);
+        Buffer.BlockCopy(little, 0, bytes, offset, 8);
+    }
+    static double GeometryDouble(byte[] bytes, int offset)
+    {
+        var little = new byte[8]; Buffer.BlockCopy(bytes, offset, little, 0, 8);
+        if (BitConverter.IsLittleEndian) Array.Reverse(little); return BitConverter.ToDouble(little, 0);
+    }
+    static byte[] EncodeTsVector(object value)
+    {
+        if (value is not string text) throw new InvalidCastException("Binary COPY tsvector input requires its server text form.");
+        var entries = new List<(string Lexeme, ushort[] Positions)>();
+        var i = 0;
+        while (i < text.Length)
+        {
+            while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+            if (i >= text.Length) break;
+            string lexeme;
+            if (text[i] == '\'')
+            {
+                i++; var builder = new StringBuilder();
+                while (i < text.Length)
+                {
+                    if (text[i] == '\'' && i + 1 < text.Length && text[i + 1] == '\'') { builder.Append('\''); i += 2; }
+                    else if (text[i] == '\'') { i++; break; }
+                    else builder.Append(text[i++]);
+                }
+                lexeme = builder.ToString();
+            }
+            else
+            {
+                var start = i; while (i < text.Length && !char.IsWhiteSpace(text[i]) && text[i] != ':') i++;
+                lexeme = text.Substring(start, i - start);
+            }
+            var positions = new List<ushort>();
+            if (i < text.Length && text[i] == ':')
+            {
+                i++;
+                while (i < text.Length && !char.IsWhiteSpace(text[i]))
+                {
+                    var start = i; while (i < text.Length && char.IsDigit(text[i])) i++;
+                    if (start == i || !int.TryParse(text.Substring(start, i - start), out var position) || position is < 0 or > 0x3FFF)
+                        throw new InvalidCastException("Invalid tsvector position.");
+                    var weight = 0;
+                    if (i < text.Length && text[i] is 'A' or 'B' or 'C' or 'D')
+                    { weight = text[i] switch { 'A' => 3, 'B' => 2, 'C' => 1, _ => 0 }; i++; }
+                    positions.Add((ushort)((weight << 14) | position));
+                    if (i < text.Length && text[i] == ',') i++; else break;
+                }
+            }
+            entries.Add((lexeme, positions.ToArray()));
+        }
+        entries.Sort((left, right) => string.CompareOrdinal(left.Lexeme, right.Lexeme));
+        using var stream = new MemoryStream();
+        WriteBigEndian(stream, entries.Count);
+        foreach (var entry in entries)
+        {
+            var bytes = Encoding.UTF8.GetBytes(entry.Lexeme); stream.Write(bytes, 0, bytes.Length); stream.WriteByte(0);
+            stream.WriteByte((byte)(entry.Positions.Length >> 8)); stream.WriteByte((byte)entry.Positions.Length);
+            foreach (var position in entry.Positions) { stream.WriteByte((byte)(position >> 8)); stream.WriteByte((byte)position); }
+        }
+        return stream.ToArray();
+    }
+    static string DecodeTsVector(byte[] bytes)
+    {
+        if (bytes.Length < 4) throw Invalid();
+        var count = PgBinary.ReadInt32(bytes, 0); if (count < 0 || count > 1_000_000) throw Invalid();
+        var offset = 4; var builder = new StringBuilder();
+        for (var i = 0; i < count; i++)
+        {
+            var end = Array.IndexOf(bytes, (byte)0, offset); if (end < 0) throw Invalid();
+            string lexeme;
+            try { lexeme = Encoding.UTF8.GetString(bytes, offset, end - offset); } catch (DecoderFallbackException) { throw Invalid(); }
+            offset = end + 1; if (offset + 2 > bytes.Length) throw Invalid();
+            var positionCount = (bytes[offset] << 8) | bytes[offset + 1]; offset += 2;
+            if (offset + 2 * positionCount > bytes.Length) throw Invalid();
+            if (i != 0) builder.Append(' ');
+            builder.Append('\'').Append(lexeme.Replace("'", "''")).Append('\'');
+            if (positionCount != 0)
+            {
+                builder.Append(':');
+                for (var j = 0; j < positionCount; j++)
+                {
+                    if (j != 0) builder.Append(',');
+                    var position = (bytes[offset] << 8) | bytes[offset + 1]; offset += 2;
+                    builder.Append(position & 0x3FFF);
+                    var weight = position >> 14;
+                    if (weight != 0) builder.Append(weight switch { 3 => 'A', 2 => 'B', 1 => 'C', _ => 'D' });
+                }
+            }
+        }
+        if (offset != bytes.Length) throw Invalid();
+        return builder.ToString();
+    }
+    sealed class TsQueryItem
+    {
+        internal bool Operator;
+        internal string Lexeme = "";
+        internal int Weight, Oper, Distance, Precedence;
+        internal bool Prefix, RightAssoc;
+    }
+    static byte[] EncodeTsQuery(object value)
+    {
+        if (value is not string text) throw new InvalidCastException("Binary COPY tsquery input requires its server text form.");
+        var output = new List<TsQueryItem>(); var pending = new Stack<TsQueryItem>(); var i = 0;
+        void Pop() { output.Add(pending.Pop()); }
+        void Push(TsQueryItem item)
+        {
+            while (pending.Count != 0 && pending.Peek().Oper != 0 &&
+                (pending.Peek().Precedence > item.Precedence ||
+                 pending.Peek().Precedence == item.Precedence && !item.RightAssoc)) Pop();
+            pending.Push(item);
+        }
+        while (i < text.Length)
+        {
+            while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+            if (i >= text.Length) break;
+            var c = text[i];
+            if (c == '(') { pending.Push(new TsQueryItem { Precedence = -1 }); i++; continue; }
+            if (c == ')')
+            {
+                while (pending.Count != 0 && pending.Peek().Precedence != -1) Pop();
+                if (pending.Count == 0) throw new InvalidCastException("Unbalanced tsquery parentheses.");
+                pending.Pop(); i++; continue;
+            }
+            if (c == '!')
+            {
+                Push(new TsQueryItem { Operator = true, Oper = 1, Precedence = 4, RightAssoc = true }); i++; continue;
+            }
+            if (c is '&' or '|')
+            {
+                Push(new TsQueryItem { Operator = true, Oper = c == '&' ? 2 : 3, Precedence = c == '&' ? 2 : 1 }); i++; continue;
+            }
+            if (c == '<')
+            {
+                var end = text.IndexOf('>', i + 1); if (end < 0) throw new InvalidCastException("Invalid tsquery phrase operator.");
+                var inner = text.Substring(i + 1, end - i - 1);
+                var distance = inner == "-" ? 1 : int.Parse(inner, System.Globalization.CultureInfo.InvariantCulture);
+                if (distance < 1 || distance > 0xFFFF) throw new InvalidCastException("Invalid tsquery phrase distance.");
+                Push(new TsQueryItem { Operator = true, Oper = 4, Distance = distance, Precedence = 3 }); i = end + 1; continue;
+            }
+            string lexeme;
+            if (c == '\'')
+            {
+                i++; var builder = new StringBuilder();
+                while (i < text.Length)
+                {
+                    if (text[i] == '\'' && i + 1 < text.Length && text[i + 1] == '\'') { builder.Append('\''); i += 2; }
+                    else if (text[i] == '\'') { i++; break; }
+                    else builder.Append(text[i++]);
+                }
+                lexeme = builder.ToString();
+            }
+            else
+            {
+                var start = i; while (i < text.Length && !char.IsWhiteSpace(text[i]) && text[i] is not ('(' or ')' or '!' or '&' or '|' or '<')) i++;
+                lexeme = text.Substring(start, i - start);
+            }
+            if (lexeme.Length == 0) throw new InvalidCastException("Invalid tsquery operand.");
+            var weight = 0; var prefix = false;
+            if (i < text.Length && text[i] == ':')
+            {
+                i++;
+                while (i < text.Length)
+                {
+                    var ch = text[i];
+                    if (ch is >= 'A' and <= 'D') { weight |= 1 << ('D' - ch); i++; }
+                    else if (ch == '*') { prefix = true; i++; }
+                    else break;
+                }
+            }
+            output.Add(new TsQueryItem { Lexeme = lexeme, Weight = weight, Prefix = prefix });
+        }
+        while (pending.Count != 0)
+        {
+            if (pending.Peek().Precedence == -1) throw new InvalidCastException("Unbalanced tsquery parentheses.");
+            Pop();
+        }
+        using var stream = new MemoryStream(); WriteBigEndian(stream, output.Count);
+        for (var k = output.Count - 1; k >= 0; k--)
+        {
+            var item = output[k];
+            if (item.Operator)
+            {
+                stream.WriteByte(2); stream.WriteByte((byte)item.Oper);
+                if (item.Oper == 4) { stream.WriteByte((byte)(item.Distance >> 8)); stream.WriteByte((byte)item.Distance); }
+            }
+            else
+            {
+                stream.WriteByte(1); stream.WriteByte((byte)item.Weight); stream.WriteByte((byte)(item.Prefix ? 1 : 0));
+                var bytes = Encoding.UTF8.GetBytes(item.Lexeme); stream.Write(bytes, 0, bytes.Length); stream.WriteByte(0);
+            }
+        }
+        return stream.ToArray();
+    }
+    sealed class TsQueryNode
+    {
+        internal bool Operator;
+        internal string Lexeme = "";
+        internal int Weight, Oper, Distance;
+        internal bool Prefix;
+        internal TsQueryNode? Left, Right;
+    }
+    static string DecodeTsQuery(byte[] bytes)
+    {
+        if (bytes.Length < 4) throw Invalid();
+        var count = PgBinary.ReadInt32(bytes, 0); if (count < 0 || count > 1_000_000) throw Invalid();
+        var offset = 4; var items = new List<TsQueryNode>();
+        for (var i = 0; i < count; i++)
+        {
+            if (offset >= bytes.Length) throw Invalid();
+            var type = bytes[offset++];
+            if (type == 2)
+            {
+                if (offset >= bytes.Length) throw Invalid();
+                var oper = bytes[offset++];
+                if (oper is < 1 or > 4) throw Invalid();
+                var distance = 1;
+                if (oper == 4) { if (offset + 2 > bytes.Length) throw Invalid(); distance = (bytes[offset] << 8) | bytes[offset + 1]; offset += 2; }
+                items.Add(new TsQueryNode { Operator = true, Oper = oper, Distance = distance });
+            }
+            else if (type == 1)
+            {
+                if (offset + 2 > bytes.Length) throw Invalid();
+                var weight = bytes[offset++]; var prefix = bytes[offset++] != 0;
+                var end = Array.IndexOf(bytes, (byte)0, offset); if (end < 0) throw Invalid();
+                string lexeme;
+                try { lexeme = Encoding.UTF8.GetString(bytes, offset, end - offset); } catch (DecoderFallbackException) { throw Invalid(); }
+                offset = end + 1;
+                items.Add(new TsQueryNode { Lexeme = lexeme, Weight = weight, Prefix = prefix });
+            }
+            else throw Invalid();
+        }
+        if (offset != bytes.Length || items.Count == 0) throw Invalid();
+        items.Reverse();
+        var stack = new Stack<TsQueryNode>();
+        foreach (var item in items)
+        {
+            if (!item.Operator) { stack.Push(item); continue; }
+            if (item.Oper == 1)
+            {
+                if (stack.Count == 0) throw Invalid();
+                item.Left = stack.Pop();
+            }
+            else
+            {
+                if (stack.Count < 2) throw Invalid();
+                item.Right = stack.Pop(); item.Left = stack.Pop();
+            }
+            stack.Push(item);
+        }
+        if (stack.Count != 1) throw Invalid();
+        return FormatTsQuery(stack.Pop());
+    }
+    static string FormatTsQuery(TsQueryNode node)
+    {
+        if (!node.Operator)
+        {
+            var text = "'" + node.Lexeme.Replace("'", "''") + "'";
+            if (node.Weight != 0 || node.Prefix)
+            {
+                text += ":";
+                for (var i = 0; i < 4; i++) if ((node.Weight & (8 >> i)) != 0) text += (char)('A' + i);
+                if (node.Prefix) text += "*";
+            }
+            return text;
+        }
+        if (node.Oper == 1)
+        {
+            var child = node.Left!;
+            return "!" + (child.Operator && child.Oper != 1 ? "( " + FormatTsQuery(child) + " )" : FormatTsQuery(child));
+        }
+        var precedence = node.Oper == 2 ? 2 : node.Oper == 3 ? 1 : 3;
+        var left = node.Left!; var right = node.Right!;
+        var leftText = left.Operator && Precedence(left) < precedence ? "( " + FormatTsQuery(left) + " )" : FormatTsQuery(left);
+        var rightText = right.Operator && Precedence(right) <= precedence ? "( " + FormatTsQuery(right) + " )" : FormatTsQuery(right);
+        var op = node.Oper == 2 ? "&" : node.Oper == 3 ? "|" : node.Distance == 1 ? "<->" : "<" + node.Distance + ">";
+        return leftText + " " + op + " " + rightText;
+    }
+    static int Precedence(TsQueryNode node) => node.Oper == 2 ? 2 : node.Oper == 3 ? 1 : node.Oper == 4 ? 3 : 4;
+    static void WriteBigEndian(Stream stream, int value)
+    {
+        var bytes = new byte[4]; PgBinary.WriteInt32(bytes, 0, value); stream.Write(bytes, 0, 4);
+    }
     static IOException Invalid() => new("Invalid binary COPY value.");
 }

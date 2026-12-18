@@ -16,6 +16,7 @@ internal static class PgBinaryCopyTypeCodec
         "bytea", "uuid", "numeric", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
         "json", "jsonb", "bit", "varbit", "xml", "money", "binary", "varbinary", "sqlserver_money",
         "sqlserver_bit", "int16", "sbyte", "byte", "uint4", "uint8", "inet", "cidr", "macaddr", "macaddr8",
+        "xid8", "jsonpath", "pg_lsn", "point", "line", "lseg", "box", "circle", "path", "polygon", "tsvector", "tsquery",
         "oracle_date", "sqlserver_date", "sqlserver_datetime", "sqlserver_datetime2", "sqlserver_smalldatetime",
         "sqlserver_time", "mysql_date", "mysql_datetime", "mysql_time", "mysql_timestamp", "mysql_year"
     };
@@ -112,6 +113,210 @@ internal static class PgBinaryCopyTypeCodec
         if (type.Kind == 'r') return RequiresIntegerDatetimes(catalog, type.RangeSubtypeOid, depth + 1);
         if (type.Category == 'A') return RequiresIntegerDatetimes(catalog, type.ElementTypeOid, depth + 1);
         return new PgTextCodecs(catalog).EffectiveCodec(type) is "time" or "timetz" or "timestamp" or "timestamptz" or "interval";
+    }
+
+    internal static FileStream CreateTemporaryFile()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "kbconnector-copy-field-" + Guid.NewGuid().ToString("N") + ".tmp");
+#if NET6_0_OR_GREATER
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
+            Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose, BufferSize = 4096
+        };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(path, options);
+#else
+        return new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096,
+            FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+#endif
+    }
+
+    internal static async Task<long> WriteFieldAsync(Stream destination, PgTypeCatalog catalog, uint oid, object? value,
+        long budget, CancellationToken token)
+    {
+        if (destination is null) throw new ArgumentNullException(nameof(destination));
+        if (value is null or DBNull) throw new InvalidCastException("A non-null binary COPY field value is required.");
+        if (budget < 0) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        if (!catalog.ByOid.TryGetValue(oid, out var type))
+            throw new NotSupportedException("The binary COPY column type is unavailable in the session catalog.");
+        if (type.Kind == 'd') return await WriteFieldAsync(destination, catalog, type.BaseTypeOid, value, budget, token).ConfigureAwait(false);
+        if (type.Kind == 'c') return await WriteCompositeAsync(destination, catalog, type, value, budget, token).ConfigureAwait(false);
+        if (type.Kind == 'r') return await WriteRangeAsync(destination, catalog, type, value, budget, token).ConfigureAwait(false);
+        if (type.Category == 'A') return await WriteArrayAsync(destination, catalog, type, value, budget, token).ConfigureAwait(false);
+        var bytes = Encode(catalog, oid, value, budget > int.MaxValue ? int.MaxValue : (int)budget);
+        if (bytes is null) throw new InvalidCastException("A non-null binary COPY field value encoded as null.");
+        if (bytes.Length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        await destination.WriteAsync(bytes, 0, bytes.Length, token).ConfigureAwait(false);
+        return bytes.Length;
+    }
+
+    static async Task<long> WriteArrayAsync(Stream destination, PgTypeCatalog catalog, PgTypeDescription type, object value,
+        long budget, CancellationToken token)
+    {
+        if (value is not Array array || array.Rank is < 1 or > 6)
+            throw new InvalidCastException("A binary COPY array value requires a one- to six-dimensional Array.");
+        var elementOid = type.ElementTypeOid;
+        if (!catalog.ByOid.TryGetValue(elementOid, out _)) throw new NotSupportedException("The binary COPY array element type is unavailable.");
+        if (array.Length > MaxArrayElements) throw new ArgumentException("Binary COPY array values exceed the element limit.");
+        var elementClr = new PgTextCodecs(catalog).GetFieldType(elementOid);
+        var lengths = new int[array.Rank];
+        for (var i = 0; i < lengths.Length; i++) lengths[i] = array.GetLength(i);
+        if (array.Length == 0)
+        {
+            var empty = new byte[12];
+            PgBinary.WriteInt32(empty, 0, 0); PgBinary.WriteInt32(empty, 4, 0); PgBinary.WriteInt32(empty, 8, unchecked((int)elementOid));
+            if (empty.Length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            await destination.WriteAsync(empty, 0, empty.Length, token).ConfigureAwait(false);
+            return empty.Length;
+        }
+        var hasNull = false;
+        for (var i = 0; i < array.Length; i++)
+        {
+            var item = array.GetValue(Indices(i, lengths));
+            if (item is null or DBNull)
+            {
+                if (elementClr.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
+                hasNull = true;
+            }
+        }
+        var header = new byte[12 + 8 * lengths.Length];
+        PgBinary.WriteInt32(header, 0, lengths.Length); PgBinary.WriteInt32(header, 4, hasNull ? 1 : 0);
+        PgBinary.WriteInt32(header, 8, unchecked((int)elementOid));
+        for (var i = 0; i < lengths.Length; i++)
+        {
+            PgBinary.WriteInt32(header, 12 + 8 * i, lengths[i]);
+            PgBinary.WriteInt32(header, 16 + 8 * i, IsVector(type) ? 0 : 1);
+        }
+        if (header.Length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        await destination.WriteAsync(header, 0, header.Length, token).ConfigureAwait(false);
+        long written = header.Length;
+        for (var i = 0; i < array.Length; i++)
+        {
+            var item = array.GetValue(Indices(i, lengths));
+            if (item is null or DBNull)
+            {
+                await WriteInt32Async(destination, -1, token).ConfigureAwait(false); written += 4;
+            }
+            else
+            {
+                var position = destination.Position;
+                await WriteInt32Async(destination, 0, token).ConfigureAwait(false); written += 4;
+                var count = await WriteFieldAsync(destination, catalog, elementOid, item, budget - written, token).ConfigureAwait(false);
+                await PatchLengthAsync(destination, position, checked((int)count), token).ConfigureAwait(false);
+                written += count;
+            }
+            if (written > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        }
+        return written;
+    }
+
+    static async Task<long> WriteCompositeAsync(Stream destination, PgTypeCatalog catalog, PgTypeDescription type, object value,
+        long budget, CancellationToken token)
+    {
+        if (type.CompositeFields is not { Length: > 0 } fields) throw new NotSupportedException("The binary COPY composite metadata is unavailable.");
+        var values = CompositeValues(catalog, fields, value);
+        if (4 > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        await WriteInt32Async(destination, fields.Length, token).ConfigureAwait(false);
+        long written = 4;
+        for (var i = 0; i < fields.Length; i++)
+        {
+            await WriteInt32Async(destination, unchecked((int)fields[i].TypeOid), token).ConfigureAwait(false); written += 4;
+            var position = destination.Position;
+            await WriteInt32Async(destination, 0, token).ConfigureAwait(false); written += 4;
+            if (values[i] is null or DBNull)
+            {
+                await PatchLengthAsync(destination, position, -1, token).ConfigureAwait(false);
+                continue;
+            }
+            var count = await WriteFieldAsync(destination, catalog, fields[i].TypeOid, values[i], budget - written, token).ConfigureAwait(false);
+            await PatchLengthAsync(destination, position, checked((int)count), token).ConfigureAwait(false);
+            written += count;
+            if (written > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        }
+        return written;
+    }
+
+    static object?[] CompositeValues(PgTypeCatalog catalog, IReadOnlyList<PgCompositeField> fields, object value)
+    {
+        if (value is string[] texts)
+        {
+            if (texts.Length != fields.Count) throw new ArgumentException("Binary COPY composite field count does not match the catalog.");
+            var decoded = new object?[texts.Length];
+            for (var i = 0; i < texts.Length; i++) decoded[i] = texts[i] is null ? null : DecodeText(catalog, fields[i].TypeOid, texts[i]!);
+            return decoded;
+        }
+        if (value is KingbaseComposite composite)
+        {
+            if (composite.FieldCount != fields.Count) throw new ArgumentException("Binary COPY composite field count does not match the catalog.");
+            var decoded = new object?[fields.Count];
+            for (var i = 0; i < fields.Count; i++)
+            {
+                var field = composite.Fields[i];
+                decoded[i] = field.Value ?? (field.Text is null ? null : DecodeText(catalog, fields[i].TypeOid, field.Text));
+            }
+            return decoded;
+        }
+        if (value is object?[] objects)
+        {
+            if (objects.Length != fields.Count) throw new ArgumentException("Binary COPY composite field count does not match the catalog.");
+            var decoded = new object?[objects.Length];
+            for (var i = 0; i < objects.Length; i++)
+            {
+                var item = objects[i];
+                if (item is null or DBNull) continue;
+                decoded[i] = item is string text && new PgTextCodecs(catalog).GetFieldType(fields[i].TypeOid) != typeof(string)
+                    ? DecodeText(catalog, fields[i].TypeOid, text) : item;
+            }
+            return decoded;
+        }
+        throw new InvalidCastException("A binary COPY composite value requires String[] field texts, Object?[] values or KingbaseComposite.");
+    }
+
+    static async Task<long> WriteRangeAsync(Stream destination, PgTypeCatalog catalog, PgTypeDescription type, object value,
+        long budget, CancellationToken token)
+    {
+        if (value is not KingbaseRange range) throw new InvalidCastException("A binary COPY range value requires KingbaseRange.");
+        if (range.IsEmpty)
+        {
+            if (budget < 1) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            await destination.WriteAsync(new byte[] { 0x01 }, 0, 1, token).ConfigureAwait(false);
+            return 1;
+        }
+        if (type.RangeSubtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
+        var flags = 0;
+        if (range.LowerInclusive) flags |= 0x02;
+        if (range.UpperInclusive) flags |= 0x04;
+        if (range.Lower is null) flags |= 0x08;
+        if (range.Upper is null) flags |= 0x10;
+        if (budget < 1) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        await destination.WriteAsync(new byte[] { (byte)flags }, 0, 1, token).ConfigureAwait(false);
+        long written = 1;
+        foreach (var (text, typed, isLower) in new[] { (range.Lower, range.LowerValue, true), (range.Upper, range.UpperValue, false) })
+        {
+            if (text is null) continue;
+            var item = typed ?? DecodeText(catalog, type.RangeSubtypeOid, text);
+            var position = destination.Position;
+            await WriteInt32Async(destination, 0, token).ConfigureAwait(false); written += 4;
+            var count = await WriteFieldAsync(destination, catalog, type.RangeSubtypeOid, item, budget - written, token).ConfigureAwait(false);
+            await PatchLengthAsync(destination, position, checked((int)count), token).ConfigureAwait(false);
+            written += count;
+            if (written > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        }
+        return written;
+    }
+
+    static async Task WriteInt32Async(Stream destination, int value, CancellationToken token)
+    {
+        var bytes = new byte[4]; PgBinary.WriteInt32(bytes, 0, value);
+        await destination.WriteAsync(bytes, 0, 4, token).ConfigureAwait(false);
+    }
+
+    static async Task PatchLengthAsync(Stream destination, long position, int value, CancellationToken token)
+    {
+        var end = destination.Position; destination.Position = position;
+        await WriteInt32Async(destination, value, token).ConfigureAwait(false);
+        destination.Position = end;
     }
 
     internal static byte[]? Encode(PgTypeCatalog catalog, uint oid, object? value, int budget)

@@ -5,11 +5,11 @@ namespace KingbaseConnector;
 
 /// <summary>Owns immutable connection configuration and a private pool when pooling is enabled.</summary>
 #if NET8_0_OR_GREATER
-public sealed class KingbaseDataSource : DbDataSource
+public sealed partial class KingbaseDataSource : DbDataSource
 #elif NETSTANDARD2_0
-public sealed class KingbaseDataSource : IDisposable
+public sealed partial class KingbaseDataSource : IDisposable
 #else
-public sealed class KingbaseDataSource : IDisposable, IAsyncDisposable
+public sealed partial class KingbaseDataSource : IDisposable, IAsyncDisposable
 #endif
 {
     readonly object _sync = new();
@@ -19,12 +19,15 @@ public sealed class KingbaseDataSource : IDisposable, IAsyncDisposable
     bool _disposed;
     internal PgSessionPool? Pool { get; }
     internal KingbasePasswordProvider? PasswordProvider { get; }
+    internal KingbaseTypeMappingRegistry? TypeMappings { get; }
     public void ClearPool() { EnsureAvailable(); Pool?.Clear(); }
 
-    internal KingbaseDataSource(string configuration, KingbasePasswordProvider? passwordProvider = null)
+    internal KingbaseDataSource(string configuration, KingbasePasswordProvider? passwordProvider = null,
+        KingbaseTypeMappingRegistry? typeMappings = null, IKingbaseNameTranslator? nameTranslator = null)
     {
         _configuration = configuration;
         PasswordProvider = passwordProvider;
+        TypeMappings = typeMappings is { IsEmpty: false } || nameTranslator is not null ? typeMappings : null;
         var settings = new KingbaseConnectionStringBuilder(configuration);
         _redacted = settings.GetRedactedConnectionString();
         if (settings.Pooling)

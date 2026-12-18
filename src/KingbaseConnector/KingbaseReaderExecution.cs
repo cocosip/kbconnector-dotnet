@@ -9,6 +9,7 @@ internal sealed partial class KingbaseReaderExecution
 {
     readonly KingbaseCommand _command;
     readonly KingbaseConnection _connection;
+    readonly KingbaseTypeMappingRegistry? _mappings;
     readonly CancellationTokenSource _cancel;
     readonly CancellationToken _caller;
     readonly CancellationTokenSource _deadline = new();
@@ -52,7 +53,7 @@ internal sealed partial class KingbaseReaderExecution
     internal KingbaseReaderExecution(KingbaseCommand command, KingbaseConnection connection, CancellationTokenSource cancel,
         CancellationToken caller, int timeout, CommandBehavior behavior)
     {
-        _command = command; _connection = connection; _cancel = cancel; _caller = caller; _timeout = timeout; _behavior = behavior;
+        _command = command; _connection = connection; _mappings = connection.TypeMappings; _cancel = cancel; _caller = caller; _timeout = timeout; _behavior = behavior;
         // The caller token is deliberately outside the lifetime token: an in-flight row or field read must keep
         // draining to ReadyForQuery after the caller asks to stop, so the confirmed synchronization point survives.
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token, _deadline.Token); _token = _lifetime.Token;
@@ -223,11 +224,21 @@ internal sealed partial class KingbaseReaderExecution
     internal Task<object> ValueAsync(int ordinal, PgTextCodecs codecs, bool provider, CancellationToken token) => RunAsync(async call =>
     {
         await MaterializeAsync(ordinal, call).ConfigureAwait(false);
+        if (!provider && _mappings is not null)
+        {
+            var type = _session!.Catalog.ByOid[Header!.Columns[ordinal].TypeOid];
+            if (_mappings.TryGetByServerType(type, out _))
+                return _mappings.MapFromProvider(type, codecs.DecodeStreaming(type.Oid, _value, Header.DateStyle, Header.IntervalStyle, true))!;
+        }
         return codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, provider);
     }, token);
     internal Task<T> TypedValueAsync<T>(int ordinal, PgTextCodecs codecs, PgTypeDescription type, CancellationToken token) => RunAsync(async call =>
     {
         await MaterializeAsync(ordinal, call).ConfigureAwait(false);
+            if (_mappings is not null && _mappings.TryGetByServerType(type, out var mapping) &&
+                (typeof(T) == mapping.ClrType || typeof(T).IsAssignableFrom(mapping.ClrType)))
+                return (T)_mappings.MapFromProvider(type,
+                    codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, true))!;
             return KingbaseDataReader.ConvertFieldValue<T>(type,
                 provider => codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, provider), codecs.ResolveName(type.Oid));
     }, token);

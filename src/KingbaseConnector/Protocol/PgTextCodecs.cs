@@ -237,6 +237,7 @@ internal sealed class PgTextCodecs
                 if (uint.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var oidValue)) return oidValue;
                 throw OutOfRange();
             case "uint8":
+            case "xid8":
                 ValidateNumber(text, integer: true);
                 if (text[0] != '-' && ulong.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var unsignedLong)) return unsignedLong;
                 throw OutOfRange();
@@ -387,7 +388,7 @@ internal sealed class PgTextCodecs
             "uuid" => ((Guid)value).ToString("D"),
             "bytea" => EncodeBytes((byte[])value),
             "timetz" => ((KingbaseTimeTz)value).ToString(),
-            "sbyte" or "byte" or "int2" or "int4" or "int8" or "oid" or "uint4" or "uint8" or "xid" or "cid" => ((IFormattable)value).ToString(null, CultureInfo.InvariantCulture),
+            "sbyte" or "byte" or "int2" or "int4" or "int8" or "oid" or "uint4" or "uint8" or "xid" or "cid" or "xid8" => ((IFormattable)value).ToString(null, CultureInfo.InvariantCulture),
             _ => (string)value
         };
         ValidateText(text);
@@ -502,7 +503,16 @@ internal sealed class PgTextCodecs
             "int8" => (typeof(long), 8),
             "oid" => (typeof(uint), 4),
             "uint4" => (typeof(uint), 4),
-            "uint8" => (typeof(ulong), 8),
+            "uint8" or "xid8" => (typeof(ulong), 8),
+            "jsonpath" => (typeof(string), -1),
+            "pg_lsn" => (typeof(string), 8),
+            "point" => (typeof(string), 16),
+            "line" => (typeof(string), 24),
+            "lseg" or "box" => (typeof(string), 32),
+            "circle" => (typeof(string), 24),
+            "path" or "polygon" => (typeof(string), -1),
+            "tsvector" => (typeof(string), -1),
+            "tsquery" => (typeof(string), -1),
             "int16" => (typeof(BigInteger), 16),
             "float4" => (typeof(float), 4),
             "float8" => (typeof(double), 8),

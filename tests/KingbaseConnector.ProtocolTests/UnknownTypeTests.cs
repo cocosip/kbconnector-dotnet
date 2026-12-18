@@ -52,7 +52,7 @@ public sealed class UnknownTypeTests
         Assert.Equal(typeof(string[]), codecs.GetFieldType(601));
         Assert.Equal(new[] { "(1,2)", "(3,4)" }, Assert.IsType<string[]>(codecs.Decode(601, "{\"(1,2)\",\"(3,4)\"}")));
         Assert.Throws<NotSupportedException>(() => codecs.GetFieldType(12345));
-        Assert.Throws<NotSupportedException>(() => PgBinaryCopyCodec.Decode("point", new byte[8]));
+        Assert.Throws<IOException>(() => PgBinaryCopyCodec.Decode("point", new byte[8]));
     }
 
     [Fact]

@@ -63,7 +63,7 @@ public sealed partial class KingbaseCommand
             var routine = _type == CommandType.StoredProcedure;
             var bindings = PgParameterBindings.Create(text, _parameters, session.Catalog, session.Identity.EffectiveMode, conforming,
             routine ? _parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine,
-            allowMultipleStatements: _type == CommandType.Text);
+            allowMultipleStatements: _type == CommandType.Text, mappings: _connection?.TypeMappings);
             if (bindings.IsMultiStatement)
             {
                 lock (_sync) _prepared = null;
@@ -106,7 +106,8 @@ public sealed partial class KingbaseCommand
             }
             }
             var reader = new KingbaseDataReader(execution, session.Catalog, behavior,
-                r => connection.ReleaseReader(r, session, generation, (behavior & CommandBehavior.CloseConnection) != 0));
+                r => connection.ReleaseReader(r, session, generation, (behavior & CommandBehavior.CloseConnection) != 0),
+                _connection?.TypeMappings);
             execution.Publish(reader);
             lock (_sync) if (ReferenceEquals(_cancel, cancel)) _streamingPublished = true;
             return reader;

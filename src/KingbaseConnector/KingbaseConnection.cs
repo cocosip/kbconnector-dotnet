@@ -67,6 +67,7 @@ public sealed partial class KingbaseConnection : DbConnection
     public override string Database { get { lock (_sync) return _settings.Database; } }
     public override string DataSource { get { lock (_sync) return _settings.Host; } }
     public override int ConnectionTimeout { get { lock (_sync) return _settings.Timeout; } }
+    internal KingbaseTypeMappingRegistry? TypeMappings => _owner?.TypeMappings;
     internal int DefaultCommandTimeout { get { lock (_sync) return _settings.CommandTimeout; } }
     internal int CleanupTimeout { get { lock (_sync) return _settings.CleanupTimeout; } }
     public override string ServerVersion

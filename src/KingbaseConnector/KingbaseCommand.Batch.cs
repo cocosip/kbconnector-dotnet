@@ -51,7 +51,8 @@ public sealed partial class KingbaseCommand
                     };
                     bindings = PgParameterBindings.Create(commandText, command.Parameters, session.Catalog,
                         session.Identity.EffectiveMode, conforming,
-            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine);
+            routine ? command.Parameters.Cast<KingbaseParameter>().Where(p => p.Direction is ParameterDirection.Input or ParameterDirection.InputOutput && !(p.Direction == ParameterDirection.Input && p.UseDefault)) : null, routine,
+            mappings: _connection?.TypeMappings);
                     var binaryResults = command.BinaryResults && operation == Operation.Execute && !schemaOnly;
                     if (binaryResults && (command.CommandType != CommandType.Text || bindings.IsMultiStatement))
                         throw new NotSupportedException("Batch BinaryResults supports single-statement Text commands.");
@@ -139,7 +140,7 @@ public sealed partial class KingbaseCommand
                     results = await EnrichMetadataAsync(connection, session, generation, results, bindings.Sql, token, checkMode).ConfigureAwait(false);
                     PgColumnMetadata.VerifyStable(metadataBefore!, results);
                 }
-                using (var validation = new KingbaseDataReader(results, session.Catalog))
+                using (var validation = new KingbaseDataReader(results, session.Catalog, mappings: _connection?.TypeMappings))
                 {
                     if (scalar && !scalarSelected)
                         do
@@ -178,7 +179,8 @@ public sealed partial class KingbaseCommand
         }
         if (operation == Operation.Prepare) { _batch!.FailedCommandIndex = null; connection.ThrowCallbackFailure(session, generation); return null; }
         var reader = new KingbaseDataReader(allResults.AsReadOnly(), session.Catalog, behavior,
-            r => connection.ReleaseReader(r, session, generation, (behavior & CommandBehavior.CloseConnection) != 0));
+            r => connection.ReleaseReader(r, session, generation, (behavior & CommandBehavior.CloseConnection) != 0),
+            _connection?.TypeMappings);
         try { _batch!.FailedCommandIndex = null; connection.ThrowCallbackFailure(session, generation); connection.PublishReader(this, session, generation, reader); return reader; }
         catch { reader.Close(); throw; }
     }
