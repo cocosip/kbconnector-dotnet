@@ -255,6 +255,31 @@ public sealed class ComplexBinaryResultLiveTests
 
     [LiveTheory]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task StreamingBinaryResultsExposeFieldStreams(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        var data = Enumerable.Range(0, 12000).Select(i => (byte)(i % 251)).ToArray();
+        using var command = new KingbaseCommand(
+            "SELECT CAST(:v AS pg_catalog.bytea), CAST('hi' AS pg_catalog.text)", connection) { BinaryResults = true };
+        command.Parameters.Add(new KingbaseParameter("v", data) { DbType = DbType.Binary });
+        using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, token);
+        Assert.True(await reader.ReadAsync(token));
+        using (var stream = reader.GetStream(0))
+        {
+            using var received = new MemoryStream();
+            await stream.CopyToAsync(received, token);
+            Assert.Equal(data, received.ToArray());
+        }
+        using (var text = reader.GetTextReader(1)) Assert.Equal("hi", await text.ReadToEndAsync(token));
+        Assert.False(await reader.ReadAsync(token));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     public Task BinaryResultsDecodeNativeIdentifierColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
     {
         await using var connection = new KingbaseConnection(settings.ConnectionString);

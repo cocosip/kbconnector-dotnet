@@ -1,4 +1,5 @@
 using System.Data;
+using System.Buffers.Binary;
 using KingbaseConnector.Protocol;
 using System.Text;
 using static KingbaseConnector.ProtocolTests.PgTestPeer;
@@ -131,6 +132,78 @@ public sealed class CopyExecutionTests
             Assert.Equal('c', (await Frontend(stream, token)).Code); await stream.WriteAsync(Tail(7), token); await ReadExtended(stream, token); await stream.WriteAsync(Value("42"), token);
         });
     }
+
+    [Fact]
+    public async Task FieldLevelBinaryImportStreamsRawFieldBytes()
+    {
+        var data = Enumerable.Range(0, 5000).Select(i => (byte)(i % 251)).ToArray();
+        await Run(async (connection, token) =>
+        {
+            using var copy = await connection.BeginBinaryImportByTypeNameAsync(
+                "COPY items FROM STDIN (FORMAT BINARY)", ["pg_catalog.bytea", "pg_catalog.text"], token);
+            await copy.BeginRowAsync(token);
+            await copy.WriteFieldAsync(new MemoryStream(data, writable: false), data.Length, token);
+            await copy.WriteFieldAsync("hello", token);
+            await copy.EndRowAsync(token);
+            Assert.Equal(1UL, await copy.CompleteAsync(token));
+        }, async (stream, token) =>
+        {
+            Assert.Contains("COPY items FROM STDIN", await ReadQueryAsync(stream, token));
+            await stream.WriteAsync(Response(input: true, binary: true, columns: 2), token);
+            var actual = new List<byte>();
+            while (true)
+            {
+                var frame = await Frontend(stream, token);
+                if (frame.Code == 'c') break;
+                Assert.Equal('d', frame.Code); actual.AddRange(frame.Payload);
+            }
+            Assert.Equal(new byte[] { 75, 66, 67, 79, 80, 89, 10, 255, 13, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, actual.Take(19));
+            Assert.Equal(new byte[] { 0, 2 }, actual.Skip(19).Take(2));
+            var offset = 21;
+            Assert.Equal(data.Length, BinaryPrimitives.ReadInt32BigEndian(actual.GetRange(offset, 4).ToArray()));
+            offset += 4;
+            Assert.Equal(data, actual.Skip(offset).Take(data.Length));
+            offset += data.Length;
+            Assert.Equal(5, BinaryPrimitives.ReadInt32BigEndian(actual.GetRange(offset, 4).ToArray()));
+            offset += 4;
+            Assert.Equal(Encoding.UTF8.GetBytes("hello"), actual.Skip(offset).Take(5));
+            offset += 5;
+            Assert.Equal(new byte[] { 255, 255 }, actual.Skip(offset));
+            await stream.WriteAsync(Tail(1), token);
+        });
+    }
+
+    [Fact]
+    public async Task FieldLevelBinaryExportStreamsRawFieldBytes()
+    {
+        var data = Enumerable.Range(0, 5000).Select(i => (byte)(i % 251)).ToArray();
+        await Run(async (connection, token) =>
+        {
+            using var copy = await connection.BeginBinaryExportByTypeNameAsync(
+                "COPY items TO STDOUT (FORMAT BINARY)", ["pg_catalog.bytea", "pg_catalog.text"], token);
+            Assert.Equal(2, copy.ColumnCount);
+            var first = await copy.ReadFieldAsync(token);
+            Assert.NotNull(first);
+            using var received = new MemoryStream(); await first!.CopyToAsync(received, token);
+            Assert.Equal(data, received.ToArray());
+            var second = await copy.ReadFieldAsync(token);
+            Assert.NotNull(second);
+            using var text = new MemoryStream(); await second!.CopyToAsync(text, token);
+            Assert.Equal("hello", Encoding.UTF8.GetString(text.ToArray()));
+            Assert.Null(await copy.ReadFieldAsync(token));
+            Assert.True(copy.EndOfCopy);
+            Assert.Equal(1UL, copy.RowsCopied);
+        }, async (stream, token) =>
+        {
+            Assert.Contains("COPY items TO STDOUT", await ReadQueryAsync(stream, token));
+            var header = new byte[] { 75, 66, 67, 79, 80, 89, 10, 255, 13, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            var row = Join(new byte[] { 0, 2 }, I32(data.Length), data, I32(5), Encoding.UTF8.GetBytes("hello"));
+            await stream.WriteAsync(Join(Response(input: false, binary: true, columns: 2),
+                Frame('d', Join(header, row, new byte[] { 255, 255 })), Frame('c'), Tail(1)), token);
+        });
+    }
+
+    static byte[] I32(int value) => [(byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value];
 
     internal static byte[] Response(bool input, bool binary, int columns = 2) => Frame(input ? 'G' : 'H', [binary ? (byte)1 : (byte)0, (byte)(columns >> 8), (byte)columns, .. Enumerable.Range(0, columns).SelectMany(_ => new byte[] { 0, binary ? (byte)1 : (byte)0 })]);
     internal static byte[] Tail(ulong rows, char status = 'I') => Join(Frame('C', Encoding.ASCII.GetBytes("COPY " + rows.ToString(System.Globalization.CultureInfo.InvariantCulture) + '\0')), Frame('Z', [(byte)status]));
