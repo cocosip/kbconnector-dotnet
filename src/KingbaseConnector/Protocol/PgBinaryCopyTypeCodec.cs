@@ -84,6 +84,14 @@ internal static class PgBinaryCopyTypeCodec
             EnsureSupported(catalog, subtype, depth + 1);
             return;
         }
+        if (type.Kind == 'm')
+        {
+            var subtypeOid = MultirangeSubtypeOid(catalog, type);
+            if (subtypeOid == 0 || !catalog.ByOid.TryGetValue(subtypeOid, out var subtype))
+                throw new NotSupportedException("The binary COPY multirange subtype is unavailable.");
+            EnsureSupported(catalog, subtype, depth + 1);
+            return;
+        }
         if (type.Category == 'A')
         {
             if (type.ElementTypeOid == 0 || !catalog.ByOid.TryGetValue(type.ElementTypeOid, out var element))
@@ -111,6 +119,7 @@ internal static class PgBinaryCopyTypeCodec
         if (type.Kind == 'd') return RequiresIntegerDatetimes(catalog, type.BaseTypeOid, depth + 1);
         if (type.Kind == 'c') return type.CompositeFields is { } fields && fields.Any(field => RequiresIntegerDatetimes(catalog, field.TypeOid, depth + 1));
         if (type.Kind == 'r') return RequiresIntegerDatetimes(catalog, type.RangeSubtypeOid, depth + 1);
+        if (type.Kind == 'm') return RequiresIntegerDatetimes(catalog, MultirangeSubtypeOid(catalog, type), depth + 1);
         if (type.Category == 'A') return RequiresIntegerDatetimes(catalog, type.ElementTypeOid, depth + 1);
         return new PgTextCodecs(catalog).EffectiveCodec(type) is "time" or "timetz" or "timestamp" or "timestamptz" or "interval";
     }
@@ -143,6 +152,13 @@ internal static class PgBinaryCopyTypeCodec
         if (type.Kind == 'd') return await WriteFieldAsync(destination, catalog, type.BaseTypeOid, value, budget, token).ConfigureAwait(false);
         if (type.Kind == 'c') return await WriteCompositeAsync(destination, catalog, type, value, budget, token).ConfigureAwait(false);
         if (type.Kind == 'r') return await WriteRangeAsync(destination, catalog, type, value, budget, token).ConfigureAwait(false);
+        if (type.Kind == 'm')
+        {
+            var encoded = EncodeMultirange(catalog, type, value, budget > int.MaxValue ? int.MaxValue : (int)budget);
+            if (encoded.Length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            await destination.WriteAsync(encoded, 0, encoded.Length, token).ConfigureAwait(false);
+            return encoded.Length;
+        }
         if (type.Category == 'A') return await WriteArrayAsync(destination, catalog, type, value, budget, token).ConfigureAwait(false);
         var bytes = Encode(catalog, oid, value, budget > int.MaxValue ? int.MaxValue : (int)budget);
         if (bytes is null) throw new InvalidCastException("A non-null binary COPY field value encoded as null.");
@@ -336,6 +352,7 @@ internal static class PgBinaryCopyTypeCodec
         }
         if (type.Kind == 'c') return EncodeComposite(catalog, type, value, budget);
         if (type.Kind == 'r') return EncodeRange(catalog, type, value, budget);
+        if (type.Kind == 'm') return EncodeMultirange(catalog, type, value, budget);
         if (type.Category == 'A') return EncodeArray(catalog, type, value, budget);
         var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
         if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
@@ -454,7 +471,8 @@ internal static class PgBinaryCopyTypeCodec
     {
         if (value is not KingbaseRange range) throw new InvalidCastException("A binary COPY range value requires KingbaseRange.");
         if (range.IsEmpty) return [0x01];
-        if (type.RangeSubtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
+        var subtypeOid = type.Kind == 'm' ? MultirangeSubtypeOid(catalog, type) : type.RangeSubtypeOid;
+        if (subtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
         var flags = 0;
         if (range.LowerInclusive) flags |= 0x02;
         if (range.UpperInclusive) flags |= 0x04;
@@ -463,13 +481,13 @@ internal static class PgBinaryCopyTypeCodec
         byte[]? lower = null, upper = null;
         if (range.Lower is not null)
         {
-            var item = range.LowerValue ?? DecodeText(catalog, type.RangeSubtypeOid, range.Lower);
-            lower = Encode(catalog, type.RangeSubtypeOid, item, budget - 1 - 8);
+            var item = range.LowerValue ?? DecodeText(catalog, subtypeOid, range.Lower);
+            lower = Encode(catalog, subtypeOid, item, budget - 1 - 8);
         }
         if (range.Upper is not null)
         {
-            var item = range.UpperValue ?? DecodeText(catalog, type.RangeSubtypeOid, range.Upper);
-            upper = Encode(catalog, type.RangeSubtypeOid, item, budget - 1 - 8);
+            var item = range.UpperValue ?? DecodeText(catalog, subtypeOid, range.Upper);
+            upper = Encode(catalog, subtypeOid, item, budget - 1 - 8);
         }
         var total = 1 + (lower is null ? 0 : 4 + lower.Length) + (upper is null ? 0 : 4 + upper.Length);
         if (total > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
@@ -495,6 +513,7 @@ internal static class PgBinaryCopyTypeCodec
         }
         if (type.Kind == 'c') return DecodeComposite(catalog, type, bytes);
         if (type.Kind == 'r') return DecodeRange(catalog, type, bytes);
+        if (type.Kind == 'm') return DecodeMultirange(catalog, type, bytes);
         if (type.Category == 'A') return DecodeArray(catalog, type, bytes);
         var codec = new PgTextCodecs(catalog).EffectiveCodec(type);
         if (!Scalar.Contains(codec)) throw new NotSupportedException("This type has no implemented binary COPY codec.");
@@ -586,11 +605,12 @@ internal static class PgBinaryCopyTypeCodec
         if ((flags & 0x01) != 0) { if (bytes.Length != 1) throw Invalid(); return KingbaseRange.Empty; }
         if ((flags & 0x80) != 0) throw new NotSupportedException("A multirange binary value is unsupported.");
         if ((flags & 0x20) != 0 || (flags & 0x40) != 0 || (flags & ~0x1F) != 0) throw Invalid();
-        if (type.RangeSubtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
+        var subtypeOid = type.Kind == 'm' ? MultirangeSubtypeOid(catalog, type) : type.RangeSubtypeOid;
+        if (subtypeOid == 0) throw new NotSupportedException("The binary COPY range subtype is unavailable.");
         var offset = 1;
         string? lower = null, upper = null;
-        if ((flags & 0x08) == 0) lower = ReadRangeBound(catalog, type.RangeSubtypeOid, bytes, ref offset);
-        if ((flags & 0x10) == 0) upper = ReadRangeBound(catalog, type.RangeSubtypeOid, bytes, ref offset);
+        if ((flags & 0x08) == 0) lower = ReadRangeBound(catalog, subtypeOid, bytes, ref offset);
+        if ((flags & 0x10) == 0) upper = ReadRangeBound(catalog, subtypeOid, bytes, ref offset);
         if (offset != bytes.Length) throw Invalid();
         try { return new KingbaseRange(lower, upper, (flags & 0x02) != 0, (flags & 0x04) != 0); }
         catch (ArgumentException) { throw Invalid(); }
@@ -603,6 +623,58 @@ internal static class PgBinaryCopyTypeCodec
         if (length < 0 || length > bytes.Length - offset) throw Invalid();
         var item = Decode(catalog, subtypeOid, bytes.AsSpan(offset, length).ToArray()); offset += length;
         return new PgTextCodecs(catalog).Encode(subtypeOid, item) ?? throw Invalid();
+    }
+
+    static uint MultirangeSubtypeOid(PgTypeCatalog catalog, PgTypeDescription type)
+    {
+        if (type.RangeSubtypeOid != 0) return type.RangeSubtypeOid;
+        const string suffix = "multirange";
+        if (!type.Name.EndsWith(suffix, StringComparison.Ordinal)) return 0;
+        var prefix = type.Name.Substring(0, type.Name.Length - suffix.Length);
+        return catalog.ByName.TryGetValue(type.Namespace + "." + prefix, out var subtype) ? subtype.Oid : 0;
+    }
+
+    static byte[] EncodeMultirange(PgTypeCatalog catalog, PgTypeDescription type, object value, int budget)
+    {
+        var multirange = value switch
+        {
+            KingbaseMultirange rangeSet => rangeSet,
+            string text => KingbaseMultirange.Parse(text),
+            _ => throw new InvalidCastException("A binary COPY multirange value requires KingbaseMultirange or its text form.")
+        };
+        var payloads = new byte[multirange.Count][];
+        long total = 4;
+        for (var i = 0; i < payloads.Length; i++)
+        {
+            payloads[i] = EncodeRange(catalog, type, multirange.Ranges[i], budget - 4);
+            total += 4 + payloads[i].Length;
+            if (total > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+        }
+        var result = new byte[checked((int)total)]; PgBinary.WriteInt32(result, 0, payloads.Length);
+        var offset = 4;
+        foreach (var payload in payloads)
+        {
+            PgBinary.WriteInt32(result, offset, payload.Length); offset += 4;
+            Array.Copy(payload, 0, result, offset, payload.Length); offset += payload.Length;
+        }
+        return result;
+    }
+
+    static KingbaseMultirange DecodeMultirange(PgTypeCatalog catalog, PgTypeDescription type, byte[] bytes)
+    {
+        if (bytes.Length < 4) throw Invalid();
+        var count = PgBinary.ReadInt32(bytes, 0);
+        if (count < 0 || count > MaxArrayElements) throw Invalid();
+        var offset = 4; var ranges = new KingbaseRange[count];
+        for (var i = 0; i < count; i++)
+        {
+            if (offset + 4 > bytes.Length) throw Invalid();
+            var length = PgBinary.ReadInt32(bytes, offset); offset += 4;
+            if (length < 0 || length > bytes.Length - offset) throw Invalid();
+            ranges[i] = DecodeRange(catalog, type, bytes.AsSpan(offset, length).ToArray()); offset += length;
+        }
+        if (offset != bytes.Length) throw Invalid();
+        return new KingbaseMultirange(ranges);
     }
 
     static string StrictText(byte[] bytes)

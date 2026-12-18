@@ -57,6 +57,11 @@ internal static class PgBinaryResultCodecs
         if (type.Kind == 'c' || type.Kind == 'p' && (type.Name == "record" || oid == PgTextCodecs.RecordOid)) return true;
         if (type.Kind == 'r')
             return type.RangeSubtypeOid != 0 && SupportsCore(catalog, type.RangeSubtypeOid, depth + 1, dateStyle, intervalStyle);
+        if (type.Kind == 'm')
+        {
+            var subtypeOid = MultirangeSubtypeOid(catalog, type);
+            return subtypeOid != 0 && SupportsCore(catalog, subtypeOid, depth + 1, dateStyle, intervalStyle);
+        }
         if (type.Category == 'A')
             return type.ElementTypeOid != 0 && SupportsCore(catalog, type.ElementTypeOid, depth + 1, dateStyle, intervalStyle);
         var codec = ScalarCodec(catalog, type);
@@ -89,6 +94,7 @@ internal static class PgBinaryResultCodecs
         if (type.Kind == 'c' || type.Kind == 'p' && (type.Name == "record" || oid == PgTextCodecs.RecordOid))
             return CompositeToText(catalog, bytes, depth, dateStyle, intervalStyle);
         if (type.Kind == 'r') return RangeToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
+        if (type.Kind == 'm') return MultirangeToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
         if (type.Category == 'A')
             return IsVector(type) ? VectorToText(catalog, type, bytes, depth, dateStyle, intervalStyle)
                 : ArrayToText(catalog, type, bytes, depth, dateStyle, intervalStyle);
@@ -249,11 +255,12 @@ internal static class PgBinaryResultCodecs
         }
         if ((flags & 0x80) != 0) throw new NotSupportedException("A multirange binary value is unsupported.");
         if ((flags & 0x20) != 0 || (flags & 0x40) != 0 || (flags & ~0x1F) != 0) throw Invalid();
-        if (type.RangeSubtypeOid == 0) throw new NotSupportedException("The range subtype is not in the session catalog.");
+        var subtypeOid = type.Kind == 'm' ? MultirangeSubtypeOid(catalog, type) : type.RangeSubtypeOid;
+        if (subtypeOid == 0) throw new NotSupportedException("The range subtype is not in the session catalog.");
         var offset = 1;
         string? lower = null, upper = null;
-        if ((flags & 0x08) == 0) lower = ReadRangeBound(catalog, type.RangeSubtypeOid, bytes, ref offset, depth, dateStyle, intervalStyle);
-        if ((flags & 0x10) == 0) upper = ReadRangeBound(catalog, type.RangeSubtypeOid, bytes, ref offset, depth, dateStyle, intervalStyle);
+        if ((flags & 0x08) == 0) lower = ReadRangeBound(catalog, subtypeOid, bytes, ref offset, depth, dateStyle, intervalStyle);
+        if ((flags & 0x10) == 0) upper = ReadRangeBound(catalog, subtypeOid, bytes, ref offset, depth, dateStyle, intervalStyle);
         if (offset != bytes.Length) throw Invalid();
         var text = new StringBuilder();
         text.Append((flags & 0x02) != 0 ? '[' : '(');
@@ -262,6 +269,34 @@ internal static class PgBinaryResultCodecs
         if (upper is not null) text.Append(QuoteRangeBound(upper));
         text.Append((flags & 0x04) != 0 ? ']' : ')');
         return text.ToString();
+    }
+
+    static uint MultirangeSubtypeOid(PgTypeCatalog catalog, PgTypeDescription type)
+    {
+        if (type.RangeSubtypeOid != 0) return type.RangeSubtypeOid;
+        const string suffix = "multirange";
+        if (!type.Name.EndsWith(suffix, StringComparison.Ordinal)) return 0;
+        var prefix = type.Name.Substring(0, type.Name.Length - suffix.Length);
+        return catalog.ByName.TryGetValue(type.Namespace + "." + prefix, out var subtype) ? subtype.Oid : 0;
+    }
+
+    static string MultirangeToText(PgTypeCatalog catalog, PgTypeDescription type, ReadOnlySpan<byte> bytes, int depth,
+        string? dateStyle, string? intervalStyle)
+    {
+        if (bytes.Length < 4) throw Invalid();
+        var count = ReadInt32(bytes, 0);
+        if (count < 0 || count > MaxArrayElements) throw Invalid();
+        var offset = 4; var parts = new List<string>(count);
+        for (var i = 0; i < count; i++)
+        {
+            if (offset + 4 > bytes.Length) throw Invalid();
+            var length = ReadInt32(bytes, offset); offset += 4;
+            if (length < 0 || length > bytes.Length - offset) throw Invalid();
+            parts.Add(RangeToText(catalog, type, bytes.Slice(offset, length), depth + 1, dateStyle, intervalStyle));
+            offset += length;
+        }
+        if (offset != bytes.Length) throw Invalid();
+        return "{" + string.Join(",", parts) + "}";
     }
 
     static string ReadRangeBound(PgTypeCatalog catalog, uint subtypeOid, ReadOnlySpan<byte> bytes, ref int offset, int depth,
