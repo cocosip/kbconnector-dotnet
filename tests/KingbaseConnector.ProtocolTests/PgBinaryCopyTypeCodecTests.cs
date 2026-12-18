@@ -58,6 +58,20 @@ public sealed class PgBinaryCopyTypeCodecTests
     }
 
     [Fact]
+    public async Task TwoDimensionalArraysRoundTrip()
+    {
+        var (catalog, intArray, textArray) = await Catalog();
+        var ints = new int[2, 2] { { 1, 2 }, { 3, 4 } };
+        var decodedInts = Assert.IsType<int[,]>(PgBinaryCopyTypeCodec.Decode(catalog, intArray,
+            PgBinaryCopyTypeCodec.Encode(catalog, intArray, ints, 1024)!));
+        Assert.Equal(ints, decodedInts);
+        var texts = new string?[2, 2] { { "a", null }, { "b,c", "q\"\\" } };
+        var decodedTexts = Assert.IsType<string[,]>(PgBinaryCopyTypeCodec.Decode(catalog, textArray,
+            PgBinaryCopyTypeCodec.Encode(catalog, textArray, texts, 1024)!));
+        Assert.Equal(texts, decodedTexts);
+    }
+
+    [Fact]
     public async Task NullValueTypeArrayElementAndBudgetReject()
     {
         var (catalog, intArray, _) = await Catalog();

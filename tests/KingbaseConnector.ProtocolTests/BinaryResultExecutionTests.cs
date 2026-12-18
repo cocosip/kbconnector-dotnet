@@ -193,6 +193,51 @@ public sealed class BinaryResultExecutionTests
         }, async () => await peer.WaitAsync(guard.Token));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BinaryResultsWithStreamingInputSendResultFormats(bool sequential)
+    {
+        var data = Enumerable.Range(0, 10000).Select(i => (byte)(i % 251)).ToArray();
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(guard.Token); using var stream = socket.GetStream();
+            await Initialize(stream, guard.Token, catalogTypes:
+            [
+                new PgTypeDescription(9000, 90, "bool", 1, 'b', 'B', 0, 0, 0, -1),
+                new PgTypeDescription(9001, 90, "int2", 2, 'b', 'N', 0, 0, 0, -1),
+                new PgTypeDescription(uint.MaxValue, 90, "int4", 4, 'b', 'N', 0, 0, 0, -1),
+                new PgTypeDescription(9003, 90, "int8", 8, 'b', 'N', 0, 0, 0, -1),
+                new PgTypeDescription(9004, 90, "text", -1, 'b', 'S', 0, 0, 0, -1),
+                new PgTypeDescription(9005, 90, "bytea", -1, 'b', 'U', 0, 0, 0, -1)
+            ]);
+            await ReadFrames(stream, "PDS", guard.Token);
+            await stream.WriteAsync(Join(Frame('1'), Frame('t', Join(I16(1), I32(9005))),
+                Description(("c0", 9005, -1, 0), ("c1", uint.MaxValue, 4, 0)), Ready()), guard.Token);
+            var execution = await ReadExtended(stream, guard.Token);
+            Assert.Equal(new short[] { 1, 1 }, ResultFormats(execution[1]));
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'),
+                Description(("c0", 9005, -1, 1), ("c1", uint.MaxValue, 4, 1)),
+                Row(data, [0, 0, 0, 42]), Complete(), Ready()), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await Run(connection, guard.Token, async token =>
+        {
+            using var input = new StreamingInputTests.FragmentedStream(data);
+            using var command = new KingbaseCommand("SELECT :b, CAST(42 AS INT)", connection) { BinaryResults = true };
+            command.Parameters.Add(new KingbaseParameter("b", input) { DbType = DbType.Binary, Size = data.Length });
+            using var reader = await command.ExecuteReaderAsync(
+                sequential ? CommandBehavior.SequentialAccess : CommandBehavior.Default, token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(data, reader.GetFieldValue<byte[]>(0));
+            Assert.Equal(42, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(token));
+            Assert.False(input.WasDisposed);
+        }, async () => await peer.WaitAsync(guard.Token));
+    }
+
     static async Task Run(KingbaseConnection connection, CancellationToken guard, Func<CancellationToken, Task> client, Func<Task> finish)
     {
         Exception? clientError = null;

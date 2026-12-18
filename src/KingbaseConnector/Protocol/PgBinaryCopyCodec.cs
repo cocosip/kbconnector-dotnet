@@ -108,6 +108,21 @@ internal static class PgBinaryCopyCodec
     internal static byte[]? Encode(string name, object? value, int budget)
     {
         if (value is null or DBNull) return null;
+        if (name == "name")
+        {
+            if (value is not string nameText || nameText.IndexOf('\0') >= 0)
+                throw new InvalidCastException("Binary COPY name input requires a NUL-free String.");
+            var nameBytes = PgBinary.Utf8.GetBytes(nameText);
+            if (nameBytes.Length > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            return nameBytes;
+        }
+        if (name == "char")
+        {
+            if (value is not string charText || charText.Length != 1 || charText[0] > 127)
+                throw new InvalidCastException("Binary COPY char input requires a one-character ASCII String.");
+            if (budget < 1) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            return [(byte)charText[0]];
+        }
         if (name == "sqlserver_bit")
         {
             if (value is not bool flag) throw new InvalidCastException("Binary COPY sys.bit input requires a Boolean.");
@@ -149,7 +164,7 @@ internal static class PgBinaryCopyCodec
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Encode(value, budget);
         var length = name switch {
             "bool" when value is bool => 1, "int2" when value is short => 2,
-            "int4" when value is int => 4, "int8" when value is long => 8, "oid" when value is uint => 4,
+            "int4" when value is int => 4, "int8" when value is long => 8, "oid" or "xid" or "cid" when value is uint => 4,
             "sbyte" when value is sbyte => 1, "byte" when value is byte => 1,
             "uint4" when value is uint => 4, "uint8" when value is ulong => 8,
             "float4" when value is float => 4, "float8" when value is double => 8, "uuid" when value is Guid => 16,
@@ -180,6 +195,18 @@ internal static class PgBinaryCopyCodec
 
     internal static object Decode(string name, byte[] bytes)
     {
+        if (name == "name")
+        {
+            string nameText;
+            try { nameText = PgBinary.Utf8.GetString(bytes); }
+            catch (System.Text.DecoderFallbackException) { throw Invalid(); }
+            return nameText.IndexOf('\0') < 0 ? nameText : throw Invalid();
+        }
+        if (name == "char")
+        {
+            if (bytes.Length != 1 || bytes[0] > 127) throw Invalid();
+            return ((char)bytes[0]).ToString();
+        }
         if (name == "sqlserver_bit")
         {
             if (bytes.Length != 1 || bytes[0] > 1) throw Invalid();
@@ -202,7 +229,7 @@ internal static class PgBinaryCopyCodec
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Decode(bytes);
         var size = name switch
         {
-            "bool" or "sbyte" or "byte" => 1, "int2" => 2, "int4" or "oid" or "float4" or "uint4" => 4,
+            "bool" or "sbyte" or "byte" => 1, "int2" => 2, "int4" or "oid" or "xid" or "cid" or "float4" or "uint4" => 4,
             "int8" or "float8" or "uint8" => 8, "uuid" => 16, _ => -1
         };
         if (size != -1 && bytes.Length != size) throw Invalid();
@@ -214,6 +241,7 @@ internal static class PgBinaryCopyCodec
             case "int2": return (short)((bytes[0] << 8) | bytes[1]);
             case "int4": return PgBinary.ReadInt32(bytes, 0);
             case "oid": return (uint)PgBinary.ReadInt32(bytes, 0);
+            case "xid": case "cid": return (uint)PgBinary.ReadInt32(bytes, 0);
             case "int8": ulong number = 0; foreach (var b in bytes) number = (number << 8) | b; return (long)number;
             case "uint4": return (uint)PgBinary.ReadInt32(bytes, 0);
             case "uint8": ulong wide = 0; foreach (var b in bytes) wide = (wide << 8) | b; return wide;

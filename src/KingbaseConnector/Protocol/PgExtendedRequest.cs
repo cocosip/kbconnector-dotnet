@@ -7,12 +7,14 @@ internal sealed class PgExtendedRequest : IDisposable
     PgTypeCatalog? _catalog;
     IReadOnlyList<PgQueryParameter>? _parameters;
     FileStream? _body;
+    IReadOnlyList<short>? _resultFormats;
     int _disposed;
     internal int ParseBytes => _frames[0].Length;
     internal string? TemporaryPath => _body?.Name;
-    internal PgExtendedRequest(byte[][] frames) => _frames = frames;
-    PgExtendedRequest(byte[][] frames, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters, FileStream body)
-    { _frames = frames; _catalog = catalog; _parameters = parameters; _body = body; }
+    internal PgExtendedRequest(byte[][] frames, IReadOnlyList<short>? resultFormats = null)
+    { _frames = frames; _resultFormats = resultFormats; }
+    PgExtendedRequest(byte[][] frames, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters, FileStream body, IReadOnlyList<short>? resultFormats)
+    { _frames = frames; _catalog = catalog; _parameters = parameters; _body = body; _resultFormats = resultFormats; }
 
     internal static async Task<PgExtendedRequest> CreateAsync(string sql, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters,
         CancellationToken token, string? statement = null, IReadOnlyList<short>? resultFormats = null)
@@ -22,18 +24,17 @@ internal sealed class PgExtendedRequest : IDisposable
         if (parameters.Count > 1024) throw TooLarge();
         var snapshot = parameters.ToArray();
         if (snapshot.Any(p => p is null)) throw new ArgumentException("PG query parameters cannot contain null entries.", nameof(parameters));
+        var formats = resultFormats?.ToArray();
         if (!snapshot.Any(p => p.Value is PgParameterInput))
-            return new PgExtendedRequest(statement is null ? PgExtendedQuery.Encode(sql, catalog, snapshot, resultFormats) : PgExtendedQuery.EncodePrepared(statement, catalog, snapshot, resultFormats));
-        if (resultFormats is not null)
-            throw new NotSupportedException("Binary result formats with streaming inputs are not implemented.");
+            return new PgExtendedRequest(statement is null ? PgExtendedQuery.Encode(sql, catalog, snapshot, formats) : PgExtendedQuery.EncodePrepared(statement, catalog, snapshot, formats), formats);
         // Validate every ordinary value before invoking any caller input.
         var shape = snapshot.Select(p => new PgQueryParameter(p.TypeOid, p.Value is PgParameterInput ? null : p.Value)).ToArray();
-        var frames = statement is null ? PgExtendedQuery.Encode(sql, catalog, shape) : PgExtendedQuery.EncodePrepared(statement, catalog, shape);
+        var frames = statement is null ? PgExtendedQuery.Encode(sql, catalog, shape, formats) : PgExtendedQuery.EncodePrepared(statement, catalog, shape, formats);
         FileStream? body = null;
         try
         {
-            var header = BindHeader(statement ?? "", snapshot.Length, 0);
-            var limit = PgWire.MaxMessageLength - header.Length - 1;
+            var header = BindHeader(statement ?? "", snapshot.Length, 0, formats);
+            var limit = PgWire.MaxMessageLength - (header.Length - 1) - TrailerLength(formats);
             body = CreateTemporaryFile(); var small = new byte[4]; var codecs = new PgTextCodecs(catalog);
             foreach (var parameter in snapshot)
             {
@@ -56,8 +57,8 @@ internal sealed class PgExtendedRequest : IDisposable
                 body.Position = offset; await body.WriteAsync(small, 0, 4, token).ConfigureAwait(false); body.Position = end;
             }
             var index = statement is null ? 1 : 0;
-            Array.Clear(frames[index], 0, frames[index].Length); frames[index] = BindHeader(statement ?? "", snapshot.Length, body.Length);
-            var request = new PgExtendedRequest(frames, catalog, snapshot, body); body = null; return request;
+            Array.Clear(frames[index], 0, frames[index].Length); frames[index] = BindHeader(statement ?? "", snapshot.Length, body.Length, formats);
+            var request = new PgExtendedRequest(frames, catalog, snapshot, body, formats); body = null; return request;
         }
         catch { Clear(frames); throw; }
         finally { body?.Dispose(); }
@@ -67,11 +68,11 @@ internal sealed class PgExtendedRequest : IDisposable
     {
         ThrowIfDisposed();
         byte[][] replacement;
-        if (_body is null) replacement = PgExtendedQuery.EncodePrepared(name, catalog, parameters);
+        if (_body is null) replacement = PgExtendedQuery.EncodePrepared(name, catalog, parameters, _resultFormats);
         else
         {
-            var skeleton = PgExtendedQuery.EncodePrepared(name, _catalog!, _parameters!.Select(p => new PgQueryParameter(p.TypeOid, null)).ToArray());
-            try { skeleton[0] = BindHeader(name, _parameters!.Count, _body.Length); replacement = skeleton; }
+            var skeleton = PgExtendedQuery.EncodePrepared(name, _catalog!, _parameters!.Select(p => new PgQueryParameter(p.TypeOid, null)).ToArray(), _resultFormats);
+            try { skeleton[0] = BindHeader(name, _parameters!.Count, _body.Length, _resultFormats); replacement = skeleton; }
             catch { Clear(skeleton); throw; }
         }
         Clear(_frames); _frames = replacement;
@@ -87,7 +88,7 @@ internal sealed class PgExtendedRequest : IDisposable
                 var baseline = wire.WriteAttempts;
                 try
                 {
-                    if (frame.Length != 0 && frame[0] == (byte)'B' && _body is not null) await wire.WriteInputAsync(frame, _body, token).ConfigureAwait(false);
+                    if (frame.Length != 0 && frame[0] == (byte)'B' && _body is not null) await wire.WriteInputAsync(frame, _body, token, _resultFormats).ConfigureAwait(false);
                     else await wire.WriteMessageAsync(frame, token).ConfigureAwait(false);
                 }
                 finally { if (frame.Length != 0 && frame[0] is (byte)'E' or (byte)'Q') executionWrites(wire.WriteAttempts - baseline); }
@@ -96,10 +97,12 @@ internal sealed class PgExtendedRequest : IDisposable
         finally { Dispose(); }
     }
 
-    static byte[] BindHeader(string name, int count, long bodyLength)
+    static int TrailerLength(IReadOnlyList<short>? resultFormats) => 2 + 2 * (resultFormats?.Count ?? 0);
+
+    static byte[] BindHeader(string name, int count, long bodyLength, IReadOnlyList<short>? resultFormats = null)
     {
         var header = new byte[10 + PgFrontendMessages.CStringLength(name)];
-        var length = header.Length - 1L + bodyLength + 2;
+        var length = header.Length - 1L + bodyLength + TrailerLength(resultFormats);
         if (length > PgWire.MaxMessageLength) throw TooLarge();
         header[0] = (byte)'B'; PgBinary.WriteInt32(header, 1, (int)length);
         PgBinary.Utf8.GetBytes(name, 0, name.Length, header, 6);

@@ -554,34 +554,157 @@ internal sealed class PgTextCodecs
     object DecodeArray(uint oid, string text, string? dateStyle = null, string? intervalStyle = null)
     {
         var elementOid = _catalog.ByOid[oid].ElementTypeOid;
-        // A declared dimension header is validated against the element count; the CLR array stays zero-based.
-        var (body, lower, upper) = StripArrayBounds(text);
-        var fields = SplitArray(body);
-        if (lower is { } start && upper is { } end && (fields.Length == 0 || (long)end - start + 1 != fields.Length))
-            throw InvalidText();
         var element = Resolve(elementOid).ClrType;
-        var values = Array.CreateInstance(element, fields.Length);
-        for (var i = 0; i < fields.Length; i++)
+        // A declared dimension header is validated against the shape; the CLR array stays zero-based.
+        var bounds = ParseArrayBounds(text, out var body);
+        var position = 0;
+        var values = ParseArrayBody(body, ref position, elementOid, element, dateStyle, intervalStyle, 0);
+        if (position != body.Length) throw InvalidText();
+        if (bounds.Count != 0)
         {
-            if (fields[i] is not { } field)
-            {
-                if (element.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
-                continue;
-            }
-            values.SetValue(Decode(elementOid, field, dateStyle, intervalStyle), i);
+            if (bounds.Count != values.Rank) throw InvalidText();
+            for (var i = 0; i < bounds.Count; i++)
+                if ((long)bounds[i].Upper - bounds[i].Lower + 1 != values.GetLength(i)) throw InvalidText();
         }
         return values;
     }
 
+    Array ParseArrayBody(string text, ref int position, uint elementOid, Type elementType,
+        string? dateStyle, string? intervalStyle, int depth)
+    {
+        if (depth > 32 || position >= text.Length || text[position] != '{') throw InvalidText();
+        position++;
+        if (position < text.Length && text[position] == '}')
+        {
+            position++;
+            return Array.CreateInstance(elementType, 0);
+        }
+        var items = new List<object?>();
+        int[]? childLengths = null;
+        var rank = 0;
+        while (true)
+        {
+            if (position >= text.Length) throw InvalidText();
+            if (text[position] == '{')
+            {
+                var child = ParseArrayBody(text, ref position, elementOid, elementType, dateStyle, intervalStyle, depth + 1);
+                if (rank == 0)
+                {
+                    rank = child.Rank + 1;
+                    childLengths = new int[child.Rank];
+                    for (var i = 0; i < child.Rank; i++) childLengths[i] = child.GetLength(i);
+                }
+                else
+                {
+                    if (child.Rank != rank - 1 || childLengths is null) throw InvalidText();
+                    for (var i = 0; i < child.Rank; i++) if (child.GetLength(i) != childLengths[i]) throw InvalidText();
+                }
+                items.Add(child);
+            }
+            else
+            {
+                if (rank != 0) throw InvalidText();
+                items.Add(ParseArrayToken(text, ref position, elementOid, elementType, dateStyle, intervalStyle));
+            }
+            if (position >= text.Length) throw InvalidText();
+            if (text[position] == ',') { position++; continue; }
+            if (text[position] == '}') { position++; break; }
+            throw InvalidText();
+        }
+        if (rank == 0)
+        {
+            var values = Array.CreateInstance(elementType, items.Count);
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i] is not { } item)
+                {
+                    if (elementType.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
+                    continue;
+                }
+                values.SetValue(item, i);
+            }
+            return values;
+        }
+        var lengths = new int[rank];
+        lengths[0] = items.Count;
+        for (var i = 1; i < rank; i++) lengths[i] = childLengths![i - 1];
+        var result = Array.CreateInstance(elementType, lengths);
+        for (var i = 0; i < items.Count; i++) CopyNested((Array)items[i]!, result, i, childLengths!);
+        return result;
+    }
+
+    object? ParseArrayToken(string text, ref int position, uint elementOid, Type elementType,
+        string? dateStyle, string? intervalStyle)
+    {
+        if (text[position] == '"')
+        {
+            position++;
+            var value = new StringBuilder();
+            var closed = false;
+            while (position < text.Length)
+            {
+                var c = text[position++];
+                if (c == '\\')
+                {
+                    if (position >= text.Length) throw InvalidText();
+                    value.Append(text[position++]);
+                }
+                else if (c == '"') { closed = true; break; }
+                else value.Append(c);
+            }
+            if (!closed) throw InvalidText();
+            return Decode(elementOid, value.ToString(), dateStyle, intervalStyle);
+        }
+        var start = position;
+        while (position < text.Length && text[position] != ',' && text[position] != '}')
+        {
+            if (text[position] == '{' || text[position] == '"') throw InvalidText();
+            position++;
+        }
+        var token = text.Substring(start, position - start);
+        if (token.Length == 0 || token == "NULL")
+        {
+            if (elementType.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
+            return null;
+        }
+        return Decode(elementOid, token, dateStyle, intervalStyle);
+    }
+
+    static void CopyNested(Array source, Array target, int firstIndex, int[] childLengths)
+    {
+        var rank = childLengths.Length;
+        var sourceIndices = new int[rank];
+        var targetIndices = new int[rank + 1];
+        for (var flat = 0; flat < source.Length; flat++)
+        {
+            var value = flat;
+            for (var i = rank - 1; i >= 0; i--)
+            {
+                sourceIndices[i] = value % childLengths[i];
+                value /= childLengths[i];
+            }
+            targetIndices[0] = firstIndex;
+            Array.Copy(sourceIndices, 0, targetIndices, 1, rank);
+            target.SetValue(source.GetValue(sourceIndices), targetIndices);
+        }
+    }
+
     string EncodeArray(uint oid, object value)
     {
-        if (value is not Array array || array.Rank != 1) throw Unsupported();
+        if (value is not Array array || array.Rank is < 1 or > 6) throw Unsupported();
         var elementOid = _catalog.ByOid[oid].ElementTypeOid;
-        var parts = new string[array.Length];
-        for (var i = 0; i < array.Length; i++)
+        var indices = new int[array.Rank];
+        var text = EncodeArrayDimension(array, elementOid, indices, 0);
+        ValidateText(text);
+        return text;
+    }
+
+    string EncodeArrayDimension(Array array, uint elementOid, int[] indices, int dimension)
+    {
+        if (dimension == array.Rank)
         {
-            var item = array.GetValue(i);
-            if (item is null or DBNull) { parts[i] = "NULL"; continue; }
+            var item = array.GetValue(indices);
+            if (item is null or DBNull) return "NULL";
             var element = Encode(elementOid, item) ?? throw Unsupported();
             var quoted = new StringBuilder(element.Length + 2).Append('"');
             foreach (var c in element)
@@ -589,15 +712,60 @@ internal sealed class PgTextCodecs
                 if (c is '"' or '\\') quoted.Append('\\');
                 quoted.Append(c);
             }
-            parts[i] = quoted.Append('"').ToString();
+            return quoted.Append('"').ToString();
         }
-        var text = "{" + string.Join(",", parts) + "}";
-        ValidateText(text);
-        return text;
+        var parts = new string[array.GetLength(dimension)];
+        for (var i = 0; i < parts.Length; i++)
+        {
+            indices[dimension] = i;
+            parts[i] = EncodeArrayDimension(array, elementOid, indices, dimension + 1);
+        }
+        return "{" + string.Join(",", parts) + "}";
     }
 
-    // PG array text carries one '[lower:upper]=' header when the lower bound is not 1. The driver exposes only
-    // zero-based CLR arrays, so the header is validated for shape and count and its base is then dropped.
+    // PG array text carries one '[lower:upper]' per dimension before '=' when a lower bound is not 1.
+    // The driver exposes zero-based CLR arrays, so the header is validated for shape and dropped.
+    static List<(int Lower, int Upper)> ParseArrayBounds(string text, out string body)
+    {
+        var bounds = new List<(int Lower, int Upper)>();
+        var position = 0;
+        while (position < text.Length && text[position] == '[')
+        {
+            var close = text.IndexOf(']', position);
+            var colon = text.IndexOf(':', position);
+            if (close < 0 || colon < 1 || colon > close) throw InvalidText();
+            var lower = ReadBound(text, position + 1, colon);
+            var upper = ReadBound(text, colon + 1, close);
+            bounds.Add((lower, upper));
+            position = close + 1;
+        }
+        if (bounds.Count != 0)
+        {
+            if (position >= text.Length || text[position] != '=') throw InvalidText();
+            position++;
+        }
+        body = text.Substring(position);
+        if (body.Length < 2 || body[0] != '{' || body[body.Length - 1] != '}') throw InvalidText();
+        return bounds;
+
+        static int ReadBound(string text, int start, int end)
+        {
+            var negative = text[start] == '-';
+            if (negative || text[start] == '+') start++;
+            if (end == start) throw InvalidText();
+            long value = 0;
+            for (var i = start; i < end; i++)
+            {
+                if (text[i] is < '0' or > '9') throw InvalidText();
+                value = value * 10 + (text[i] - '0');
+                if (value > 2147483648L) throw InvalidText();
+            }
+            value = negative ? -value : value;
+            if (value is < int.MinValue or > int.MaxValue) throw InvalidText();
+            return (int)value;
+        }
+    }
+
     static (string Body, int? Lower, int? Upper) StripArrayBounds(string text)
     {
         if (text.Length == 0 || text[0] != '[') return (text, null, null);

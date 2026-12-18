@@ -20,7 +20,8 @@ public sealed class ComplexBinaryCopyLiveTests
         {
             await input.WriteRowAsync([new[] { 1, 2 }, new string?[] { "a", null, "NULL" }], token);
             await input.WriteRowAsync([Array.Empty<int>(), new string?[] { "b,c" }], token);
-            Assert.Equal(2UL, await input.CompleteAsync(token));
+            await input.WriteRowAsync([new int[2, 2] { { 1, 2 }, { 3, 4 } }, new string?[2, 1] { { "x" }, { null } }], token);
+            Assert.Equal(3UL, await input.CompleteAsync(token));
         }
         using var output = await connection.BeginBinaryExportByTypeNameAsync(
             "COPY kb_complex_copy_array TO STDOUT (FORMAT BINARY)",
@@ -31,6 +32,9 @@ public sealed class ComplexBinaryCopyLiveTests
         var second = Assert.IsType<object[]>(await output.ReadRowAsync(token));
         Assert.Empty(Assert.IsType<int[]>(second[0]));
         Assert.Equal(new[] { "b,c" }, Assert.IsType<string[]>(second[1]));
+        var third = Assert.IsType<object[]>(await output.ReadRowAsync(token));
+        Assert.Equal(new int[2, 2] { { 1, 2 }, { 3, 4 } }, Assert.IsType<int[,]>(third[0]));
+        Assert.Equal(new string?[2, 1] { { "x" }, { null } }, Assert.IsType<string[,]>(third[1]));
         Assert.Null(await output.ReadRowAsync(token));
     });
 
@@ -175,6 +179,31 @@ public sealed class ComplexBinaryCopyLiveTests
             await cleanup.OpenAsync(token);
             await Execute(cleanup, "DROP SCHEMA IF EXISTS " + schema + " CASCADE", token);
         }
+    });
+
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    public Task ComplexBinaryCopyRoundTripsNativeIdentifierColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        await Execute(connection, "CREATE TEMPORARY TABLE kb_complex_copy_native (n pg_catalog.name, c pg_catalog.char, x pg_catalog.xid, d pg_catalog.cid)", token);
+        using (var input = await connection.BeginBinaryImportByTypeNameAsync(
+            "COPY kb_complex_copy_native FROM STDIN (FORMAT BINARY)",
+            ["pg_catalog.name", "pg_catalog.char", "pg_catalog.xid", "pg_catalog.cid"], token))
+        {
+            await input.WriteRowAsync(["abc", "x", 3u, 4u], token);
+            Assert.Equal(1UL, await input.CompleteAsync(token));
+        }
+        using var output = await connection.BeginBinaryExportByTypeNameAsync(
+            "COPY kb_complex_copy_native TO STDOUT (FORMAT BINARY)",
+            ["pg_catalog.name", "pg_catalog.char", "pg_catalog.xid", "pg_catalog.cid"], token);
+        var row = Assert.IsType<object[]>(await output.ReadRowAsync(token));
+        Assert.Equal("abc", row[0]);
+        Assert.Equal("x", row[1]);
+        Assert.Equal(3u, row[2]);
+        Assert.Equal(4u, row[3]);
+        Assert.Null(await output.ReadRowAsync(token));
     });
 
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)

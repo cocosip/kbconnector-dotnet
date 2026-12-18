@@ -12,7 +12,7 @@ internal static class PgBinaryResultCodecs
     const uint UnknownOid = 705;
     static readonly HashSet<string> Supported = new(StringComparer.Ordinal)
     {
-        "bool", "int2", "int4", "int8", "oid", "float4", "float8", "text", "varchar", "bpchar",
+        "bool", "int2", "int4", "int8", "oid", "xid", "cid", "float4", "float8", "text", "varchar", "bpchar", "name", "char",
         "bytea", "uuid", "numeric", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
         "json", "jsonb", "bit", "varbit", "xml", "money", "binary", "varbinary", "sqlserver_money",
         "sqlserver_bit", "int16", "sbyte", "byte", "uint4", "uint8", "inet", "cidr", "macaddr", "macaddr8",
@@ -111,18 +111,21 @@ internal static class PgBinaryResultCodecs
         }
         if (bytes.Length < 12 + 8 * dimensions) throw Invalid();
         long total = 1;
-        var lower = 0;
+        var lengths = new int[dimensions];
+        var lowers = new int[dimensions];
+        var hasBounds = false;
         for (var i = 0; i < dimensions; i++)
         {
             var length = ReadInt32(bytes, 12 + 8 * i);
             var bound = ReadInt32(bytes, 16 + 8 * i);
             if (length < 0) throw Invalid();
+            lengths[i] = length; lowers[i] = bound;
+            if (bound != 1) hasBounds = true;
             total *= length;
             if (total > MaxArrayElements) throw Invalid();
-            if (i == 0) lower = bound;
         }
-        if (dimensions != 1) throw new NotSupportedException("A multi-dimensional array value is unsupported.");
-        var offset = 12 + 8;
+        if (total == 0) return "{}";
+        var offset = 12 + 8 * dimensions;
         var parts = new List<string>((int)total);
         for (var i = 0; i < total; i++)
         {
@@ -140,12 +143,30 @@ internal static class PgBinaryResultCodecs
             parts.Add(QuoteArrayElement(text));
         }
         if (offset != bytes.Length) throw Invalid();
-        var body = "{" + string.Join(",", parts) + "}";
-        if (lower == 1 || total == 0) return body;
-        var upper = (long)lower + total - 1;
-        if (upper is < int.MinValue or > int.MaxValue) throw Invalid();
-        return "[" + lower.ToString(CultureInfo.InvariantCulture) + ":" +
-            ((int)upper).ToString(CultureInfo.InvariantCulture) + "]=" + body;
+        var index = 0;
+        var body = FormatArray(parts, lengths, 0, ref index);
+        if (!hasBounds) return body;
+        var prefix = new StringBuilder();
+        for (var i = 0; i < dimensions; i++)
+        {
+            var upper = (long)lowers[i] + lengths[i] - 1;
+            if (upper is < int.MinValue or > int.MaxValue) throw Invalid();
+            prefix.Append('[').Append(lowers[i].ToString(CultureInfo.InvariantCulture)).Append(':')
+                .Append(((int)upper).ToString(CultureInfo.InvariantCulture)).Append(']');
+        }
+        return prefix.Append('=').Append(body).ToString();
+    }
+
+    static string FormatArray(List<string> parts, int[] lengths, int dimension, ref int index)
+    {
+        var builder = new StringBuilder().Append('{');
+        for (var i = 0; i < lengths[dimension]; i++)
+        {
+            if (i > 0) builder.Append(',');
+            if (dimension == lengths.Length - 1) builder.Append(parts[index++]);
+            else builder.Append(FormatArray(parts, lengths, dimension + 1, ref index));
+        }
+        return builder.Append('}').ToString();
     }
 
     static string CompositeToText(PgTypeCatalog catalog, ReadOnlySpan<byte> bytes, int depth, string? dateStyle, string? intervalStyle)

@@ -15,13 +15,17 @@ public sealed class ComplexBinaryResultLiveTests
         await connection.OpenAsync(token);
         using var command = new KingbaseCommand(
             "SELECT ARRAY['a','b b'], ARRAY[]::int4[], '[2:3]={1,2}'::int4[], " +
-            "CAST(ARRAY[NULL,'a','NULL','b,c'] AS text[])", connection) { BinaryResults = true };
+            "CAST(ARRAY[NULL,'a','NULL','b,c'] AS text[]), ARRAY[[1,2],[3,4]], " +
+            "'[1:2][1:2]={{1,2},{3,4}}'::int4[], '{{a,NULL},{b,c}}'::text[]", connection) { BinaryResults = true };
         using var reader = await command.ExecuteReaderAsync(token);
         Assert.True(await reader.ReadAsync(token));
         Assert.Equal(new[] { "a", "b b" }, Assert.IsType<string[]>(reader.GetValue(0)));
         Assert.Empty(Assert.IsType<int[]>(reader.GetValue(1)));
         Assert.Equal(new[] { 1, 2 }, Assert.IsType<int[]>(reader.GetValue(2)));
         Assert.Equal(new string?[] { null, "a", "NULL", "b,c" }, Assert.IsType<string[]>(reader.GetValue(3)));
+        Assert.Equal(new int[,] { { 1, 2 }, { 3, 4 } }, Assert.IsType<int[,]>(reader.GetValue(4)));
+        Assert.Equal(new int[,] { { 1, 2 }, { 3, 4 } }, Assert.IsType<int[,]>(reader.GetValue(5)));
+        Assert.Equal(new string?[,] { { "a", null }, { "b", "c" } }, Assert.IsType<string[,]>(reader.GetValue(6)));
         Assert.False(await reader.ReadAsync(token));
     });
 
@@ -199,6 +203,71 @@ public sealed class ComplexBinaryResultLiveTests
         Assert.True(await reader.NextResultAsync(token));
         Assert.True(await reader.ReadAsync(token));
         Assert.Equal(7, reader.GetInt32(0));
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BinaryResultsWithStreamingInputParameters(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        var data = Enumerable.Range(0, 10000).Select(i => (byte)(i % 251)).ToArray();
+        foreach (var behavior in new[] { CommandBehavior.Default, CommandBehavior.SequentialAccess })
+        {
+            using var input = new MemoryStream(data, writable: false);
+            using var command = new KingbaseCommand("SELECT :b, CAST(42 AS INT)", connection) { BinaryResults = true };
+            command.Parameters.Add(new KingbaseParameter("b", input) { DbType = DbType.Binary, Size = data.Length });
+            using var reader = await command.ExecuteReaderAsync(behavior, token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(data, reader.GetFieldValue<byte[]>(0));
+            Assert.Equal(42, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(token));
+        }
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BatchBinaryResultsWithStreamingInputParameters(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        var data = Enumerable.Range(0, 4096).Select(i => (byte)(i % 251)).ToArray();
+        foreach (var behavior in new[] { CommandBehavior.Default, CommandBehavior.SequentialAccess })
+        {
+            using var input = new MemoryStream(data, writable: false);
+            using var batch = connection.CreateBatch();
+            var command = new KingbaseBatchCommand("SELECT :b, CAST(7 AS INT)") { BinaryResults = true };
+            command.Parameters.Add(new KingbaseParameter("b", input) { DbType = DbType.Binary, Size = data.Length });
+            batch.BatchCommands.Add(command);
+            using var reader = await batch.ExecuteReaderAsync(behavior, token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(data, reader.GetFieldValue<byte[]>(0));
+            Assert.Equal(7, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(token));
+        }
+    });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    public Task BinaryResultsDecodeNativeIdentifierColumns(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = new KingbaseConnection(settings.ConnectionString);
+        await connection.OpenAsync(token);
+        using var command = new KingbaseCommand(
+            "SELECT CAST('abc' AS pg_catalog.name), CAST('x' AS pg_catalog.char), CAST('1' AS pg_catalog.xid), CAST('2' AS pg_catalog.cid)",
+            connection) { BinaryResults = true };
+        using var reader = await command.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal("abc", reader.GetString(0));
+        Assert.Equal("x", reader.GetString(1));
+        Assert.Equal(1u, reader.GetValue(2));
+        Assert.Equal(2u, reader.GetValue(3));
     });
 
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)

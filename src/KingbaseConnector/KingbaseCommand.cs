@@ -466,8 +466,6 @@ public sealed partial class KingbaseCommand : DbCommand
             if (binaryRequested && (_type != CommandType.Text || multiStatement))
                 throw new NotSupportedException("BinaryResults supports single-statement Text commands.");
             var binaryResults = binaryRequested && !schemaOnly;
-            if (binaryResults && bindings.Parameters.Any(p => p.Value is PgParameterInput))
-                throw new NotSupportedException("BinaryResults with streaming input parameters is not implemented.");
             var usePrepared = !binaryResults && prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                 preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                 !multiStatement && prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
@@ -536,7 +534,7 @@ public sealed partial class KingbaseCommand : DbCommand
                         (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
                     if (candidate.Any(format => format == 1)) formats = candidate;
                 }
-                results = await queries.ExecuteExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
+                results = await queries.ExecuteBinaryExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
                     abortToken, gracefulCaller, formats).ConfigureAwait(false);
             }
             else if (multiStatement && (bindings.Parameters.Count > 0 || keyInfo))

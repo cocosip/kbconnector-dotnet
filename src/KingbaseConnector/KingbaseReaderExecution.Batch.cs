@@ -75,8 +75,6 @@ internal sealed partial class KingbaseReaderExecution
             var binaryResults = command.BinaryResults;
             if (binaryResults && (command.CommandType != CommandType.Text || bindings.IsMultiStatement))
                 throw new NotSupportedException("Batch BinaryResults supports single-statement Text commands.");
-            if (binaryResults && bindings.Parameters.Any(p => p.Value is PgParameterInput))
-                throw new NotSupportedException("Batch BinaryResults with streaming input parameters is not implemented.");
             var statement = command.Prepared;
             var usePrepared = !binaryResults && statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
                 command.PreparedGeneration == _generation && statement.Sql == bindings.Sql && statement.LexicalStatus == status &&

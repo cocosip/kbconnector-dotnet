@@ -84,8 +84,6 @@ public sealed partial class KingbaseCommand
                 IReadOnlyList<short>? resultFormats = null;
                 if (binaryResults)
                 {
-                    if (bindings.Parameters.Any(p => p.Value is PgParameterInput))
-                        throw new NotSupportedException("BinaryResults with streaming input parameters is not implemented.");
                     var described = await queries.DescribeAsync(bindings.Sql, session.Catalog,
                         bindings.Parameters.Select(p => p.TypeOid).ToArray(), caller).ConfigureAwait(false);
                     if (described.Count == 1 && described[0].Columns.Count > 0)

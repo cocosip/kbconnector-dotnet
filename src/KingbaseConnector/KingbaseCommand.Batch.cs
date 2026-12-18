@@ -55,8 +55,6 @@ public sealed partial class KingbaseCommand
                     var binaryResults = command.BinaryResults && operation == Operation.Execute && !schemaOnly;
                     if (binaryResults && (command.CommandType != CommandType.Text || bindings.IsMultiStatement))
                         throw new NotSupportedException("Batch BinaryResults supports single-statement Text commands.");
-                    if (binaryResults && bindings.Parameters.Any(p => p.Value is PgParameterInput))
-                        throw new NotSupportedException("Batch BinaryResults with streaming input parameters is not implemented.");
                     largeObjectControl = bindings.InvalidatesLargeObjects || bindings.ChangesLargeObjectScopes;
                     checkCancellation();
                     if (operation == Operation.Prepare)
@@ -100,7 +98,7 @@ public sealed partial class KingbaseCommand
                                     (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
                                 if (candidate.Any(format => format == 1)) formats = candidate;
                             }
-                            results = await queries.ExecuteExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
+                            results = await queries.ExecuteBinaryExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
                                 token, resultFormats: formats).ConfigureAwait(false);
                         }
                         else if (schemaOnly)

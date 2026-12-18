@@ -12,7 +12,7 @@ internal static class PgBinaryCopyTypeCodec
     const uint UnknownOid = 705;
     static readonly HashSet<string> Scalar = new(StringComparer.Ordinal)
     {
-        "bool", "int2", "int4", "int8", "oid", "float4", "float8", "text", "varchar", "bpchar",
+        "bool", "int2", "int4", "int8", "oid", "xid", "cid", "float4", "float8", "text", "varchar", "bpchar", "name", "char",
         "bytea", "uuid", "numeric", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
         "json", "jsonb", "bit", "varbit", "xml", "money", "binary", "varbinary", "sqlserver_money",
         "sqlserver_bit", "int16", "sbyte", "byte", "uint4", "uint8", "inet", "cidr", "macaddr", "macaddr8",
@@ -139,7 +139,8 @@ internal static class PgBinaryCopyTypeCodec
 
     static byte[] EncodeArray(PgTypeCatalog catalog, PgTypeDescription type, object value, int budget)
     {
-        if (value is not Array array || array.Rank != 1) throw new InvalidCastException("A binary COPY array value requires a one-dimensional Array.");
+        if (value is not Array array || array.Rank is < 1 or > 6)
+            throw new InvalidCastException("A binary COPY array value requires a one- to six-dimensional Array.");
         var elementOid = type.ElementTypeOid;
         if (!catalog.ByOid.TryGetValue(elementOid, out var elementType)) throw new NotSupportedException("The binary COPY array element type is unavailable.");
         if (array.Length > MaxArrayElements) throw new ArgumentException("Binary COPY array values exceed the element limit.");
@@ -150,12 +151,14 @@ internal static class PgBinaryCopyTypeCodec
             PgBinary.WriteInt32(empty, 0, 0); PgBinary.WriteInt32(empty, 4, 0); PgBinary.WriteInt32(empty, 8, unchecked((int)elementOid));
             return empty;
         }
+        var lengths = new int[array.Rank];
+        for (var i = 0; i < lengths.Length; i++) lengths[i] = array.GetLength(i);
         var payloads = new byte[]?[array.Length];
-        long total = 12 + 8;
+        long total = 12 + 8L * array.Rank;
         var hasNull = false;
         for (var i = 0; i < array.Length; i++)
         {
-            var item = array.GetValue(i);
+            var item = array.GetValue(Indices(i, lengths));
             if (item is null or DBNull)
             {
                 if (elementClr.IsValueType) throw new NotSupportedException("A NULL array element requires a reference element type.");
@@ -170,10 +173,14 @@ internal static class PgBinaryCopyTypeCodec
             if (total > budget) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
         }
         var result = new byte[total];
-        PgBinary.WriteInt32(result, 0, 1); PgBinary.WriteInt32(result, 4, hasNull ? 1 : 0);
+        PgBinary.WriteInt32(result, 0, array.Rank); PgBinary.WriteInt32(result, 4, hasNull ? 1 : 0);
         PgBinary.WriteInt32(result, 8, unchecked((int)elementOid));
-        PgBinary.WriteInt32(result, 12, array.Length); PgBinary.WriteInt32(result, 16, 1);
-        var offset = 20;
+        for (var i = 0; i < lengths.Length; i++)
+        {
+            PgBinary.WriteInt32(result, 12 + 8 * i, lengths[i]);
+            PgBinary.WriteInt32(result, 16 + 8 * i, 1);
+        }
+        var offset = 12 + 8 * lengths.Length;
         for (var i = 0; i < array.Length; i++)
         {
             var bytes = payloads[i];
@@ -303,17 +310,18 @@ internal static class PgBinaryCopyTypeCodec
             return Array.CreateInstance(elementClr, 0);
         }
         if (bytes.Length < 12 + 8 * dimensions) throw Invalid();
+        var lengths = new int[dimensions];
         long total = 1;
         for (var i = 0; i < dimensions; i++)
         {
             var length = PgBinary.ReadInt32(bytes, 12 + 8 * i);
             if (length < 0) throw Invalid();
+            lengths[i] = length;
             total *= length;
             if (total > MaxArrayElements) throw Invalid();
         }
-        if (dimensions != 1) throw new NotSupportedException("A multi-dimensional array value is unsupported.");
-        var values = Array.CreateInstance(elementClr, (int)total);
-        var offset = 20;
+        var values = Array.CreateInstance(elementClr, lengths);
+        var offset = 12 + 8 * dimensions;
         for (var i = 0; i < total; i++)
         {
             if (offset + 4 > bytes.Length) throw Invalid();
@@ -326,10 +334,21 @@ internal static class PgBinaryCopyTypeCodec
             }
             if (length < 0 || length > bytes.Length - offset) throw Invalid();
             var item = Decode(catalog, elementOid, bytes.AsSpan(offset, length).ToArray());
-            values.SetValue(item, i); offset += length;
+            values.SetValue(item, Indices((int)i, lengths)); offset += length;
         }
         if (offset != bytes.Length) throw Invalid();
         return values;
+    }
+
+    static int[] Indices(int flat, int[] lengths)
+    {
+        var indices = new int[lengths.Length];
+        for (var i = lengths.Length - 1; i >= 0; i--)
+        {
+            indices[i] = flat % lengths[i];
+            flat /= lengths[i];
+        }
+        return indices;
     }
 
     static string[] DecodeComposite(PgTypeCatalog catalog, PgTypeDescription type, byte[] bytes)

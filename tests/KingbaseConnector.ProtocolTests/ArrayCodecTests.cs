@@ -42,7 +42,8 @@ public sealed class ArrayCodecTests
     public async Task NestedAndNullElementsRejectWithTheReason()
     {
         var codecs = new PgTextCodecs(await Catalog());
-        Assert.Throws<NotSupportedException>(() => codecs.Decode(Int4Array, "{{1,2},{3,4}}"));
+        Assert.Equal(new int[,] { { 1, 2 }, { 3, 4 } }, Assert.IsType<int[,]>(codecs.Decode(Int4Array, "{{1,2},{3,4}}")));
+        Assert.Equal("{{\"1\",\"2\"},{\"3\",\"4\"}}", codecs.Encode(Int4Array, new int[,] { { 1, 2 }, { 3, 4 } }));
         Assert.Throws<NotSupportedException>(() => codecs.Decode(Int4Array, "{1,NULL}"));
         Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "{1,2"));
     }
@@ -65,7 +66,7 @@ public sealed class ArrayCodecTests
         Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[a:3]={1,2}"));
         Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2:3]={1,2}x"));
         Assert.Throws<FormatException>(() => codecs.Decode(Int4Array, "[2147483647:2147483648]={1}"));
-        Assert.Throws<NotSupportedException>(() => codecs.Decode(Int4Array, "[1:2][1:2]={{1,2},{3,4}}"));
+        Assert.Equal(new int[,] { { 1, 2 }, { 3, 4 } }, Assert.IsType<int[,]>(codecs.Decode(Int4Array, "[1:2][1:2]={{1,2},{3,4}}")));
     }
 
     [Fact]
