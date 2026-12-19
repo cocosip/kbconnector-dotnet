@@ -1,6 +1,6 @@
 # KingbaseConnector Feature and Version Difference Matrix
 
-Baseline date: 2026-11-23. Last updated: 2026-11-25. Status: requirements baseline; current implementation and acceptance are maintained in the progress tracker. Repository: `kbconnector-dotnet`.
+Baseline date: 2026-11-23. Last updated: 2026-12-19. Status: requirements baseline; current implementation and acceptance are maintained in the progress tracker. Repository: `kbconnector-dotnet`.
 
 Related documents: [unified driver design](kbconnector-design.md), [official DLL evidence inventory](reference/official-driver-inventory.json), [developer guide](kbconnector-development.md), and [development progress](kbconnector-development-progress.md). Complete V9 before extending support to V8; this matrix does not claim that V8 is supported.
 
@@ -254,7 +254,7 @@ Every item in this section must cover input binding, result reads, NULL, and err
 
 ### 4.5 COPY, Large Objects, and Notifications
 
-B01-B04 and B06 concern verified PG profiles; initial MySQL-wire coverage does not expose these PG protocol APIs. B05 ordinary LOB binding requires separate native-endpoint acceptance.
+B01-B04 and B06 concern verified PG-wire profiles; there is no native MySQL-wire backend. B05 ordinary LOB binding remains conditional on profile acceptance.
 
 | ID | Feature | Official evidence / version differences | New driver contract and key acceptance requirements | Scope / stage |
 | --- | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
 # KingbaseConnector Development Progress
 
-Last updated: 2026-12-18.
+Last updated: 2026-12-19.
 
 This is the current implementation and acceptance tracker. Requirements are defined in the [feature matrix](kbconnector-feature-matrix.md); implementation rules are in the [development guide](kbconnector-development.md) and public contracts in the [feature guide](feature-guide.md).
 
@@ -88,6 +88,12 @@ The following are still missing or incomplete; the IDs are the feature-matrix ro
 - **G04/G05/G07/G09/G11**: hosted Windows/Linux CI, ARM64/.NET Framework hosts, full security/failure/resource stress, publication/licensing/compatibility acceptance and complete effective-configuration acceptance remain open.
 - **V8 (V01–V04)**: deferred until the V9 gate; no V8 implementation/adaptation is claimed.
 
+### 3.5 Code-level contract gaps
+
+- **DbDataSource direct commands (net8.0+)**: `KingbaseDataSource.CreateDbCommand` throws `NotSupportedException`; callers must create and open a connection first. The design section 5.4 records this limit and `DataSourceTests.BuildSnapshotsConfigurationAndCreatesIndependentClosedConnections` asserts the rejection (see [DataSourceTests.cs](../tests/KingbaseConnector.UnitTests/DataSourceTests.cs#L11-L32) and [KingbaseDataSource.cs](../src/KingbaseConnector/KingbaseDataSource.cs#L39-L40)); no success path exists or is tested.
+- **Prepared execution with `BinaryResults`**: when `BinaryResults` is enabled, `KingbaseCommand` execution bypasses prepared and automatic-prepared statements and clears the command's prepared reference (see [KingbaseCommand.cs](../src/KingbaseConnector/KingbaseCommand.cs#L465-L496) and [KingbaseCommand.Batch.cs](../src/KingbaseConnector/KingbaseCommand.Batch.cs#L56-L90)); `PgQuerySession.BeginRowsAsync` rejects prepared statements combined with result formats ([PgQuerySession.Rows.cs](../src/KingbaseConnector/Protocol/PgQuerySession.Rows.cs#L19-L20)). `BinaryResults` remains limited to single-statement `Text` commands and `KingbaseBatchCommand` batch items. No loopback or LIVE test covers `Prepare`/`Unprepare` combined with `BinaryResults`, and the feature guide does not state this limitation.
+- **Non-PostgreSQL transaction chaining**: `PgParameterPlan` rejects `COMMIT`/`ROLLBACK ... AND CHAIN` with `NotSupportedException` outside PostgreSQL compatibility mode ([PgParameterPlan.cs](../src/KingbaseConnector/Protocol/PgParameterPlan.cs#L255-L256)). The planner-level rejection is covered for Oracle, MySQL and SQL Server by `CompatibilityParameterPlanTests.UnverifiedNonPgTransactionChainingRejects` ([CompatibilityParameterPlanTests.cs](../tests/KingbaseConnector.ProtocolTests/CompatibilityParameterPlanTests.cs#L73-L77)); mode-specific transaction chaining is not implemented and has no end-to-end command test.
+
 ## 4. Missing tests and verification gaps (explicit)
 
 ### 4.1 Real-server LIVE coverage and remaining gaps
@@ -116,6 +122,7 @@ Remaining LIVE gaps:
 
 ### 4.2 Offline/loopback tests still missing
 
+- Code-level contract gaps (section 3.5): `DbDataSource.CreateDbCommand` has only a rejection assertion and no success-path test; `BinaryResults` combined with explicit/automatic preparation or `Unprepare` is untested for commands and batches; non-PostgreSQL `COMMIT`/`ROLLBACK AND CHAIN` has planner-level rejection coverage but no command-level test.
 - Client certificates: wrong-password/wrong-key error paths and combined/encrypted PEM behavior on non-Windows and Standard runtime probes; Windows `net10.0` loopback covers encrypted and combined PEM files, and live server-auth TLS now passes, but real mutual client-certificate TLS still lacks server `clientcert` configuration.
 - Localized money: manual LIVE probes cover `en_GB.UTF-8` and `zh_CN.UTF-8` symbol output; letter-code locales are unavailable on the supplied servers, and money-domain/`sys.smallmoney` cases remain open. Letter-code edge forms are covered offline.
 - Binary results/COPY: loopback and four-mode LIVE cover opt-in buffered and `SequentialAccess` binary results for int4/bytea/text, native MySQL/SQLServer `sys.binary`/`sys.varbinary`, scalar types through int4/int8/bool/text/bytea/uuid/numeric/temporal/network/bit/money/json/XML, generic and provider-specific arrays up to six dimensions, declared composites, anonymous records, ranges, enum/set labels and interval (when IntervalStyle is postgres/kingbase/iso_8601), including `KingbaseBatchCommand.BinaryResults` buffered and streaming batch items and streaming input parameters. Catalog-named binary COPY round-trips arrays including 2D arrays (PG/Oracle/MySQL), ranges (all four modes), composites (all four modes), enum/domain/native identifiers/vectors (PG), geometry (PG), full-text (PG) and jsonpath/pg_lsn (PG) live; raw and typed field-level binary COPY import/export streams are LIVE-covered in all four modes. Binary result `GetStream`/`GetTextReader` field streams are LIVE-covered in all four modes. Offline codec tests cover array layouts, multi-dimensional round-trips, provider composite arrays, custom mappings, nulls, budgets and malformed bytes, and loopback tests cover 128-row streaming binary results, malformed-field retirement, streaming input with result formats and field-level binary COPY import/export. Remaining `reg*` binary layouts and unverified extension families remain open.
@@ -172,7 +179,7 @@ Remaining LIVE gaps:
 
 E252 verification commands/results are recorded in section 1; focused `DataReaderTests`, `TargetSessionAttributesTests`, `MultirangeCodecTests`, `RangeInferenceLiveTests`, `HoldableCursorLiveTests`, `CompositeCodecLiveTests`, `BinaryResultExecutionTests`, `PgBinaryResultCodecTests`, `PgBinaryCopyTypeCodecTests`, `ArrayCodecTests`, `RecordCodecTests`, `CustomMappingTests`, `CopyExecutionTests`, `CustomMappingLiveTests`, `MultiplexingLiveTests`, `GeometryBinaryLiveTests`, `FullTextBinaryLiveTests`, `ComplexBinaryResultLiveTests`, `ComplexBinaryCopyLiveTests`, `MultiStatementExecutionTests`, `MultiStatementLiveTests`, `BinaryTypeLiveTests`, `PackageDeriveParametersTests`, `PackageRoutineLiveTests`, `RoutineOutputExecutionTests`, `TargetSessionAttributesLiveTests`, `TlsLiveTests`, `RangeNetworkLiveTests` and `NetworkValueLiveTests` pass. Earlier increment rows are retained here as a concise changelog only; detailed historical slice logs are intentionally not kept in this tracker.
 
-One final full LIVE run hit the previously observed transient Oracle `GracefulCancelLiveTests.StreamingReaderCancellationDrainsAndKeepsTheBackendSession` timeout; the immediate full rerun passed **899/899** with no code change.
+An earlier full LIVE run hit the previously observed transient Oracle `GracefulCancelLiveTests.StreamingReaderCancellationDrainsAndKeepsTheBackendSession` timeout; the immediate full rerun passed without a code change. The current 2026-12-18 baseline is recorded in section 1 (904/904).
 
 ## 6. Historical profiles and unresolved dependencies
 
