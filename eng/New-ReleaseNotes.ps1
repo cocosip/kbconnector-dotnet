@@ -13,9 +13,10 @@ function Invoke-Git([string[]]$Arguments) {
 $root = Invoke-Git @('rev-parse', '--show-toplevel')
 [xml]$properties = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
 $version = [string]$properties.Project.PropertyGroup.Version
-$versionPattern = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+$stablePattern = '(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+$versionPattern = "$stablePattern(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 if ($version -cnotmatch "\A$versionPattern\z" -or ($Tag -cne "v$version" -and $Tag -cne $version)) {
-    throw 'The release tag must match the standard major.minor.patch project version, with an optional v prefix.'
+    throw 'The release tag must match the standard project version with an optional prerelease suffix and v prefix.'
 }
 $commit = Invoke-Git @('rev-parse', '--verify', "refs/tags/$Tag^{commit}")
 if ($commit -cne (Invoke-Git @('rev-parse', 'HEAD'))) { throw 'The release tag must point to HEAD.' }
@@ -25,8 +26,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Release notes require a clean tracked working 
 $previous = $null
 $parents = (Invoke-Git @('rev-list', '--parents', '-n', '1', $commit)).Split(' ')
 if ($parents.Count -gt 1) {
-    # Exact patterns exclude checkpoint/prerelease tags, including numeric-looking names.
-    $tags = @(Invoke-Git @('tag', '--list') | Where-Object { $_ -cmatch "\Av?$versionPattern\z" })
+    # Release-history boundaries are final releases only; checkpoints and prerelease tags are skipped.
+    $tags = @(Invoke-Git @('tag', '--list') | Where-Object { $_ -cmatch "\Av?$stablePattern\z" })
     if ($tags.Count -gt 0) {
         $describe = @('describe', '--tags', '--abbrev=0')
         foreach ($candidate in $tags) { $describe += @('--match', $candidate) }

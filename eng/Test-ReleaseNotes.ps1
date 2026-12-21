@@ -57,21 +57,27 @@ try {
     Assert-Rejected v0.2.0 missing-tag.md
     Invoke-Git @('commit', '--quiet', '--allow-empty', '-m', 'Unreleased change')
     Assert-Rejected 0.2.0 wrong-commit.md
-    Set-Content Directory.Build.props '<Project><PropertyGroup><Version>0.3.0-dev</Version></PropertyGroup></Project>'
-    Invoke-Git @('add', 'Directory.Build.props')
-    Invoke-Git @('commit', '--quiet', '-m', 'Invalid prerelease version')
-    Invoke-Git @('tag', 'v0.3.0-dev')
-    Assert-Rejected v0.3.0-dev invalid-prerelease.md
     Set-Content Directory.Build.props '<Project><PropertyGroup><Version>0.3.0</Version></PropertyGroup></Project>'
     Invoke-Git @('add', 'Directory.Build.props')
     Invoke-Git @('commit', '--quiet', '-m', 'Prepare standard release')
     Invoke-Git @('tag', 'v0.3.0')
     & $generator -Tag v0.3.0 -OutputPath stable.md
     Assert-Contains (Get-Content stable.md -Raw) 'compare/0.2.0...v0.3.0'
+    Set-Content Directory.Build.props '<Project><PropertyGroup><Version>0.3.1-rc.1</Version></PropertyGroup></Project>'
+    Invoke-Git @('add', 'Directory.Build.props')
+    Invoke-Git @('commit', '--quiet', '-m', 'Prerelease candidate')
+    Invoke-Git @('tag', '0.3.1-rc.1')
+    & $generator -Tag 0.3.1-rc.1 -OutputPath prerelease.md
+    $prerelease = Get-Content prerelease.md -Raw
+    Assert-Contains $prerelease 'KingbaseConnector 0.3.1-rc.1'
+    Assert-Contains $prerelease 'Prerelease candidate'
+    Assert-Contains $prerelease 'dotnet add package KingbaseConnector --version 0.3.1-rc.1'
+    Assert-Contains $prerelease 'compare/v0.3.0...0.3.1-rc.1'
+    Assert-Rejected v0.3.1-rc.2 invalid-prerelease-tag.md
     Set-Content Directory.Build.props '<Project><PropertyGroup><Version>0.4.0</Version></PropertyGroup></Project>'
     Invoke-Git @('tag', 'v0.4.0')
     Assert-Rejected v0.4.0 dirty-version.md
-    Write-Host 'PASS: release notes (first/subsequent, annotated/lightweight, standard versions, history, invalid tag/commit/dirty source).'
+    Write-Host 'PASS: release notes (first/subsequent, annotated/lightweight, standard/prerelease versions, history, invalid tag/commit/dirty source).'
 }
 finally {
     Pop-Location

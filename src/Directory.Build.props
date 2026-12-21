@@ -1,0 +1,14 @@
+<Project>
+  <Import Project="../Directory.Build.props" />
+  <PropertyGroup>
+    <Authors>KingbaseConnector contributors</Authors>
+    <RepositoryUrl>https://github.com/cocosip/kbconnector-dotnet</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>https://github.com/cocosip/kbconnector-dotnet</PackageProjectUrl>
+    <PackageTags>KingbaseES;ADO.NET;database;PostgreSQL;SQL Server;MySQL;Oracle</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

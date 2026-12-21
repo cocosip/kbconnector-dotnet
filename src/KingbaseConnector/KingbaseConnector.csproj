@@ -3,12 +3,9 @@
     <TargetFrameworks>netstandard2.0;netstandard2.1;net8.0;net9.0;net10.0</TargetFrameworks>
     <IsPackable>true</IsPackable>
     <PackageId>KingbaseConnector</PackageId>
-    <Description>Independent managed ADO.NET driver for KingbaseES. Development build.</Description>
-    <RepositoryUrl>https://github.com/cocosip/kbconnector-dotnet</RepositoryUrl>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Description>Experimental managed ADO.NET driver for KingbaseES. See the package README for current validation and capability limits.</Description>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="../../README.md" Pack="true" PackagePath="/" />
     <InternalsVisibleTo Include="KingbaseConnector.UnitTests" />
     <InternalsVisibleTo Include="KingbaseConnector.ProtocolTests" />
     <InternalsVisibleTo Include="KingbaseConnector.IntegrationTests" />
