@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace KingbaseConnector.Protocol;
@@ -14,16 +15,20 @@ internal sealed class PgTransport : IDisposable
     readonly Stream _stream;
     readonly PgCertificateTrust? _trust;
     readonly X509Certificate2? _clientCertificate;
+    readonly byte[]? _channelBinding;
     int _disposed;
 
-    PgTransport(TcpClient client, Stream stream, PgCertificateTrust? trust, X509Certificate2? clientCertificate)
+    PgTransport(TcpClient client, Stream stream, PgCertificateTrust? trust, X509Certificate2? clientCertificate, byte[]? channelBinding)
     {
         _client = client; _socket = client.Client; _stream = stream; _trust = trust; _clientCertificate = clientCertificate;
+        _channelBinding = channelBinding;
     }
 
     PgTransport(Socket socket, Stream stream) { _socket = socket; _stream = stream; }
 
     internal Stream Stream => Volatile.Read(ref _disposed) == 0 ? _stream : throw new ObjectDisposedException(nameof(PgTransport));
+    /// <summary>RFC 5929 tls-server-end-point hashes for SCRAM channel binding; null without TLS.</summary>
+    internal byte[]? ChannelBindingToken => _channelBinding;
 
     /// <summary>True when SO_KEEPALIVE is enabled on the socket this transport owns.</summary>
     internal bool IsKeepAliveEnabled => _socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive) is int enabled && enabled != 0;
@@ -101,6 +106,7 @@ internal sealed class PgTransport : IDisposable
         Stream? connectedStream = null;
         PgCertificateTrust? certificateTrust = null;
         X509Certificate2? clientCertificateValue = null;
+        byte[]? channelBinding = null;
         try
         {
             if (rootCertificate.Length != 0) certificateTrust = await PgCertificateTrust.LoadAsync(rootCertificate, cancellationToken).ConfigureAwait(false);
@@ -144,10 +150,11 @@ internal sealed class PgTransport : IDisposable
                     await ssl.AuthenticateAsClientAsync(host, clientCertificates, SslProtocols.None, false).ConfigureAwait(false);
 #endif
                     if (!ssl.IsEncrypted || !ssl.IsSigned) throw new IOException("The PG TLS stream is not protected.");
+                    channelBinding = CreateChannelBinding(ssl.RemoteCertificate);
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            return new PgTransport(client, connectedStream, certificateTrust, clientCertificateValue);
+            return new PgTransport(client, connectedStream, certificateTrust, clientCertificateValue, channelBinding);
         }
         catch
         {
@@ -158,6 +165,20 @@ internal sealed class PgTransport : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             throw;
         }
+    }
+
+    static byte[] CreateChannelBinding(X509Certificate? certificate)
+    {
+        if (certificate is null) throw new IOException("The PG TLS server certificate is unavailable for channel binding.");
+        var raw = certificate.GetRawCertData();
+        var algorithm = certificate is X509Certificate2 modern ? modern.SignatureAlgorithm?.Value : null;
+        using HashAlgorithm hash = algorithm switch
+        {
+            "1.2.840.113549.1.1.12" or "1.2.840.10045.4.3.3" => SHA384.Create(),
+            "1.2.840.113549.1.1.13" or "1.2.840.10045.4.3.4" => SHA512.Create(),
+            _ => SHA256.Create()
+        };
+        return hash.ComputeHash(raw);
     }
 
     static async Task<X509Certificate2> LoadClientCertificateAsync(string path, string password, string keyPath, CancellationToken token)

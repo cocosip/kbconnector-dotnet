@@ -228,9 +228,9 @@ internal sealed partial class KingbaseReaderExecution
         {
             var type = _session!.Catalog.ByOid[Header!.Columns[ordinal].TypeOid];
             if (_mappings.TryGetByServerType(type, out _))
-                return _mappings.MapFromProvider(type, codecs.DecodeStreaming(type.Oid, _value, Header.DateStyle, Header.IntervalStyle, true))!;
+                return _mappings.MapFromProvider(type, codecs.DecodeStreaming(type.Oid, _value, Header.DateStyle, Header.IntervalStyle, true, Header.Columns[ordinal].TypeModifier))!;
         }
-        return codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, provider);
+        return codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, provider, Header.Columns[ordinal].TypeModifier);
     }, token);
     internal Task<T> TypedValueAsync<T>(int ordinal, PgTextCodecs codecs, PgTypeDescription type, CancellationToken token) => RunAsync(async call =>
     {
@@ -238,9 +238,9 @@ internal sealed partial class KingbaseReaderExecution
             if (_mappings is not null && _mappings.TryGetByServerType(type, out var mapping) &&
                 (typeof(T) == mapping.ClrType || typeof(T).IsAssignableFrom(mapping.ClrType)))
                 return (T)_mappings.MapFromProvider(type,
-                    codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, true))!;
+                    codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, true, Header.Columns[ordinal].TypeModifier))!;
             return KingbaseDataReader.ConvertFieldValue<T>(type,
-                provider => codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, provider), codecs.ResolveName(type.Oid));
+                provider => codecs.DecodeStreaming(type.Oid, _value, Header!.DateStyle, Header.IntervalStyle, provider, Header.Columns[ordinal].TypeModifier), codecs.ResolveName(type.Oid));
     }, token);
     async Task MaterializeAsync(int ordinal, CancellationToken token)
     {

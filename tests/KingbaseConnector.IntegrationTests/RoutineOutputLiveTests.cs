@@ -8,14 +8,16 @@ public sealed class RoutineOutputLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task StreamingFunctionOutputMapsAcrossSupportedModes(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
             using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
-            await Execute(connection,
-                "CREATE FUNCTION pg_temp.kbc_stream_out(value int, OUT doubled int) AS $$ SELECT $1 * 2 $$ LANGUAGE sql", token);
+            await Execute(connection, mode == KingbaseCompatibilityMode.MySql
+                ? "CREATE FUNCTION pg_temp.kbc_stream_out(value int, OUT doubled int) AS $$ BEGIN doubled := value * 2; END $$ LANGUAGE plpgsql"
+                : "CREATE FUNCTION pg_temp.kbc_stream_out(value int, OUT doubled int) AS $$ SELECT $1 * 2 $$ LANGUAGE sql", token);
             using var command = new KingbaseCommand("pg_temp.kbc_stream_out", connection) { CommandType = CommandType.StoredProcedure };
             command.Parameters.AddWithValue("value", 21);
             var doubled = new KingbaseParameter("doubled", DbType.Int32) { Direction = ParameterDirection.Output };
@@ -32,14 +34,16 @@ public sealed class RoutineOutputLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task BatchFunctionOutputAndTableDirectMapInOrder(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
             using var connection = new KingbaseConnection(settings.ConnectionString);
             await connection.OpenAsync(token);
-            await Execute(connection,
-                "CREATE FUNCTION pg_temp.kbc_batch_double(value int, OUT doubled int) AS $$ SELECT $1 * 2 $$ LANGUAGE sql", token);
+            await Execute(connection, mode == KingbaseCompatibilityMode.MySql
+                ? "CREATE FUNCTION pg_temp.kbc_batch_double(value int, OUT doubled int) AS $$ BEGIN doubled := value * 2; END $$ LANGUAGE plpgsql"
+                : "CREATE FUNCTION pg_temp.kbc_batch_double(value int, OUT doubled int) AS $$ SELECT $1 * 2 $$ LANGUAGE sql", token);
             await Execute(connection, "CREATE TEMP TABLE kb_batch_items (id integer)", token);
             await Execute(connection, "INSERT INTO kb_batch_items (id) VALUES (1)", token);
             await Execute(connection, "INSERT INTO kb_batch_items (id) VALUES (2)", token);

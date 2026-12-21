@@ -21,11 +21,11 @@ Only the tag-push publish job requests `id-token: write` and `contents: write`. 
 
 ## Preparing a release
 
-1. Update `<Version>` in `Directory.Build.props`. Add optional migration/scope notes at `docs/release-notes/<Version>.md`.
+1. Update `<Version>` in `Directory.Build.props`.
 2. Run `./eng/verify.ps1 -ContinuousIntegration`, review the change, and commit on master.
 3. Create and push an annotated or lightweight tag equal to the version, optionally prefixed with lowercase `v`, at that commit. Publishing the tag starts the release workflow.
 
-`eng/New-ReleaseNotes.ps1` rejects a mismatched/nonstandard version, a missing tag, a tag not pointing to HEAD, or uncommitted tracked changes. It selects an earlier reachable standard-version tag, excludes merge commits, adds only the current version's migration notes, and links to the tagged progress/compatibility scope. Without an earlier release, it includes the initial history. Numeric-looking checkpoint and prerelease tags are excluded from release history boundaries.
+`eng/New-ReleaseNotes.ps1` rejects a mismatched/nonstandard version, a missing tag, a tag not pointing to HEAD, or uncommitted tracked changes. It selects an earlier reachable standard-version tag, excludes merge commits, builds release notes from the commit history, and links to the tagged progress/compatibility scope. Without an earlier release, it includes the initial history. Numeric-looking checkpoint and prerelease tags are excluded from release history boundaries.
 
 Generated notes live at `artifacts/packages/RELEASE_NOTES.md`. The workflow artifact contains those notes, the two packages and `Assert-PackageVersions.ps1`; GitHub Release assets contain the notes/packages. NuGet pushes use `--skip-duplicate` for a retry after partial publication; GitHub Release creation reports an error if the release already exists. Recover an existing release explicitly rather than replacing its notes/assets automatically.
 

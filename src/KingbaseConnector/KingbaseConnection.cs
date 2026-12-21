@@ -130,7 +130,8 @@ public sealed partial class KingbaseConnection : DbConnection
             Notify(ConnectionState.Connecting, ConnectionState.Open);
             KingbaseConnectorEventSource.Log.ConnectionOpened(_id, _session!.Identity.EffectiveMode.ToString(), _lease is not null);
             // An ambient TransactionScope owns one local transaction from Open until the scope completes.
-            if (claimedEnlistment is null && System.Transactions.Transaction.Current is { } current) EnlistTransaction(current);
+            if (snapshot.Enlist && claimedEnlistment is null && System.Transactions.Transaction.Current is { } current)
+                EnlistTransaction(current);
             if (snapshot.KeepAlive > 0) StartIdleKeepAlive(snapshot.KeepAlive);
 
             void Publish()

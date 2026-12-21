@@ -28,7 +28,15 @@ public sealed class DataSourceTests
         DbDataSource bcl = source;
         using var bclConnection = bcl.CreateConnection();
         Assert.IsType<KingbaseConnection>(bclConnection);
-        Assert.Throws<NotSupportedException>(() => bcl.CreateCommand("SELECT 1"));
+        using var direct = Assert.IsType<KingbaseCommand>(source.CreateCommand("SELECT 1"));
+        Assert.Equal("SELECT 1", direct.CommandText);
+        using var bclCommand = Assert.IsType<KingbaseCommand>(bcl.CreateCommand("SELECT 2"));
+        Assert.Equal("SELECT 2", bclCommand.CommandText);
+        Assert.NotNull(direct.Connection);
+        Assert.Equal(ConnectionState.Closed, direct.Connection!.State);
+        Assert.Throws<InvalidOperationException>(() => direct.Connection = null);
+        direct.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => direct.Connection!.Open());
     }
 
     [Theory]
@@ -82,6 +90,7 @@ public sealed class DataSourceTests
         if (asynchronous) await source.DisposeAsync(); else source.Dispose();
         source.Dispose(); await source.DisposeAsync();
         Assert.Throws<ObjectDisposedException>(() => source.CreateConnection());
+        Assert.Throws<ObjectDisposedException>(() => source.CreateCommand("SELECT 1"));
         Assert.Throws<ObjectDisposedException>(() => source.OpenConnection());
         await Assert.ThrowsAsync<ObjectDisposedException>(() => source.OpenConnectionAsync().AsTask());
         await Assert.ThrowsAsync<ObjectDisposedException>(() => connection.OpenAsync());

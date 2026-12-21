@@ -14,11 +14,12 @@ internal static class PgBinaryCopyTypeCodec
     {
         "bool", "int2", "int4", "int8", "oid", "xid", "cid", "float4", "float8", "text", "varchar", "bpchar", "name", "char",
         "bytea", "uuid", "numeric", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
-        "json", "jsonb", "bit", "varbit", "xml", "money", "binary", "varbinary", "sqlserver_money",
+        "json", "jsonb", "bit", "varbit", "mysql_bit", "xml", "money", "binary", "varbinary", "sqlserver_money",
         "sqlserver_bit", "int16", "sbyte", "byte", "uint4", "uint8", "inet", "cidr", "macaddr", "macaddr8",
         "xid8", "jsonpath", "pg_lsn", "point", "line", "lseg", "box", "circle", "path", "polygon", "tsvector", "tsquery",
         "oracle_date", "sqlserver_date", "sqlserver_datetime", "sqlserver_datetime2", "sqlserver_smalldatetime",
-        "sqlserver_time", "mysql_date", "mysql_datetime", "mysql_time", "mysql_timestamp", "mysql_year"
+        "sqlserver_time", "mysql_date", "mysql_datetime", "mysql_time", "mysql_timestamp", "mysql_year",
+        "oracle_yminterval", "oracle_dsinterval"
     };
 
     internal static uint[] ResolveNames(PgTypeCatalog catalog, IReadOnlyList<string> names)

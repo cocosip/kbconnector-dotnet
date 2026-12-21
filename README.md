@@ -2,7 +2,7 @@
 
 KingbaseConnector is an independent, managed ADO.NET driver for KingbaseES. It targets V9.0 and exposes connections, commands, transactions, parameters, readers, batches, DataAdapters and pooling through the standard .NET data APIs.
 
-PG-wire execution covers PostgreSQL, Oracle, MySQL and SQL Server compatibility modes. This is an early development build: package identity and licensing are provisional, and complete server compatibility remains in progress. See the [development progress tracker](docs/kbconnector-development-progress.md) for delivered features, evidence and open limits.
+PG-wire execution covers PostgreSQL, Oracle, MySQL and SQL Server compatibility modes. **0.2.0 is a preview release**: the connector has broad V9 feature coverage and four-mode LIVE acceptance on one V009R001C010 deployment, but full V9 release-gate acceptance, package identity/licensing decisions and the exclusions listed below remain open. See the [development progress tracker](docs/kbconnector-development-progress.md) for delivered features, evidence and open limits.
 
 ## Requirements and verification
 
@@ -13,6 +13,19 @@ The core targets `netstandard2.0`, `netstandard2.1`, `net8.0`, `net9.0` and `net
 ```
 
 This restores, builds, runs offline tests, packs and checks the package assets. Tests do not contact a database by default. The separate [private live suite](docs/live-testing.md) reads process environment configuration.
+
+## 0.2.0 preview scope and known limits
+
+The current code was verified offline on `net8.0`/`net9.0`/`net10.0` and LIVE on four `V009R001C010` instances (PostgreSQL, Oracle, MySQL and SQL Server compatibility modes) over PG-wire on Windows x64 (`net8.0`, `net9.0` and `net10.0`), including direct DataSource commands, explicit/automatic preparation with binary results, transaction chaining, Oracle native YM/DS intervals, `TransactionScope` opt-out and timeout behavior, cursor flows in all four modes, and real password/MD5/SM3/SCRAM-SM3 plus mutual client-certificate authentication with dedicated temporary roles and HBA rules. Earlier/other server builds and non-Windows runtimes remain unverified.
+
+Known protocol/server limits in this preview:
+
+- `ReturnValue` is not supported; routine output parameters map by returned column name and a routine returning no row fails output mapping without overwriting parameter values. SQL Server `CALL` has no INOUT row or return code.
+- `SCRAM-SHA-256-PLUS` with RFC 5929 `tls-server-end-point` channel binding is implemented, loopback-vector tested and LIVE-verified: all four V009R001C010 instances offer `SCRAM-SHA-256-PLUS` and `SCRAM-SHA-256` over TLS, and the final TLS LIVE runs selected PLUS. GSS/SSPI, SM4 password encryption/Chinese-cryptographic TLS, two-phase/distributed transactions and V8 support are not implemented. The supplied servers default to `scram-sha-256` without client-certificate HBA, SM4, GSS/SSPI, standby promotion or prepared transactions; authentication tests require the dedicated profiles described in [live testing](docs/live-testing.md).
+- The supplied profile lacks multirange, SQL Server `datetimeoffset` and `sys.smallmoney`; remaining `reg*` binary layouts and extension families such as `hstore` are not typed binary codecs.
+- Letter-code money locales and broader pool/fault/stress/platform acceptance remain open.
+
+See the [feature-and-acceptance tracker](docs/kbconnector-development-progress.md) for details.
 
 ## Quick start
 
@@ -124,6 +137,7 @@ Common settings; all canonical keys are case-insensitive and accept the common a
 | `SSL Mode` | `VerifyFull` | `Disable`, `Require` or `VerifyFull` |
 | `Root Certificate` | empty | Private CA file for `VerifyFull` |
 | `Pooling` | `true` | Enable the provider connection pool |
+| `Enlist` | `true` | Automatically enlist in ambient `TransactionScope`; `false` opts out while explicit enlistment remains available |
 | `Maximum Pool Size` | `100` | Maximum concurrent leases / configured pool capacity |
 | `Minimum Pool Size` | `0` | Target idle count; warmed and replenished within available capacity |
 | `Timeout` | `15` | Connection/open timeout in seconds; `0` is unlimited |

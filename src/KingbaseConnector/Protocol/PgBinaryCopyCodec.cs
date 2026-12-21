@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Numerics;
 using System.Text;
 
@@ -103,6 +104,8 @@ internal static class PgBinaryCopyCodec
         KingbaseDbType.Cidr => ("pg_catalog.cidr", "cidr"),
         KingbaseDbType.MacAddr => ("pg_catalog.macaddr", "macaddr"),
         KingbaseDbType.MacAddr8 => ("pg_catalog.macaddr8", "macaddr8"),
+        KingbaseDbType.OracleIntervalYm => ("sys.yminterval", "oracle_yminterval"),
+        KingbaseDbType.OracleIntervalDs => ("sys.dsinterval", "oracle_dsinterval"),
         _ => throw new NotSupportedException("This type has no implemented binary COPY codec.")
     };
 
@@ -175,8 +178,30 @@ internal static class PgBinaryCopyCodec
             return lsnBytes;
         }
         if (name == "numeric") return PgBinaryCopyNumeric.Encode(value, budget);
+        if (name is "oracle_yminterval" or "oracle_dsinterval")
+        {
+            if (budget < 16) throw new ArgumentException("Binary COPY row values exceed 1 MiB.");
+            var interval = new byte[16];
+            if (name == "oracle_yminterval")
+            {
+                if (value is not KingbaseIntervalYm ym) throw new InvalidCastException("Binary COPY yminterval input requires KingbaseIntervalYm.");
+                PgBinary.WriteInt32(interval, 12, checked((int)ym.Months));
+            }
+            else
+            {
+                if (value is not KingbaseIntervalDs ds) throw new InvalidCastException("Binary COPY dsinterval input requires KingbaseIntervalDs.");
+                WriteInt64(interval, 0, ds.Nanoseconds);
+                PgBinary.WriteInt32(interval, 8, ds.Days);
+            }
+            return interval;
+        }
         if (PgBinaryCopyTemporal.Supports(name)) return PgBinaryCopyTemporal.Encode(name, value, budget);
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Encode(value, budget);
+        if (name == "mysql_bit")
+        {
+            if (value is not BitArray mysqlBits) throw new InvalidCastException("Binary COPY sys.bit input requires a BitArray.");
+            return PgMySqlBit.Encode(mysqlBits, budget);
+        }
         var length = name switch {
             "bool" when value is bool => 1, "int2" when value is short => 2,
             "int4" when value is int => 4, "int8" when value is long => 8, "oid" or "xid" or "cid" when value is uint => 4,
@@ -249,8 +274,22 @@ internal static class PgBinaryCopyCodec
         }
         if (PgBinaryCopyNetwork.Supports(name)) return PgBinaryCopyNetwork.Decode(name, bytes);
         if (name == "numeric") return PgBinaryCopyNumeric.Decode(bytes);
+        if (name is "oracle_yminterval" or "oracle_dsinterval")
+        {
+            if (bytes.Length != 16) throw Invalid();
+            if (name == "oracle_yminterval")
+            {
+                if (bytes[0] != 0 || bytes[1] != 0 || bytes[2] != 0 || bytes[3] != 0 ||
+                    bytes[4] != 0 || bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 ||
+                    bytes[8] != 0 || bytes[9] != 0 || bytes[10] != 0 || bytes[11] != 0) throw Invalid();
+                return new KingbaseIntervalYm(PgBinary.ReadInt32(bytes, 12));
+            }
+            if (bytes[12] != 0 || bytes[13] != 0 || bytes[14] != 0 || bytes[15] != 0) throw Invalid();
+            return new KingbaseIntervalDs(PgBinary.ReadInt32(bytes, 8), ReadInt64(bytes, 0));
+        }
         if (PgBinaryCopyTemporal.Supports(name)) return PgBinaryCopyTemporal.Decode(name, bytes);
         if (name is "bit" or "varbit") return PgBinaryCopyBits.Decode(bytes);
+        if (name == "mysql_bit") return PgMySqlBit.Decode(bytes);
         var size = name switch
         {
             "bool" or "sbyte" or "byte" => 1, "int2" => 2, "int4" or "oid" or "xid" or "cid" or "float4" or "uint4" => 4,
@@ -627,6 +666,17 @@ internal static class PgBinaryCopyCodec
     static void WriteBigEndian(Stream stream, int value)
     {
         var bytes = new byte[4]; PgBinary.WriteInt32(bytes, 0, value); stream.Write(bytes, 0, 4);
+    }
+    static long ReadInt64(byte[] bytes, int offset)
+    {
+        long value = 0;
+        for (var i = 0; i < 8; i++) value = (value << 8) | bytes[offset + i];
+        return value;
+    }
+    static void WriteInt64(byte[] bytes, int offset, long value)
+    {
+        var unsigned = unchecked((ulong)value);
+        for (var i = 7; i >= 0; i--) { bytes[offset + i] = (byte)unsigned; unsigned >>= 8; }
     }
     static IOException Invalid() => new("Invalid binary COPY value.");
 }

@@ -76,7 +76,7 @@ internal sealed partial class KingbaseReaderExecution
             if (binaryResults && (command.CommandType != CommandType.Text || bindings.IsMultiStatement))
                 throw new NotSupportedException("Batch BinaryResults supports single-statement Text commands.");
             var statement = command.Prepared;
-            var usePrepared = !binaryResults && statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
+            var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, _queries) &&
                 command.PreparedGeneration == _generation && statement.Sql == bindings.Sql && statement.LexicalStatus == status &&
                 statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
             if (!usePrepared) command.Prepared = null;

@@ -252,8 +252,6 @@ internal sealed class PgParameterPlan
         output.Append(sql, copied, sql.Length - copied);
         var planned = output.ToString();
         if (planned.Length >= MaxBytes || PgFrontendMessages.CStringLength(planned) > MaxBytes) throw InvalidPlan();
-        if (anyEndsTransaction && mode != KingbaseCompatibilityMode.PostgreSql)
-            throw new NotSupportedException("Transaction chaining for this compatibility mode is not implemented.");
         return new PgParameterPlan(planned, indexes, anyEndsTransaction, anyInvalidatesLargeObjects,
             anyChangesLargeObjectScopes, firstKeyword, copy?.IsImport, statementCount, statements);
 

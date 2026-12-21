@@ -1,4 +1,5 @@
 using System.Text;
+using System.Security.Cryptography;
 using KingbaseConnector.Protocol;
 using static KingbaseConnector.ProtocolTests.PgTestPeer;
 
@@ -55,6 +56,49 @@ public sealed class PgScramTests
         Assert.False(auth.IsComplete);
         Assert.Null(auth.Process(Auth(0), "user", "pencil"));
         Assert.True(auth.IsComplete);
+    }
+
+    [Fact]
+    public void PlusMechanismBindsTheTlsServerEndpointHashInTheTranscript()
+    {
+        var binding = SHA256.HashData(Encoding.ASCII.GetBytes("test-server-certificate"));
+        var auth = new PgPasswordAuthentication(Nonce, binding);
+        var gs2 = "p=tls-server-end-point,,";
+        var firstBare = "n=user,r=" + Nonce;
+        var initial = gs2 + firstBare;
+        Assert.Equal(Frame('p', Join(Encoding.ASCII.GetBytes("SCRAM-SHA-256-PLUS\0"), Int32(initial.Length), Encoding.ASCII.GetBytes(initial))),
+            auth.Process(Auth(10, "SCRAM-SHA-256\0SCRAM-SHA-256-PLUS\0\0"), "user", "pencil"));
+        var cbindInput = new byte[gs2.Length + binding.Length];
+        Encoding.ASCII.GetBytes(gs2, 0, gs2.Length, cbindInput, 0);
+        Buffer.BlockCopy(binding, 0, cbindInput, gs2.Length, binding.Length);
+        var final = "c=" + Convert.ToBase64String(cbindInput) + ",r=" + ServerNonce;
+        var salted = Rfc2898DeriveBytes.Pbkdf2("pencil", Convert.FromBase64String("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096,
+            HashAlgorithmName.SHA256, 32);
+        var clientKey = HMACSHA256.HashData(salted, Encoding.ASCII.GetBytes("Client Key"));
+        var storedKey = SHA256.HashData(clientKey);
+        var serverKey = HMACSHA256.HashData(salted, Encoding.ASCII.GetBytes("Server Key"));
+        var message = Encoding.ASCII.GetBytes(firstBare + "," + First + "," + final);
+        var clientSignature = HMACSHA256.HashData(storedKey, message);
+        var proof = new byte[32];
+        for (var i = 0; i < proof.Length; i++) proof[i] = (byte)(clientKey[i] ^ clientSignature[i]);
+        var serverSignature = HMACSHA256.HashData(serverKey, message);
+        Assert.Equal(Frame('p', Encoding.ASCII.GetBytes(final + ",p=" + Convert.ToBase64String(proof))),
+            auth.Process(Auth(11, First), "user", "pencil"));
+        Assert.Null(auth.Process(Auth(12, "v=" + Convert.ToBase64String(serverSignature)), "user", "pencil"));
+        Assert.Null(auth.Process(Auth(0), "user", "pencil"));
+        Assert.True(auth.IsComplete);
+    }
+
+    [Fact]
+    public void PlusCapabilitySelectsStandardWhenTheServerDoesNotOfferPlus()
+    {
+        var binding = new byte[32];
+        var available = new PgPasswordAuthentication(Nonce, binding);
+        var first = "n,,n=user,r=" + Nonce;
+        Assert.Equal(Frame('p', Join(Encoding.ASCII.GetBytes("SCRAM-SHA-256\0"), Int32(first.Length), Encoding.ASCII.GetBytes(first))),
+            available.Process(Auth(10, "SCRAM-SHA-256\0\0"), "user", "pencil"));
+        var onlyPlus = new PgPasswordAuthentication();
+        Assert.Throws<NotSupportedException>(() => onlyPlus.Process(Auth(10, "SCRAM-SHA-256-PLUS\0\0"), "user", "pencil"));
     }
 
     [Fact]

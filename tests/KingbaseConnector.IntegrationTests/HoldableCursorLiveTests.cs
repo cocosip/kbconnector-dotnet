@@ -8,6 +8,8 @@ public sealed class HoldableCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task HoldableCursorFetchesForwardAndBackwardAfterCommit(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
@@ -53,6 +55,8 @@ public sealed class HoldableCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task NonHoldableCursorReturnsServerErrorAfterCommitAndKeepsConnectionUsable(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
@@ -89,6 +93,8 @@ public sealed class HoldableCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task HoldableCursorRollbackClosesCursorAndKeepsConnectionUsable(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
@@ -127,6 +133,8 @@ public sealed class HoldableCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task NonHoldableCursorOutsideTransactionReturnsServerErrorAndKeepsConnectionUsable(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {

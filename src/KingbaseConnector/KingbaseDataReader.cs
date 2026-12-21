@@ -136,10 +136,10 @@ public sealed partial class KingbaseDataReader : DbDataReader, IDbColumnSchemaGe
     object DecodeBufferedDefaultValue(int ordinal)
     {
         var column = Column(ordinal);
-        return _codecs.Decode(column.TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
+        return _codecs.Decode(column.TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle, column.TypeModifier);
     }
     public override object GetProviderSpecificValue(int ordinal) => _streaming is not null ? StreamingValueAsync(ordinal, true, CancellationToken.None).GetAwaiter().GetResult()
-        : _codecs.DecodeProviderSpecific(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle);
+        : _codecs.DecodeProviderSpecific(Column(ordinal).TypeOid, RawValue(ordinal), Current!.DateStyle, Current.IntervalStyle, Column(ordinal).TypeModifier);
     Task<object> StreamingValueAsync(int ordinal, bool provider, CancellationToken token) { Column(ordinal); return _streaming!.ValueAsync(ordinal, _codecs, provider, token); }
     public override T GetFieldValue<T>(int ordinal)
     {

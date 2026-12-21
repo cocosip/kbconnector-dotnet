@@ -126,6 +126,33 @@ public sealed class StoredProcedureTests
     }
 
     [Fact]
+    public async Task NoOutputRowPreservesCallerValuesAndKeepsTheSessionUsable()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var connection = new KingbaseConnection(Settings(listener).ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await Initialize(stream, guard.Token);
+            await ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(Join(Frame('1'), Frame('2'), Description(1, Int4, 4),
+                Frame('C', Encoding.ASCII.GetBytes("SELECT 0\0")), Ready()), guard.Token);
+            await ReadExtended(stream, guard.Token);
+            await stream.WriteAsync(Value("42"), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using var missing = new KingbaseCommand("pg_temp.sum", connection) { CommandType = CommandType.StoredProcedure };
+        var output = new KingbaseParameter { ParameterName = "total", Direction = ParameterDirection.Output, Value = 7 };
+        missing.Parameters.Add(output);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => missing.ExecuteNonQueryAsync(guard.Token));
+        Assert.Equal(7, output.Value);
+        using var next = new KingbaseCommand("SELECT 42", connection);
+        Assert.Equal(42, await next.ExecuteScalarAsync(guard.Token));
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
     public async Task TableDirectQuotesItsNameAndReturnsTheTableRows()
     {
         using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));

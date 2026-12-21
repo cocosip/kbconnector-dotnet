@@ -95,7 +95,7 @@ public sealed partial class KingbaseCommand
                         if (candidate.Any(format => format == 1)) resultFormats = candidate;
                     }
                 }
-                var usePrepared = !binaryResults && prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
+                var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                     preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                     prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
                 if (!usePrepared) lock (_sync) _prepared = null;

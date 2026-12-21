@@ -147,7 +147,8 @@ internal sealed class PgPhysicalSession : IDisposable
                     using var abort = linked.Token.Register(() => { try { transport.Dispose(); } catch { } });
                     CheckDeadline();
                     wire = new PgWire(transport.Stream);
-                    var startup = await PgStartup.RunAsync(wire, startupMessage, endpointSettings.Username, password, linked.Token).ConfigureAwait(false);
+                    var startup = await PgStartup.RunAsync(wire, startupMessage, endpointSettings.Username, password, linked.Token,
+                        transport.ChannelBindingToken).ConfigureAwait(false);
                     CheckDeadline();
                     // Caller cancellation sends the backend-key cancel to the selected endpoint and drains;
                     // the drain grace reuses the bounded cleanup budget before retiring an unresponsive session.

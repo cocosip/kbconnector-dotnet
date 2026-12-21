@@ -23,6 +23,22 @@ encrypted through `pg_catalog.pg_stat_ssl`, and assert an unrelated freshly gene
 root is rejected. Without `KINGBASE_TEST_TLS=1` they skip visibly. The rest of the
 suite uses the SSL policy already present in the mode strings.
 
+Real-server authentication acceptance is a separate opt-in. Set
+`KINGBASE_TEST_AUTH=1` and provide per-mode, per-method connection strings named
+`KINGBASE_TEST_AUTH_<MODE>_<METHOD>`, where `<MODE>` is `POSTGRESQL`, `ORACLE`,
+`MYSQL` or `SQLSERVER` and `<METHOD>` is `PASSWORD`, `MD5`, `SM3`, `SCRAM_SM3`,
+`CERT_PFX`, `CERT_PEM` or `CERT_COMBINED`. Each value points at a dedicated test
+role and must include the matching `Username`, `Password` or client-certificate
+files, `SSL Mode=VerifyFull` and the private root CA. On the server, make only
+those temporary roles reachable from the corresponding HBA rules (`password`,
+`md5`, `sm3`, `scram-sm3`, and `hostssl ... cert clientcert=verify-full`) and
+provision a client certificate signed by the server CA with `CN` equal to the
+certificate role; remove the temporary rules, roles and certificate files after
+acceptance. Positive cases assert authentication over TLS and SQLSTATE `28P01`
+for a wrong password or `28000` for a missing client certificate. Without
+`KINGBASE_TEST_AUTH=1` these cases skip visibly; they never use the bootstrap
+account's password for method-specific tests.
+
 All four bootstrap cases, including MySQL compatibility mode, use PG-wire. Set the transport
 and TLS policy explicitly in each private connection string; there is no TLS
 downgrade or endpoint fallback. Public execution cases include bounded four-mode PG-wire coverage; individual metadata cases retain their PG-only scope.
@@ -62,7 +78,7 @@ also exercise opt-in automatic preparation with server-side prepared-statement
 counts, shared Unprepare, same-physical-session pool reset and fresh thresholds,
 plus automatic schema-error and failed-transaction recovery under the write opt-in. First named-execution errors retain an attached handle; server counts confirm Unprepare releases it before a new threshold. They
 do not prove concurrent isolation semantics, full dirty-session cleanup,
-non-PG public APIs, TLS policy or release readiness.
+cross-version/profile acceptance or release readiness.
 
 PG DATE cases cover typed NULL, ISO display orders, actual date metadata and text
 binding, finite CLR and larger years, BC leap days, calendar boundaries and both
@@ -80,8 +96,8 @@ session zones. The private profile rejects the Postgres display-style setting
 with SQLSTATE 22023; it is excluded from these format scenarios. Separate server
 casts reject +/-16-hour offsets and confirm synchronized error recovery. Invalid
 client submicrosecond input rejects and subsequent execution succeeds. These cases
-change only session settings. Other modes' temporal
-types, other builds/platforms and LIVE TLS remain pending.
+change only session settings. Other temporal families have their own mode/type
+cases; other builds/platforms remain pending.
 
 PG TIMESTAMP/TIMESTAMPTZ cases compare literal expected server text with prepared
 calendar/instant binding, typed NULL, Kind-aware DateTime inference and explicit
@@ -113,10 +129,13 @@ IntervalStyle after changing display style, DateStyle and TimeZone.
 Boundary failures are separate acceptance facts: the tested server rejects full
 Int64 clock values in text input with 22015 and emits noncanonical negative-first
 minimum-day verbose text. Conversion rejects safely; ISO output recovers the
-minimum-day value and the connection remains usable. These cases do not establish
+minimum-day value and the connection remains usable. These PG cases do not establish
 binary/full-range interval, server arithmetic beyond the exercised clock envelope,
-Oracle YM/DS, other builds/platforms or LIVE TLS acceptance. All changes are scoped
-to session settings; configuration, credentials and raw results stay external.
+other builds/platforms or LIVE TLS acceptance. Oracle-mode YM/DS cases separately
+verify `KingbaseIntervalYm`/`KingbaseIntervalDs` text parameters and typed NULLs,
+buffered/streaming binary results, literals and binary COPY against the supplied
+`sys.yminterval`/`sys.dsinterval` catalog entries. All changes are scoped
+to session settings or temporary tables; configuration, credentials and raw results stay external.
 
 Sequential PG batch cases use a session-owned temporary table under the writes
 opt-in. With both ordinary and explicitly prepared execution, confirm the first
@@ -398,11 +417,15 @@ bit-count metadata, and require SQLSTATE 22026 for short/long fixed values and
 22001 for an oversized varying value. The supplied Oracle profile normalizes
 empty input to NULL; the other profiles preserve empty bit strings. Independent
 read-only probes characterize that difference before changing test expectations.
-MySQL sys.bit emits byte data rather than the PG 0/1 text representation and
-remains unimplemented. SQL Server Boolean BIT stays separate. Exact-asset
-loopback probes cover both appended selectors, Varbit inference, NULL, fresh
-pooled OIDs and queued adapter BitArray mutation; they do not imply exact-package
-LIVE or full bit-string acceptance.
+MySQL `sys.bit` maps to `BitArray` and is covered by `MySqlBitLiveTests`: it
+creates a temporary `BIT(1)`/`BIT(3)`/`BIT(4)`/`BIT(8)`/`BIT(16)`/`BIT(64)`
+table, verifies zero, high-bit, leading-zero and NULL values through text and
+binary result formats, buffered, streaming and prepared readers, typed binary
+parameters, and catalog-named binary COPY import/export. The server text form
+is `0x`-prefixed big-endian hex; its binary form carries an 8-byte significant
+bit count plus width-sized MSB-packed payload. SQL Server Boolean BIT stays
+separate. Exact-asset loopback probes cover both appended selectors, Varbit
+inference, NULL, fresh pooled OIDs and queued adapter BitArray mutation.
 
 Native temporal acceptance adds 22 source-built cases. Eleven prepared scalar
 cases bind actual qualified Oracle/SQL Server/MySQL temporal and YEAR types,

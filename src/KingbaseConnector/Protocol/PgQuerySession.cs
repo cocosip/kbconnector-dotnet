@@ -147,7 +147,7 @@ internal sealed partial class PgQuerySession : IDisposable
         IReadOnlyList<PgQueryParameter> parameters, CancellationToken cancellationToken = default,
         CancellationToken callerToken = default, IReadOnlyList<short>? resultFormats = null) =>
         ExecuteCoreAsync(() => PgExtendedQuery.Encode(sql, catalog, parameters, resultFormats), PgQueryExchange.Extended, cancellationToken,
-            MaxRows, callerToken, resultFormats is null ? null : catalog);
+            MaxRows, callerToken, catalog);
 
     internal Task<IReadOnlyList<PgTextResult>> ExecuteBinaryExtendedAsync(string sql, PgTypeCatalog catalog,
         IReadOnlyList<PgQueryParameter> parameters, CancellationToken cancellationToken = default,
@@ -157,7 +157,7 @@ internal sealed partial class PgQuerySession : IDisposable
             using var request = await PgExtendedRequest.CreateAsync(sql, catalog, parameters, cancellationToken,
                 resultFormats: resultFormats).ConfigureAwait(false);
             return await ExchangeRequestAsync(() => request, PgQueryExchange.Extended, cancellationToken, null, MaxRows,
-                resultFormats is null ? null : catalog).ConfigureAwait(false);
+                catalog).ConfigureAwait(false);
         }, cancellationToken, callerToken);
 
     internal Task<IReadOnlyList<PgTextResult>> DescribeAsync(string sql, PgTypeCatalog catalog,

@@ -69,6 +69,7 @@ internal sealed class PgParameterBindings
             if (textBytes > 1024 * 1024) throw InvalidBinding();
             var binary = !hasStreamingInput && clrType == typeof(byte[]) &&
                 type.Name is "bytea" or "binary" or "varbinary";
+            if (!hasStreamingInput && clrType == typeof(BitArray) && type.CodecName == "mysql_bit") binary = true;
             values[i] = new PgQueryParameter(type.Oid, p.Value, binary);
         }
         // Validate all inputs and aggregate size before copying any mutable buffer.
@@ -202,6 +203,11 @@ internal sealed class PgParameterBindings
                 if (catalog.ByName.TryGetValue(schema + name, out var lob) && lob.CodecName == codec) return lob;
             throw KingbaseParameterTypes.Unsupported();
         }
+        if (name is "oracle_yminterval" or "oracle_dsinterval")
+        {
+            var key = "sys." + (name == "oracle_yminterval" ? "yminterval" : "dsinterval");
+            return catalog.ByName.TryGetValue(key, out var nativeType) && nativeType.CodecName == name ? nativeType : throw KingbaseParameterTypes.Unsupported();
+        }
         if (name == "oracle_date" || name.StartsWith("sqlserver_", StringComparison.Ordinal) || name.StartsWith("mysql_", StringComparison.Ordinal))
         {
             var key = "sys." + (name == "oracle_date" ? "date" : name.Substring(name.IndexOf('_') + 1));
@@ -229,10 +235,11 @@ internal sealed class PgParameterBindings
         var network = provider is KingbaseDbType.Inet or KingbaseDbType.Cidr or KingbaseDbType.MacAddr or KingbaseDbType.MacAddr8 or KingbaseDbType.RefCursor;
         if (provider == KingbaseDbType.SqlServerBit) name = "bit";
         // A catalogued row that still carries the placeholder text codec has no proven native contract.
-        return catalog.ByName.TryGetValue((native ? "sys." : "pg_catalog.") + name, out var type) &&
-            (type.CodecName != PgTextCodecs.PlaceholderText || network)
-            ? type
-            : throw KingbaseParameterTypes.Unsupported();
+        if (!catalog.ByName.TryGetValue((native ? "sys." : "pg_catalog.") + name, out var type) ||
+            (type.CodecName == PgTextCodecs.PlaceholderText && !network) ||
+            provider == KingbaseDbType.SqlServerBit && type.CodecName != "sqlserver_bit")
+            throw KingbaseParameterTypes.Unsupported();
+        return type;
     }
     static bool Proven(PgTypeCatalog catalog, string key, string codec) =>
         catalog.ByName.TryGetValue(key, out var type) && type.CodecName == codec;

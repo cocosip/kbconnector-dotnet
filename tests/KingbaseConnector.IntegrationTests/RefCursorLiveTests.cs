@@ -8,6 +8,8 @@ public sealed class RefCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task RefCursorOutputFetchesAfterTheParentReaderAndExpiresAtTransactionEnd(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
@@ -47,6 +49,8 @@ public sealed class RefCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task CursorInputAndMultipleCursorOutputsStayInTheSameTransaction(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {
@@ -100,6 +104,8 @@ public sealed class RefCursorLiveTests
     [LiveTheory(writes: true)]
     [InlineData(KingbaseCompatibilityMode.PostgreSql)]
     [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task StreamingCursorFetchReturnsRowsAndExpiresAtTransactionEnd(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
         {

@@ -42,10 +42,7 @@ try {
     Invoke-Git @('tag', 'checkpoint')
     Invoke-Git @('tag', 'v0.1.999-archive')
     Set-Content Directory.Build.props '<Project><PropertyGroup><Version>0.2.0</Version></PropertyGroup></Project>'
-    $null = New-Item -ItemType Directory -Path docs/release-notes -Force
-    Set-Content docs/release-notes/0.2.0.md '## Migration notes: review the updated connection contract.'
-    Set-Content docs/release-notes/0.1.0.md 'Previous version migration must not leak.'
-    Invoke-Git @('add', 'Directory.Build.props', 'docs/release-notes')
+    Invoke-Git @('add', 'Directory.Build.props')
     Invoke-Git @('commit', '--quiet', '-m', 'Fix protocol handling')
     Invoke-Git @('tag', '0.2.0')
     & $generator -Tag 0.2.0 -OutputPath next.md
@@ -53,7 +50,6 @@ try {
     Assert-Contains $next 'Fix protocol handling'
     Assert-Contains $next 'Unreleased checkpoint'
     Assert-Contains $next 'compare/v0.1.0...0.2.0'
-    Assert-Contains $next '## Migration notes: review the updated connection contract.'
     if ($next.Contains('Previous version migration must not leak.') -or $next.Contains('Initial package')) {
         throw 'Previous release content leaked into the new release.'
     }
@@ -75,7 +71,7 @@ try {
     Set-Content Directory.Build.props '<Project><PropertyGroup><Version>0.4.0</Version></PropertyGroup></Project>'
     Invoke-Git @('tag', 'v0.4.0')
     Assert-Rejected v0.4.0 dirty-version.md
-    Write-Host 'PASS: release notes (first/subsequent, annotated/lightweight, standard versions, history, migration notes, invalid tag/commit/dirty source).'
+    Write-Host 'PASS: release notes (first/subsequent, annotated/lightweight, standard versions, history, invalid tag/commit/dirty source).'
 }
 finally {
     Pop-Location

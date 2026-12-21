@@ -49,6 +49,41 @@ internal static class LiveProfile
 
     internal static string? SkipTlsReason() =>
         SkipReason(false) ?? (Environment.GetEnvironmentVariable("KINGBASE_TEST_TLS") != "1" ? "LIVE TLS not enabled." : null);
+
+    internal static string? SkipAuthReason() =>
+        SkipTlsReason() ?? (Environment.GetEnvironmentVariable("KINGBASE_TEST_AUTH") != "1" ? "LIVE authentication profiles not enabled." : null);
+
+    internal static async Task RunAuth(KingbaseCompatibilityMode mode, string method,
+        Func<KingbaseConnectionStringBuilder, CancellationToken, Task> action)
+    {
+        try
+        {
+            var variable = "KINGBASE_TEST_AUTH_" + mode.ToString().ToUpperInvariant() + "_" + method;
+            var value = Environment.GetEnvironmentVariable(variable);
+            if (string.IsNullOrWhiteSpace(value)) throw new InvalidOperationException("Required LIVE authentication profile is not configured.");
+            var settings = new KingbaseConnectionStringBuilder(value)
+            {
+                CompatibilityMode = KingbaseCompatibilityMode.Auto,
+                Pooling = false,
+                Timeout = 10,
+                CommandTimeout = 60,
+                CleanupTimeout = 5
+            };
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+            await action(settings, budget.Token);
+        }
+        catch (Exception error)
+        {
+            var state = error switch
+            {
+                KingbaseException server => server.SqlState,
+                PgQueryException query => query.ServerError.SqlState,
+                PgStartupException startup => startup.ServerError.SqlState,
+                _ => "unavailable"
+            };
+            throw new XunitException($"LIVE auth {mode}/{method}: {error.GetType().Name}; SQLSTATE {state}. Private details are suppressed.");
+        }
+    }
 }
 
 internal sealed class LiveFactAttribute : FactAttribute
@@ -64,4 +99,9 @@ internal sealed class LiveTheoryAttribute : TheoryAttribute
 internal sealed class LiveTlsTheoryAttribute : TheoryAttribute
 {
     public LiveTlsTheoryAttribute() => Skip = LiveProfile.SkipTlsReason();
+}
+
+internal sealed class LiveAuthTheoryAttribute : TheoryAttribute
+{
+    public LiveAuthTheoryAttribute() => Skip = LiveProfile.SkipAuthReason();
 }

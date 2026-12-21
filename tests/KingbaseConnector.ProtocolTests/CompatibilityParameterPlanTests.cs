@@ -73,6 +73,10 @@ public sealed class CompatibilityParameterPlanTests
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
-    public void UnverifiedNonPgTransactionChainingRejects(KingbaseCompatibilityMode mode) =>
-        Assert.Throws<NotSupportedException>(() => PgParameterPlan.Create("COMMIT AND CHAIN", [], mode, true));
+    public void NonPgTransactionChainingEndsTheManagedOwner(KingbaseCompatibilityMode mode)
+    {
+        var plan = PgParameterPlan.Create("COMMIT AND CHAIN", [], mode, true);
+        Assert.True(plan.EndsTransaction);
+        Assert.Equal("COMMIT AND CHAIN", plan.Sql);
+    }
 }

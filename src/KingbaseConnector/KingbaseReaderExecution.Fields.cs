@@ -19,7 +19,7 @@ internal sealed partial class KingbaseReaderExecution
         if (length == -1) throw new InvalidCastException("A NULL column has no field reader.");
         if (_field is null)
         {
-            var value = _materialized ? codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, false) : null;
+            var value = _materialized ? codecs.DecodeStreaming(Header!.Columns[ordinal].TypeOid, _value, Header.DateStyle, Header.IntervalStyle, false, Header.Columns[ordinal].TypeModifier) : null;
             _field = new FieldCursor(_rows!, binary, value, prefixedHex, length);
         }
         return _field;

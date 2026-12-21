@@ -28,6 +28,7 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
         ["Client Certificate Password"] = "",
         ["Client Key"] = "",
         ["Pooling"] = true,
+        ["Enlist"] = true,
         ["Minimum Pool Size"] = 0,
         ["Maximum Pool Size"] = 100,
         ["Timeout"] = 15,
@@ -97,6 +98,8 @@ public sealed class KingbaseConnectionStringBuilder : DbConnectionStringBuilder
     /// <summary>Optional PEM private-key file paired with a PEM Client Certificate; empty means the certificate file contains both.</summary>
     public string ClientKey { get => (string)this["Client Key"]; set => this["Client Key"] = value; }
     public bool Pooling { get => (bool)this["Pooling"]; set => this["Pooling"] = value; }
+    /// <summary>Automatically enlist an opened connection in an ambient system transaction. Defaults to true; explicit <see cref="KingbaseConnection.EnlistTransaction"/> remains available when false.</summary>
+    public bool Enlist { get => (bool)this["Enlist"]; set => this["Enlist"] = value; }
     public int MinPoolSize { get => (int)this["Minimum Pool Size"]; set => this["Minimum Pool Size"] = value; }
     public int MaxPoolSize { get => (int)this["Maximum Pool Size"]; set => this["Maximum Pool Size"] = value; }
     public int Timeout { get => (int)this["Timeout"]; set => this["Timeout"] = value; }

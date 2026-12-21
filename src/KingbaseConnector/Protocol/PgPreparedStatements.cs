@@ -89,14 +89,17 @@ internal sealed partial class PgQuerySession
     }
 
     internal Task<IReadOnlyList<PgTextResult>> ExecutePreparedAsync(PgPreparedStatement statement, PgTypeCatalog catalog,
-        IReadOnlyList<PgQueryParameter> parameters, CancellationToken token = default, CancellationToken callerToken = default) =>
-        OwnAsync(() => ExecutePreparedOwnedAsync(statement, catalog, parameters, token), token, callerToken);
+        IReadOnlyList<PgQueryParameter> parameters, CancellationToken token = default, CancellationToken callerToken = default,
+        IReadOnlyList<short>? resultFormats = null) =>
+        OwnAsync(() => ExecutePreparedOwnedAsync(statement, catalog, parameters, token, resultFormats), token, callerToken);
 
     async Task<IReadOnlyList<PgTextResult>> ExecutePreparedOwnedAsync(PgPreparedStatement statement, PgTypeCatalog catalog,
-        IReadOnlyList<PgQueryParameter> parameters, CancellationToken token) =>
-        await ExecutePlanOwnedAsync(await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token).ConfigureAwait(false), token).ConfigureAwait(false);
+        IReadOnlyList<PgQueryParameter> parameters, CancellationToken token, IReadOnlyList<short>? resultFormats) =>
+        await ExecutePlanOwnedAsync(await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token, resultFormats).ConfigureAwait(false),
+            token, catalog).ConfigureAwait(false);
 
-    async Task<ExecutionPlan> CreatePreparedPlanOwnedAsync(PgPreparedStatement statement, PgTypeCatalog catalog, IReadOnlyList<PgQueryParameter> parameters, CancellationToken token)
+    async Task<ExecutionPlan> CreatePreparedPlanOwnedAsync(PgPreparedStatement statement, PgTypeCatalog catalog,
+        IReadOnlyList<PgQueryParameter> parameters, CancellationToken token, IReadOnlyList<short>? resultFormats = null)
     {
         CheckOwner(statement);
         if (parameters is null) throw new ArgumentNullException(nameof(parameters));
@@ -108,7 +111,8 @@ internal sealed partial class PgQuerySession
             throw InvalidSignature();
         lock (_preparedStatements) { ThrowIfDisposed(); Touch(statement); }
         using var staging = LinkStaging(token);
-        return new ExecutionPlan(this, await PgExtendedRequest.CreateAsync("", catalog, snapshot, staging is null ? token : staging.Token, statement.Name).ConfigureAwait(false), PgQueryExchange.PreparedExecution, statement);
+        return new ExecutionPlan(this, await PgExtendedRequest.CreateAsync("", catalog, snapshot,
+            staging is null ? token : staging.Token, statement.Name, resultFormats).ConfigureAwait(false), PgQueryExchange.PreparedExecution, statement);
     }
 
     internal Task UnprepareAsync(PgPreparedStatement statement, CancellationToken token = default, CancellationToken callerToken = default) => OwnAsync(async () =>

@@ -25,13 +25,15 @@ internal sealed partial class PgQuerySession
         public void Dispose() { _success = null; ReleaseFrames(); }
     }
 
-    async Task<IReadOnlyList<PgTextResult>> ExecutePlanOwnedAsync(ExecutionPlan plan, CancellationToken token)
+    async Task<IReadOnlyList<PgTextResult>> ExecutePlanOwnedAsync(ExecutionPlan plan, CancellationToken token,
+        PgTypeCatalog? resultCatalog = null)
     {
         using (plan)
         {
             try
             {
-                var results = await ExchangeRequestAsync(() => plan.Request, plan.Exchange, token).ConfigureAwait(false);
+                var results = await ExchangeRequestAsync(() => plan.Request, plan.Exchange, token,
+                    resultCatalog: resultCatalog).ConfigureAwait(false);
                 plan.Succeeded(); return results;
             }
             catch (PgQueryException error) { plan.Failed(error.ServerError); throw; }

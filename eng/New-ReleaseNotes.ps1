@@ -43,8 +43,6 @@ $comparison = if ($previous) {
 } else {
     "First release. [Commit history]($url/commits/$Tag)."
 }
-$versionNotesPath = Join-Path $root "docs/release-notes/$version.md"
-$versionNotes = if (Test-Path -LiteralPath $versionNotesPath) { Get-Content -LiteralPath $versionNotesPath -Raw }
 $notes = @(
     "# KingbaseConnector $version"
     ''
@@ -55,7 +53,6 @@ $notes = @(
     "dotnet add package KingbaseConnector.DependencyInjection --version $version"
     '```'
     ''
-    if ($versionNotes) { $versionNotes.TrimEnd(); '' }
     '## Changes'
     ''
     $comparison

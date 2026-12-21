@@ -127,6 +127,43 @@ public sealed class CatalogIdentifierLiveTests
     [InlineData(KingbaseCompatibilityMode.Oracle)]
     [InlineData(KingbaseCompatibilityMode.MySql)]
     [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BinaryResultRequestsKeepOidAliasesInTextFormat(KingbaseCompatibilityMode mode) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            await connection.OpenAsync(token);
+            foreach (var sequential in new[] { false, true })
+            {
+                using var command = new KingbaseCommand(
+                    "SELECT 'pg_class'::pg_catalog.regclass, 'now'::pg_catalog.regproc, 'integer'::pg_catalog.regtype, " +
+                    "'pg_catalog'::pg_catalog.regnamespace, 'system'::pg_catalog.regrole", connection) { BinaryResults = true };
+                using var reader = await command.ExecuteReaderAsync(
+                    sequential ? CommandBehavior.SequentialAccess : CommandBehavior.Default, token);
+                Assert.Equal("regclass", reader.GetDataTypeName(0));
+                Assert.Equal("regproc", reader.GetDataTypeName(1));
+                Assert.Equal("regtype", reader.GetDataTypeName(2));
+                Assert.Equal("regnamespace", reader.GetDataTypeName(3));
+                Assert.Equal("regrole", reader.GetDataTypeName(4));
+                Assert.True(await reader.ReadAsync(token));
+                for (var ordinal = 0; ordinal < reader.FieldCount; ordinal++)
+                {
+                    Assert.Equal(typeof(string), reader.GetFieldType(ordinal));
+                    Assert.False(string.IsNullOrWhiteSpace(reader.GetString(ordinal)));
+                }
+                Assert.False(await reader.ReadAsync(token));
+            }
+            using var prepared = new KingbaseCommand("SELECT :r::pg_catalog.regclass", connection) { BinaryResults = true };
+            prepared.Parameters.Add(new KingbaseParameter("r", "pg_class") { DataTypeName = "pg_catalog.regclass" });
+            await prepared.PrepareAsync(token);
+            Assert.False(string.IsNullOrWhiteSpace(Assert.IsType<string>(await prepared.ExecuteScalarAsync(token))));
+            await prepared.UnprepareAsync(token);
+        });
+
+    [LiveTheory]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
     public Task IdentifierParametersUseExplicitCatalogTypesAndRejectInvalidInputLocally(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, async (settings, token) =>
     {

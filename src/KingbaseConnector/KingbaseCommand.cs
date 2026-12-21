@@ -33,6 +33,7 @@ public sealed partial class KingbaseCommand : DbCommand
     bool _streamingPublished;
     bool _procedureCall;
     bool _disposed;
+    readonly bool _ownsConnection;
     CancellationTokenSource? _cancel;
     PgPreparedStatement? _prepared;
     IReadOnlyList<PgPreparedStatement>? _preparedMulti;
@@ -40,6 +41,7 @@ public sealed partial class KingbaseCommand : DbCommand
     enum Operation { Execute, Prepare, Unprepare }
     public KingbaseCommand() { }
     public KingbaseCommand(string? text, KingbaseConnection? connection) { CommandText = text!; Connection = connection; }
+    internal KingbaseCommand(string? text, KingbaseConnection connection, bool ownsConnection) : this(text, connection) => _ownsConnection = ownsConnection;
     internal KingbaseCommand(string text, KingbaseConnection connection, KingbaseTransaction transaction, KingbaseTransactionOperation operation, string? savepointName = null)
         : this(text, connection) { _transaction = transaction; _transactionOperation = operation; _savepointName = savepointName; }
 #if !NETSTANDARD2_0
@@ -77,6 +79,8 @@ public sealed partial class KingbaseCommand : DbCommand
             {
                 EnsureEditable();
                 if (value is not null and not KingbaseConnection) throw new ArgumentException("A Kingbase command requires a Kingbase connection.");
+                if (_ownsConnection && !ReferenceEquals(_connection, value))
+                    throw new InvalidOperationException("A data-source command owns its connection and cannot be reassigned.");
                 if (!ReferenceEquals(_connection, value))
                 {
                     _prepared = null;
@@ -135,14 +139,15 @@ public sealed partial class KingbaseCommand : DbCommand
     public new Task<KingbaseDataReader> ExecuteReaderAsync(CommandBehavior behavior) => ExecuteCoreAsync(behavior, CancellationToken.None);
     public new Task<KingbaseDataReader> ExecuteReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken) => ExecuteCoreAsync(behavior, cancellationToken);
 
-    Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
+    async Task<KingbaseDataReader> ExecuteCoreAsync(CommandBehavior behavior, CancellationToken caller)
     {
+        await EnsureOwnedConnectionAsync(caller).ConfigureAwait(false);
         var streaming = (behavior & (CommandBehavior.SequentialAccess | CommandBehavior.SchemaOnly)) == CommandBehavior.SequentialAccess;
         if (streaming && BinaryResults && (_batch is not null || _type != CommandType.Text ||
             _text is { } binaryText && binaryText.IndexOf(';') >= 0)) streaming = false;
-        return streaming
+        return await (streaming
             ? TracedAsync("stream", () => ExecuteStreamingCoreAsync(behavior, caller))
-            : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!);
+            : TracedAsync("reader", async () => (await OperationCoreAsync(Operation.Execute, behavior & ~CommandBehavior.SequentialAccess, caller).ConfigureAwait(false))!)).ConfigureAwait(false);
     }
 
     internal static bool HasOutputParameters(KingbaseParameterCollection parameters)
@@ -292,6 +297,7 @@ public sealed partial class KingbaseCommand : DbCommand
     async Task<KingbaseDataReader?> OperationCoreAsync(Operation operation, CommandBehavior behavior, CancellationToken caller, bool scalar = false)
     {
         if (_batch is null) caller.ThrowIfCancellationRequested();
+        if (operation != Operation.Unprepare) await EnsureOwnedConnectionAsync(caller).ConfigureAwait(false);
         KingbaseConnection connection;
         KingbaseTransaction? transaction;
         string text;
@@ -463,10 +469,8 @@ public sealed partial class KingbaseCommand : DbCommand
             }
             var schemaOnly = (behavior & CommandBehavior.SchemaOnly) != 0;
             var binaryRequested = BinaryResults && operation == Operation.Execute && _batch is null;
-            if (binaryRequested && (_type != CommandType.Text || multiStatement))
-                throw new NotSupportedException("BinaryResults supports single-statement Text commands.");
             var binaryResults = binaryRequested && !schemaOnly;
-            var usePrepared = !binaryResults && prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
+            var usePrepared = prepared is not null && prepared.IsValid && ReferenceEquals(prepared.Owner, queries) &&
                 preparedGeneration == generation && prepared.Sql == bindings.Sql && prepared.LexicalStatus == status &&
                 !multiStatement && prepared.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
             var keyInfo = (behavior & CommandBehavior.KeyInfo) != 0;
@@ -503,6 +507,28 @@ public sealed partial class KingbaseCommand : DbCommand
                         item.TypeOids.SequenceEqual(step.Parameters.Select(p => p.TypeOid));
                 }).All(ok => ok);
             if (multiStatement && !schemaOnly && !useMultiPrepared) lock (_sync) _preparedMulti = null;
+            IReadOnlyList<short>? binaryFormats = null;
+            List<IReadOnlyList<short>?>? multiFormats = null;
+            if (binaryResults)
+            {
+                if (multiStatement)
+                {
+                    multiFormats = new List<IReadOnlyList<short>?>(multiSteps!.Count);
+                    foreach (var step in multiSteps)
+                    {
+                        var described = await queries.DescribeAsync(step.Sql, session.Catalog,
+                            step.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+                        multiFormats.Add(ChooseBinaryFormats(described));
+                        CheckCancellation();
+                    }
+                }
+                else
+                {
+                    var described = discovery ?? await queries.DescribeAsync(bindings.Sql, session.Catalog,
+                        bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
+                    binaryFormats = ChooseBinaryFormats(described);
+                }
+            }
             IReadOnlyList<PgTextResult> results;
             if (schemaOnly)
             {
@@ -521,32 +547,17 @@ public sealed partial class KingbaseCommand : DbCommand
                 }
                 else results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
             }
-            else if (binaryResults)
-            {
-                var described = discovery ?? await queries.DescribeAsync(bindings.Sql, session.Catalog,
-                    bindings.Parameters.Select(p => p.TypeOid).ToArray(), abortToken, gracefulCaller).ConfigureAwait(false);
-                IReadOnlyList<short>? formats = null;
-                if (described.Count == 1 && described[0].Columns.Count > 0)
-                {
-                    var dateStyle = queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
-                    var intervalStyle = queries.Parameters.TryGetValue("IntervalStyle", out var interval) ? interval : null;
-                    var candidate = described[0].Columns.Select(column =>
-                        (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
-                    if (candidate.Any(format => format == 1)) formats = candidate;
-                }
-                results = await queries.ExecuteBinaryExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
-                    abortToken, gracefulCaller, formats).ConfigureAwait(false);
-            }
-            else if (multiStatement && (bindings.Parameters.Count > 0 || keyInfo))
+            else if (multiStatement && (bindings.Parameters.Count > 0 || keyInfo || binaryResults))
             {
                 var collected = new List<PgTextResult>();
                 for (var index = 0; index < multiSteps!.Count; index++)
                 {
                     var step = multiSteps[index];
                     var stepPrepared = useMultiPrepared ? preparedMulti![index] : null;
+                    var stepFormats = multiFormats?[index];
                     var stepResults = stepPrepared is not null
-                        ? await queries.ExecutePreparedAsync(stepPrepared, session.Catalog, step.Parameters, abortToken, gracefulCaller).ConfigureAwait(false)
-                        : await queries.ExecuteExtendedAsync(step.Sql, session.Catalog, step.Parameters, abortToken, gracefulCaller).ConfigureAwait(false);
+                        ? await queries.ExecutePreparedAsync(stepPrepared, session.Catalog, step.Parameters, abortToken, gracefulCaller, stepFormats).ConfigureAwait(false)
+                        : await queries.ExecuteExtendedAsync(step.Sql, session.Catalog, step.Parameters, abortToken, gracefulCaller, stepFormats).ConfigureAwait(false);
                     if (keyInfo)
                         stepResults = await EnrichMetadataAsync(connection, session, generation, stepResults, step.Sql, linked.Token, CheckMode).ConfigureAwait(false);
                     collected.AddRange(stepResults);
@@ -556,16 +567,20 @@ public sealed partial class KingbaseCommand : DbCommand
             else if (multiStatement)
                 results = await queries.ExecuteAsync(bindings.Sql, abortToken, callerToken: gracefulCaller).ConfigureAwait(false);
             else if (usePrepared)
-                results = await queries.ExecutePreparedAsync(prepared!, session.Catalog, bindings.Parameters, abortToken, gracefulCaller).ConfigureAwait(false);
+                results = await queries.ExecutePreparedAsync(prepared!, session.Catalog, bindings.Parameters, abortToken, gracefulCaller,
+                    binaryResults ? binaryFormats : null).ConfigureAwait(false);
             else if (_transactionOperation == KingbaseTransactionOperation.None)
             {
                 var automatic = await queries.ExecuteAutoPreparedAsync(bindings.Sql, session.Catalog, bindings.Parameters, abortToken, CheckMode,
                     statement =>
                     {
                         lock (_sync) if (!_disposed) { _prepared = statement; _preparedGeneration = generation; }
-                    }, gracefulCaller).ConfigureAwait(false);
+                    }, gracefulCaller, binaryResults ? binaryFormats : null).ConfigureAwait(false);
                 results = automatic.Results;
             }
+            else if (binaryResults)
+                results = await queries.ExecuteBinaryExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
+                    abortToken, gracefulCaller, binaryFormats).ConfigureAwait(false);
             else results = await queries.ExecuteExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters, abortToken, gracefulCaller).ConfigureAwait(false);
             var rolledBack = false;
             if (_transactionOperation != KingbaseTransactionOperation.None)
@@ -621,6 +636,16 @@ public sealed partial class KingbaseCommand : DbCommand
                     session.Dispose();
                     throw;
                 }
+            }
+
+            IReadOnlyList<short>? ChooseBinaryFormats(IReadOnlyList<PgTextResult> described)
+            {
+                if (described.Count != 1 || described[0].Columns.Count == 0) return null;
+                var dateStyle = queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
+                var intervalStyle = queries.Parameters.TryGetValue("IntervalStyle", out var interval) ? interval : null;
+                var candidate = described[0].Columns.Select(column =>
+                    (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
+                return candidate.Any(format => format == 1) ? candidate : null;
             }
         }
         catch (Exception error)
@@ -693,7 +718,27 @@ public sealed partial class KingbaseCommand : DbCommand
     }
     protected override void Dispose(bool disposing)
     {
-        if (disposing) lock (_sync) { _disposed = true; _prepared = null; _preparedMulti = null; if (!_streamingPublished) _cancel?.Cancel(); }
+        if (disposing)
+        {
+            KingbaseConnection? owned = null;
+            lock (_sync)
+            {
+                if (!_disposed && _ownsConnection) owned = _connection;
+                _disposed = true; _prepared = null; _preparedMulti = null;
+                if (!_streamingPublished) _cancel?.Cancel();
+            }
+            owned?.Dispose();
+        }
         base.Dispose(disposing);
+    }
+
+    async Task EnsureOwnedConnectionAsync(CancellationToken caller)
+    {
+        if (!_ownsConnection) return;
+        KingbaseConnection connection;
+        lock (_sync) { EnsureEditable(); connection = _connection ?? throw new InvalidOperationException("The Kingbase command has no connection."); }
+        if (connection.State == ConnectionState.Open) return;
+        caller.ThrowIfCancellationRequested();
+        await connection.OpenAsync(caller).ConfigureAwait(false);
     }
 }

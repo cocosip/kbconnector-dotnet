@@ -73,7 +73,10 @@ internal static class PgExtendedQuery
             if (parameter.Binary)
             {
                 if (parameter.Value is null or DBNull) { lengths[i] = -1; continue; }
-                if (parameter.Value is not byte[] bytes) throw new InvalidOperationException("A binary PG parameter requires a Byte[] value.");
+                byte[] bytes;
+                if (parameter.Value is byte[] raw) bytes = raw;
+                else if (parameter.Value is System.Collections.BitArray bits) bytes = PgMySqlBit.Encode(bits);
+                else throw new InvalidOperationException("A binary PG parameter requires a Byte[] value.");
                 binaryValues[i] = bytes; lengths[i] = bytes.Length;
                 bindLength += bytes.Length;
                 if (parseLength + bindLength + formatBytes + 22 > MaxBytes) throw TooLarge();

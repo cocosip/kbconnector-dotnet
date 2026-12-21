@@ -36,8 +36,12 @@ public sealed partial class KingbaseDataSource : IDisposable, IAsyncDisposable
 #if NET8_0_OR_GREATER
     public override string ConnectionString => _redacted;
     protected override DbConnection CreateDbConnection() => CreateOwnedConnection();
-    protected override DbCommand CreateDbCommand(string? commandText = null) =>
-        throw new NotSupportedException("Direct DataSource commands are not yet implemented; create a connection first.");
+    protected override DbCommand CreateDbCommand(string? commandText = null) => CreateCommand(commandText);
+    public new KingbaseCommand CreateCommand(string? commandText = null)
+    {
+        EnsureAvailable();
+        return new KingbaseCommand(commandText ?? "", CreateOwnedConnection(), ownsConnection: true);
+    }
     public new KingbaseConnection CreateConnection() => CreateOwnedConnection();
     public new KingbaseConnection OpenConnection()
 #else

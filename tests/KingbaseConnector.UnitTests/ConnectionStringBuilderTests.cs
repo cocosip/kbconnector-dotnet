@@ -65,6 +65,20 @@ public class ConnectionStringBuilderTests
     }
 
     [Fact]
+    public void EnlistDefaultsToTrueAndAcceptsBooleanValues()
+    {
+        var defaults = new KingbaseConnectionStringBuilder();
+        Assert.True(defaults.Enlist);
+        Assert.False(defaults.ContainsKey("Enlist"));
+        var optedOut = new KingbaseConnectionStringBuilder("Host=h;Database=d;Username=u;Enlist=false");
+        Assert.False(optedOut.Enlist);
+        Assert.True(optedOut["Enlist"] is false);
+        Assert.NotEqual(defaults.GetPoolKey(), optedOut.GetPoolKey());
+        Assert.Throws<ArgumentException>(() => new KingbaseConnectionStringBuilder("Host=h;Database=d;Username=u;Enlist=maybe"));
+        optedOut.Validate();
+    }
+
+    [Fact]
     public void DefaultsAreExplicitAndDoNotPopulateTheConnectionString()
     {
         var builder = new KingbaseConnectionStringBuilder();

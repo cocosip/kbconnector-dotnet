@@ -1,6 +1,6 @@
 # KingbaseConnector Feature and Version Difference Matrix
 
-Baseline date: 2026-11-23. Last updated: 2026-12-19. Status: requirements baseline; current implementation and acceptance are maintained in the progress tracker. Repository: `kbconnector-dotnet`.
+Baseline date: 2026-11-23. Last updated: 2026-12-21. Status: requirements baseline; current implementation and acceptance are maintained in the progress tracker. Repository: `kbconnector-dotnet`.
 
 Related documents: [unified driver design](kbconnector-design.md), [official DLL evidence inventory](reference/official-driver-inventory.json), [developer guide](kbconnector-development.md), and [development progress](kbconnector-development-progress.md). Complete V9 before extending support to V8; this matrix does not claim that V8 is supported.
 

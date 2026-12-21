@@ -355,6 +355,32 @@ public sealed class BatchExecutionTests
     });
 
     [Fact]
+    public Task PreparedBinaryBatchExecutionUsesPreparedBindAndResultFormats() => Run(async (stream, token) =>
+    {
+        await ExpectPrepare(stream, "kbp_1", "SELECT $1", token, uint.MaxValue);
+        await ReadFrames(stream, "PDS", token);
+        await stream.WriteAsync(Join(Frame('1'), Frame('t', Join(I16(1), I32(unchecked((int)uint.MaxValue)))),
+            Description(1, uint.MaxValue, 4), Ready()), token);
+        var execution = await ReadFrames(stream, "BDES", token);
+        Assert.Contains("\0kbp_1\0", Encoding.UTF8.GetString(execution[0]));
+        await stream.WriteAsync(Join(Frame('2'), BinaryDescription("c0", uint.MaxValue, 4, 1),
+            BinaryRow([0, 0, 0, 42]), Complete(), Ready()), token);
+    }, async (connection, token) =>
+    {
+        using var batch = connection.CreateBatch();
+        var item = batch.CreateBatchCommand();
+        item.CommandText = "SELECT @p";
+        item.BinaryResults = true;
+        item.Parameters.AddWithValue("p", 42);
+        batch.BatchCommands.Add(item);
+        await batch.PrepareAsync(token);
+        using var reader = await batch.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal(42, reader.GetInt32(0));
+        Assert.False(await reader.ReadAsync(token));
+    });
+
+    [Fact]
     public Task AssignedTransactionEndingStopsBeforeAutocommitStatement() => Run(async (stream, token) =>
     {
         await SavepointExecutionTests.Limit((System.Net.Sockets.NetworkStream)stream, token);
@@ -469,6 +495,12 @@ public sealed class BatchExecutionTests
     static byte[] Tag(string tag) => Frame('C', Encoding.ASCII.GetBytes(tag + "\0"));
     static byte[] Count(string tag) => Join(Frame('1'), Frame('2'), Frame('n'), Tag(tag), Ready());
     static byte[] Error() => Join(Frame('1'), Frame('2'), Frame('E', Encoding.UTF8.GetBytes("SERROR\0C22012\0Mprivate-server-text\0\0")), Ready());
+    static byte[] I16(int value) => [(byte)(value >> 8), (byte)value];
+    static byte[] I32(int value) => [(byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value];
+    static byte[] BinaryDescription(string name, uint oid, short size, short format) =>
+        Frame('T', Join(I16(1), Join(Encoding.UTF8.GetBytes(name + "\0"), new byte[6],
+            I32(unchecked((int)oid)), I16(size), I32(-1), I16(format))));
+    static byte[] BinaryRow(byte[] value) => Frame('D', Join(I16(1), Join(I32(value.Length), value)));
     static async Task Run(Func<Stream, CancellationToken, Task> server, Func<KingbaseConnection, CancellationToken, Task> client, bool expectPeerEof = true, Action<KingbaseConnectionStringBuilder>? configure = null)
     {
         using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));

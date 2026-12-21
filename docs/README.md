@@ -1,6 +1,6 @@
 # KingbaseConnector Documentation
 
-Baseline date: 2026-11-23. Last updated: 2026-12-18.
+Baseline date: 2026-11-23. Last updated: 2026-12-21.
 
 The repository implements a bounded four-mode public PG-wire driver (execution, preparation, batches, routines/output parameters/refcursors, typed text and binary COPY, LOBs, notifications, TransactionScope enlistment and built-in pooling). Oracle, MySQL, PostgreSQL and SQL Server mode instances of KingbaseES all use PG-wire; `CompatibilityMode` selects server SQL semantics. This connector does not implement the native MySQL client protocol and has no `Wire Protocol` setting.
 

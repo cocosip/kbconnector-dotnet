@@ -8,6 +8,41 @@ namespace KingbaseConnector.ProtocolTests;
 
 public sealed class DataSourceExecutionTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectCommandOpensOwnedConnectionAndReleasesItOnDisposal(bool asynchronous)
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var source = new KingbaseDataSourceBuilder(Settings(listener).ConnectionString).Build();
+        using var command = source.CreateCommand("SELECT 42");
+        Assert.NotNull(command.Connection);
+        Assert.Equal(ConnectionState.Closed, command.Connection!.State);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token);
+            using var stream = client.GetStream(); await Initialize(stream, guard.Token);
+            await ReadExtended(stream, guard.Token); await stream.WriteAsync(Value("42"), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        var value = asynchronous ? await command.ExecuteScalarAsync(guard.Token) : command.ExecuteScalar();
+        Assert.Equal(42, value);
+        Assert.Equal(ConnectionState.Open, command.Connection.State);
+        command.Dispose();
+        await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
+    public async Task DirectCommandRejectsPreCanceledExecutionWithoutOpening()
+    {
+        using var source = new KingbaseDataSourceBuilder("Host=127.0.0.1;Database=db;Username=u;Password=p;Pooling=false").Build();
+        using var command = source.CreateCommand("SELECT 1");
+        using var canceled = new CancellationTokenSource(); canceled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.ExecuteScalarAsync(canceled.Token));
+        Assert.Equal(ConnectionState.Closed, command.Connection!.State);
+    }
+
     [Fact]
     public async Task DisposalInOpenNotificationPreservesThePublishedSession()
     {

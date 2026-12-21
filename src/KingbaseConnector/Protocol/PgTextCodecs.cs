@@ -31,7 +31,7 @@ internal sealed class PgTextCodecs
         !(type.Namespace == "pg_catalog" && type.Name is "blob" or "clob" or "nclob") &&
         depth < 32 && _catalog.ByOid.TryGetValue(type.BaseTypeOid, out var baseType)
             ? EffectiveCodec(baseType, depth + 1) : type.CodecName;
-    internal object DecodeStreaming(uint oid, string? text, string? dateStyle, string? intervalStyle, bool provider)
+    internal object DecodeStreaming(uint oid, string? text, string? dateStyle, string? intervalStyle, bool provider, int typeModifier = -1)
     {
         if (text is null) return DBNull.Value;
         var (name, type) = Resolve(oid);
@@ -45,7 +45,20 @@ internal sealed class PgTextCodecs
             ValidateDeclaredLabels(oid, text);
             return name == "bytea" ? DecodeBytes(text) : text;
         }
-        return provider ? DecodeProviderSpecific(oid, text, dateStyle, intervalStyle) : Decode(oid, text, dateStyle, intervalStyle);
+        var decoded = provider ? DecodeProviderSpecific(oid, text, dateStyle, intervalStyle) : Decode(oid, text, dateStyle, intervalStyle);
+        if (decoded is BitArray bits && name == "mysql_bit")
+        {
+            // MySQL BIT(n) send trims leading zero bits; the column typmod restores the declared width.
+            if (typeModifier > MaxTextBytes) throw TooLarge();
+            if (typeModifier > bits.Length)
+            {
+                var padded = new BitArray(typeModifier);
+                var offset = typeModifier - bits.Length;
+                for (var i = 0; i < bits.Length; i++) padded[offset + i] = bits[i];
+                return padded;
+            }
+        }
+        return decoded;
     }
     internal Type GetProviderSpecificFieldType(uint oid)
     {
@@ -69,7 +82,7 @@ internal sealed class PgTextCodecs
             "mysql_datetime" or "mysql_timestamp" => typeof(KingbaseMySqlDateTime), _ => GetFieldType(oid)
         }
     };
-    internal object DecodeProviderSpecific(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)
+    internal object DecodeProviderSpecific(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null, int typeModifier = -1)
     {
         var name = Resolve(oid).Name;
         if (_catalog.ByOid.TryGetValue(oid, out var compositeType) && compositeType.Kind == 'c' && compositeType.CompositeFields is { } compositeFields)
@@ -138,7 +151,7 @@ internal sealed class PgTextCodecs
         }
         if (PgNativeTemporalText.Supports(name))
         { if (text is null) return DBNull.Value; ValidateText(text); return PgNativeTemporalText.Decode(name, text, dateStyle, provider: true); }
-        if (name is not ("numeric" or "date" or "timestamp" or "timestamptz")) return Decode(oid, text, dateStyle, intervalStyle);
+        if (name is not ("numeric" or "date" or "timestamp" or "timestamptz")) return Decode(oid, text, dateStyle, intervalStyle, typeModifier);
         if (text is null) return DBNull.Value;
         ValidateText(text);
         if (name == "date") { RequireIsoDateStyle(dateStyle); return KingbaseDate.Parse(text); }
@@ -187,7 +200,7 @@ internal sealed class PgTextCodecs
         return true;
     }
 
-    internal object Decode(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null)
+    internal object Decode(uint oid, string? text, string? dateStyle = null, string? intervalStyle = null, int typeModifier = -1)
     {
         var (name, _) = Resolve(oid);
         if (text is null) return DBNull.Value;
@@ -209,6 +222,8 @@ internal sealed class PgTextCodecs
                 var bits = new BitArray(text.Length);
                 for (var i = 0; i < text.Length; i++) bits[i] = text[i] switch { '0' => false, '1' => true, _ => throw InvalidText() };
                 return bits;
+            case "mysql_bit":
+                return PadMySqlBit(PgMySqlBit.FromBigEndianBytes(DecodePrefixedBytes(text)), typeModifier);
             case "sbyte":
                 ValidateNumber(text, integer: true);
                 if (sbyte.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var signedByte)) return signedByte;
@@ -257,6 +272,8 @@ internal sealed class PgTextCodecs
             case "timestamp": RequireIsoDateStyle(dateStyle); return KingbaseTimestamp.Parse(text).ToDateTime();
             case "timestamptz": RequireIsoDateStyle(dateStyle); return KingbaseTimestampTz.Parse(text).ToDateTime();
             case "interval": return PgIntervalText.Parse(text, intervalStyle);
+            case "oracle_yminterval": return KingbaseIntervalYm.Parse(text);
+            case "oracle_dsinterval": return KingbaseIntervalDs.Parse(text);
             case "uuid":
                 if (text.Length == 36 && Guid.TryParseExact(text, "D", out var uuid)) return uuid;
                 throw InvalidText();
@@ -334,6 +351,16 @@ internal sealed class PgTextCodecs
             TimeSpan interval => KingbaseInterval.FromTimeSpan(interval).ToString(),
             _ => throw new InvalidCastException("PG INTERVAL input requires KingbaseInterval or exact TimeSpan.")
         };
+        if (name == "oracle_yminterval") return value switch
+        {
+            KingbaseIntervalYm interval => interval.ToString(),
+            _ => throw new InvalidCastException("Oracle YEAR TO MONTH input requires KingbaseIntervalYm.")
+        };
+        if (name == "oracle_dsinterval") return value switch
+        {
+            KingbaseIntervalDs interval => interval.ToString(),
+            _ => throw new InvalidCastException("Oracle DAY TO SECOND input requires KingbaseIntervalDs.")
+        };
         if (name == "timestamp") return value switch
         {
             KingbaseTimestamp timestamp => timestamp.ToString(),
@@ -392,6 +419,7 @@ internal sealed class PgTextCodecs
             "bool" => (bool)value ? "t" : "f",
             "sqlserver_bit" => (bool)value ? "1" : "0",
             "bit" or "varbit" => EncodeBits((BitArray)value),
+            "mysql_bit" => PgMySqlBit.EncodeText((BitArray)value),
             // sys.binary/sys.varbinary accept the same 0x-prefixed hex literal that their output produces.
             "binary" or "varbinary" => EncodePrefixedBytes((byte[])value),
             "float4" => EncodeFloating((float)value),
@@ -502,14 +530,17 @@ internal sealed class PgTextCodecs
         var codec = EffectiveCodec(type);
         if (codec is "sbyte" or "byte" or "uint4" or "uint8" or "int16" && type.Category != 'N') throw Unsupported();
         if (codec is "bit" or "varbit" && type.Category != 'V') throw Unsupported();
+        if (codec == "mysql_bit" && type.Category != 'V') throw Unsupported();
         if (codec is "binary" or "varbinary" && type.Category is not ('S' or 'U')) throw Unsupported();
         if (codec is "money" or "sqlserver_money" && type.Category != 'N') throw Unsupported();
+        if (codec is "oracle_yminterval" or "oracle_dsinterval" && type.Category != 'T') throw Unsupported();
         if (PgNativeTemporalText.Supports(codec) && type.Category != (codec == "mysql_year" ? 'N' : 'D')) throw Unsupported();
         var (clrType, size) = codec switch
         {
             "bool" => (typeof(bool), 1),
             "sqlserver_bit" => (typeof(bool), 1),
             "bit" or "varbit" => (typeof(BitArray), -1),
+            "mysql_bit" => (typeof(BitArray), -1),
             "sbyte" => (typeof(sbyte), 1),
             "byte" => (typeof(byte), 1),
             "int2" => (typeof(short), 2),
@@ -542,6 +573,8 @@ internal sealed class PgTextCodecs
             "timetz" => (typeof(KingbaseTimeTz), 12),
             "timestamp" or "timestamptz" => (typeof(DateTime), 8),
             "interval" => (typeof(KingbaseInterval), 16),
+            "oracle_yminterval" => (typeof(KingbaseIntervalYm), 16),
+            "oracle_dsinterval" => (typeof(KingbaseIntervalDs), 16),
             "uuid" => (typeof(Guid), 16),
             "bytea" => (typeof(byte[]), -1),
             // sys.binary/sys.varbinary present their bytes as 0x-prefixed hex in text format.
@@ -1059,6 +1092,16 @@ internal sealed class PgTextCodecs
         var chars = new char[bits.Length];
         for (var i = 0; i < chars.Length; i++) chars[i] = bits[i] ? '1' : '0';
         return new string(chars);
+    }
+
+    static BitArray PadMySqlBit(BitArray bits, int typeModifier)
+    {
+        if (typeModifier > MaxTextBytes) throw TooLarge();
+        if (typeModifier <= bits.Length) return bits;
+        var padded = new BitArray(typeModifier);
+        var offset = typeModifier - bits.Length;
+        for (var i = 0; i < bits.Length; i++) padded[offset + i] = bits[i];
+        return padded;
     }
 
     internal static void ValidateBitLength(BitArray bits)

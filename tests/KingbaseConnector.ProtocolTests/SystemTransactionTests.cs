@@ -164,6 +164,37 @@ public sealed class SystemTransactionTests
     }
 
     [Fact]
+    public async Task EnlistFalseSkipsAutomaticEnlistmentButAllowsExplicitEnlistment()
+    {
+        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var settings = Settings(listener); settings.Enlist = false;
+        using var connection = new KingbaseConnection(settings.ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(guard.Token); using var stream = client.GetStream();
+            await PublicExecutionTests.Initialize(stream, guard.Token);
+            await Expect(stream, "UPDATE t SET x=1", Result("UPDATE 1", 'I'), guard.Token);
+            await SavepointExecutionTests.Limit(stream, guard.Token);
+            await Expect(stream, "BEGIN ISOLATION LEVEL READ COMMITTED", Result("BEGIN", 'T'), guard.Token);
+            await Expect(stream, "UPDATE t SET x=2", Result("UPDATE 1", 'T'), guard.Token);
+            await Expect(stream, "COMMIT", Result("COMMIT", 'I'), guard.Token);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+        }, guard.Token);
+        using (var scope = new TransactionScope(TransactionScopeOption.Required, ReadCommitted, TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await connection.OpenAsync(guard.Token);
+            using (var command = new KingbaseCommand("UPDATE t SET x=1", connection))
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(guard.Token));
+            connection.EnlistTransaction(Transaction.Current);
+            using (var command = new KingbaseCommand("UPDATE t SET x=2", connection))
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(guard.Token));
+            scope.Complete();
+        }
+        Assert.Equal(ConnectionState.Open, connection.State);
+        connection.Close(); await peer.WaitAsync(guard.Token);
+    }
+
+    [Fact]
     public async Task ReopeningAClosedEnlistedConnectionReusesItsPendingSession()
     {
         using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));

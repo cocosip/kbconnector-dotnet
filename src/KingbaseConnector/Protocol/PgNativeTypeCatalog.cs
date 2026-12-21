@@ -14,7 +14,7 @@ internal static class PgNativeTypeCatalog
         "dbms_quoted_id", "DBMS_QUOTED_ID", "dbms_quoted_id_30", "DBMS_QUOTED_ID_30",
         "time_unconstrained", "TIME_UNCONSTRAINED", "time_tz_unconstrained", "TIME_TZ_UNCONSTRAINED",
         "timestamp_unconstrained", "TIMESTAMP_UNCONSTRAINED", "timestamp_ltz_unconstrained", "TIMESTAMP_LTZ_UNCONSTRAINED",
-        "timestamp_tz_unconstrained", "TIMESTAMP_TZ_UNCONSTRAINED"];
+        "timestamp_tz_unconstrained", "TIMESTAMP_TZ_UNCONSTRAINED", "yminterval", "dsinterval"];
     const string LobPredicate = "(pg_catalog.nameeq(t.typname,'blob'::pg_catalog.name) OR pg_catalog.nameeq(t.typname,'clob'::pg_catalog.name) OR pg_catalog.nameeq(t.typname,'nclob'::pg_catalog.name))";
     readonly struct Spec(string codec, short size, char category, string input, string output, char kind = 'b', string? baseType = null,
         bool internalIo = true)
@@ -115,6 +115,7 @@ internal static class PgNativeTypeCatalog
         "nchar" when mode == KingbaseCompatibilityMode.SqlServer => new("bpchar", -1, 'S', "sys.nchar_in", "sys.nchar_out"),
         "nvarchar" when mode == KingbaseCompatibilityMode.SqlServer => new("varchar", -1, 'S', "sys.nvarchar_in", "sys.nvarchar_out"),
         "bit" when mode == KingbaseCompatibilityMode.SqlServer => new("sqlserver_bit", 1, 'B', "sys.sqlserver_bit_in", "sys.sqlserver_bit_out"),
+        "bit" when mode == KingbaseCompatibilityMode.MySql => new("mysql_bit", -1, 'V', "sys.mysql_bit_in", "sys.mysql_bit_out"),
         "tinyint" when mode == KingbaseCompatibilityMode.SqlServer => new("byte", 1, 'N', "sys.sqlserver_tinyint_in", "sys.sqlserver_tinyint_out"),
         "tinyint" when mode == KingbaseCompatibilityMode.MySql => new("sbyte", 1, 'N', "pg_catalog.tinyintin", "pg_catalog.tinyintout"),
         "uint4" when mode == KingbaseCompatibilityMode.MySql => new("uint4", 4, 'N', "pg_catalog.uint4in", "pg_catalog.uint4out"),
@@ -153,6 +154,10 @@ internal static class PgNativeTypeCatalog
         "timestamp" when mode == KingbaseCompatibilityMode.MySql => new("mysql_timestamp", 8, 'D', "sys.mysql_timestamp_in", "sys.mysql_timestamp_out"),
         "time" when mode == KingbaseCompatibilityMode.MySql => new("mysql_time", 8, 'D', "sys.mysql_time_in", "sys.mysql_time_out"),
         "year" when mode == KingbaseCompatibilityMode.MySql => new("mysql_year", 4, 'N', "pg_catalog.domain_in", "pg_catalog.int4out", 'd', "pg_catalog.int4"),
+        "yminterval" when mode == KingbaseCompatibilityMode.Oracle =>
+            new("oracle_yminterval", 16, 'T', "sys.yminterval_in", "sys.yminterval_out"),
+        "dsinterval" when mode == KingbaseCompatibilityMode.Oracle =>
+            new("oracle_dsinterval", 16, 'T', "sys.dsinterval_in", "sys.dsinterval_out"),
         _ => null
     };
     static bool Flag(string value) => value.ToLowerInvariant() switch

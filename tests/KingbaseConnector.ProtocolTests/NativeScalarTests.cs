@@ -185,7 +185,12 @@ public sealed class NativeScalarTests
     public async Task MySqlBitNeverAcquiresSqlServerBooleanSemantics()
     {
         var catalog = await Load(KingbaseCompatibilityMode.MySql);
-        Assert.False(catalog.ByName.ContainsKey("sys.bit"));
+        var type = catalog.ByName["sys.bit"];
+        Assert.Equal("mysql_bit", type.CodecName);
+        var codecs = new PgTextCodecs(catalog);
+        Assert.Equal(typeof(System.Collections.BitArray), codecs.GetFieldType(type.Oid));
+        var bits = Assert.IsType<System.Collections.BitArray>(codecs.Decode(type.Oid, "0x05"));
+        Assert.Equal(new[] { true, false, true }, bits.Cast<bool>());
         Assert.Throws<NotSupportedException>(() => Bind(catalog, KingbaseCompatibilityMode.MySql,
             new KingbaseParameter("p", true) { KingbaseDbType = KingbaseDbType.SqlServerBit }));
     }

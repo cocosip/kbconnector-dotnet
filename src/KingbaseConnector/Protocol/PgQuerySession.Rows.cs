@@ -14,15 +14,8 @@ internal sealed partial class PgQuerySession
         {
             ThrowIfDisposed(); ResetCommandOutcome(); ResetCancellation(); validateSession?.Invoke();
             if (statement is not null && statement.Sql != sql) throw new ArgumentException("The prepared statement does not match this SQL.", nameof(statement));
-            if (resultFormats is not null)
-            {
-                if (statement is not null) throw new NotSupportedException("Binary results with prepared statements are not implemented.");
-                using var staging = LinkStaging(token);
-                plan = new ExecutionPlan(this, await PgExtendedRequest.CreateAsync(sql, catalog, parameters,
-                    staging is null ? token : staging.Token, resultFormats: resultFormats).ConfigureAwait(false), PgQueryExchange.Extended, null);
-            }
-            else plan = statement is not null ? await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token).ConfigureAwait(false) :
-                await CreateAutoPlanOwnedAsync(sql, catalog, parameters, token, validateSession, attachStatement).ConfigureAwait(false);
+            plan = statement is not null ? await CreatePreparedPlanOwnedAsync(statement, catalog, parameters, token, resultFormats).ConfigureAwait(false) :
+                await CreateAutoPlanOwnedAsync(sql, catalog, parameters, token, validateSession, attachStatement, resultFormats).ConfigureAwait(false);
             beforeExecute?.Invoke();
             rows = new RowExchange(this, validateSession, plan, callerToken, catalog);
             await rows.StartAsync(plan.Request, token).ConfigureAwait(false);

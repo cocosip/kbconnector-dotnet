@@ -81,16 +81,11 @@ public sealed partial class KingbaseCommand
                             metadataBefore = await EnrichMetadataAsync(connection, session, generation, discovery, bindings.Sql, token, checkMode).ConfigureAwait(false);
                             checkCancellation();
                         }
-                        var usePrepared = !binaryResults && statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, queries) &&
-                            command.PreparedGeneration == generation && statement.Sql == bindings.Sql && statement.LexicalStatus == lexicalStatus &&
-                            statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
-                        originalStarted = true;
-                        writes = queries.ExecutionWriteAttempts;
+                        IReadOnlyList<short>? formats = null;
                         if (binaryResults)
                         {
                             var described = discovery ?? await queries.DescribeAsync(bindings.Sql, session.Catalog,
                                 bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
-                            IReadOnlyList<short>? formats = null;
                             if (described.Count == 1 && described[0].Columns.Count > 0)
                             {
                                 var dateStyle = queries.Parameters.TryGetValue("DateStyle", out var style) ? style : null;
@@ -99,18 +94,23 @@ public sealed partial class KingbaseCommand
                                     (short)(PgBinaryResultCodecs.Supports(session.Catalog, column.TypeOid, dateStyle, intervalStyle) ? 1 : 0)).ToArray();
                                 if (candidate.Any(format => format == 1)) formats = candidate;
                             }
-                            results = await queries.ExecuteBinaryExtendedAsync(bindings.Sql, session.Catalog, bindings.Parameters,
-                                token, resultFormats: formats).ConfigureAwait(false);
                         }
-                        else if (schemaOnly)
+                        var usePrepared = statement is not null && statement.IsValid && ReferenceEquals(statement.Owner, queries) &&
+                            command.PreparedGeneration == generation && statement.Sql == bindings.Sql && statement.LexicalStatus == lexicalStatus &&
+                            statement.TypeOids.SequenceEqual(bindings.Parameters.Select(p => p.TypeOid));
+                        originalStarted = true;
+                        writes = queries.ExecutionWriteAttempts;
+                        if (schemaOnly)
                             results = await queries.DescribeAsync(bindings.Sql, session.Catalog, bindings.Parameters.Select(p => p.TypeOid).ToArray(), token).ConfigureAwait(false);
                         else if (usePrepared)
-                            results = await queries.ExecutePreparedAsync(statement!, session.Catalog, bindings.Parameters, token).ConfigureAwait(false);
+                            results = await queries.ExecutePreparedAsync(statement!, session.Catalog, bindings.Parameters, token,
+                                resultFormats: binaryResults ? formats : null).ConfigureAwait(false);
                         else
                         {
                             command.Prepared = null;
                             var automatic = await queries.ExecuteAutoPreparedAsync(bindings.Sql, session.Catalog, bindings.Parameters, token, checkMode,
-                                prepared => { lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; } }).ConfigureAwait(false);
+                                prepared => { lock (_sync) if (!_disposed) { command.Prepared = prepared; command.PreparedGeneration = generation; } },
+                                resultFormats: binaryResults ? formats : null).ConfigureAwait(false);
                             results = automatic.Results;
                         }
                         break;

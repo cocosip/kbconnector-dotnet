@@ -10,9 +10,12 @@ internal sealed class PgScramSha256 : IPgScram
     const int MaxPayload = 16 * 1024;
     readonly string _nonce;
     readonly string _firstBare;
+    readonly string _mechanism;
+    readonly string _gs2Header;
+    readonly string _channelAttribute;
     byte[]? _serverSignature;
 
-    internal PgScramSha256(string username, string? nonce)
+    internal PgScramSha256(string username, string? nonce, bool plus = false, byte[]? channelBinding = null)
     {
         PgFrontendMessages.CStringLength(username);
         if (nonce is null)
@@ -23,10 +26,22 @@ internal sealed class PgScramSha256 : IPgScram
         }
         if (!ValidNonce(nonce)) throw InvalidExchange();
         _nonce = nonce;
+        _gs2Header = plus ? "p=tls-server-end-point,," : "n,,";
+        _mechanism = plus ? "SCRAM-SHA-256-PLUS" : "SCRAM-SHA-256";
+        if (plus && channelBinding is null or { Length: 0 }) throw InvalidExchange();
+        if (plus)
+        {
+            var input = new byte[_gs2Header.Length + channelBinding!.Length];
+            Encoding.ASCII.GetBytes(_gs2Header, 0, _gs2Header.Length, input, 0);
+            Buffer.BlockCopy(channelBinding, 0, input, _gs2Header.Length, channelBinding.Length);
+            try { _channelAttribute = Convert.ToBase64String(input); }
+            finally { Clear(input); }
+        }
+        else _channelAttribute = "biws";
         _firstBare = "n=" + username.Replace("=", "=3D").Replace(",", "=2C") + ",r=" + nonce;
     }
 
-    internal static string SelectMechanism(byte[] payload)
+    internal static string SelectMechanism(byte[] payload, bool channelBindingAvailable = false)
     {
         if (payload.Length < 6 || payload.Length > MaxPayload) throw InvalidExchange();
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -44,6 +59,7 @@ internal sealed class PgScramSha256 : IPgScram
             offset++;
         }
         if (names.Count == 0 || offset != payload.Length - 1 || payload[offset] != 0) throw InvalidExchange();
+        if (channelBindingAvailable && names.Contains("SCRAM-SHA-256-PLUS")) return "SCRAM-SHA-256-PLUS";
         if (names.Contains("SCRAM-SHA-256")) return "SCRAM-SHA-256";
         if (names.Contains("SCRAM-SM3")) return "SCRAM-SM3";
         throw new NotSupportedException("Unsupported PG SASL authentication mechanism.");
@@ -51,8 +67,8 @@ internal sealed class PgScramSha256 : IPgScram
 
     public byte[] InitialResponse()
     {
-        var first = Encode("n,," + _firstBare);
-        var mechanism = Encoding.ASCII.GetBytes("SCRAM-SHA-256\0");
+        var first = Encode(_gs2Header + _firstBare);
+        var mechanism = Encoding.ASCII.GetBytes(_mechanism + "\0");
         try
         {
             if (mechanism.Length + 4 + first.Length > MaxPayload) throw InvalidExchange();
@@ -87,7 +103,7 @@ internal sealed class PgScramSha256 : IPgScram
             clientKey = Mac(salted, Encoding.ASCII.GetBytes("Client Key"));
             using (var sha = SHA256.Create()) storedKey = sha.ComputeHash(clientKey);
             serverKey = Mac(salted, Encoding.ASCII.GetBytes("Server Key"));
-            var final = "c=biws,r=" + nonce;
+            var final = "c=" + _channelAttribute + ",r=" + nonce;
             transcript = PgBinary.Utf8.GetBytes(_firstBare + "," + text + "," + final);
             clientSignature = Mac(storedKey, transcript); proof = new byte[32];
             for (var index = 0; index < proof.Length; index++) proof[index] = (byte)(clientKey[index] ^ clientSignature[index]);

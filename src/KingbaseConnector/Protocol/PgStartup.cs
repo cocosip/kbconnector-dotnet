@@ -29,10 +29,10 @@ internal static class PgStartup
 
     // The physical initializer can encode/validate the whole frame before creating a transport.
     internal static async Task<PgStartupResult> RunAsync(PgWire wire, byte[] startup, string username, string password,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, byte[]? channelBinding = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var auth = new PgPasswordAuthentication();
+        using var auth = new PgPasswordAuthentication(null, channelBinding);
         var parameters = new Dictionary<string, string>(StringComparer.Ordinal);
         PgBackendKey? key = null;
         var payloadBytes = 0;
