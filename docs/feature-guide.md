@@ -1,6 +1,6 @@
 # Detailed Feature Guide
 
-> This guide collects the detailed behavior notes formerly embedded in the project README. It is reference material, not a status checklist; see [Development progress](kbconnector-development-progress.md) for current evidence and limits. Connection-string settings are documented separately in [Connection String Parameters](connection-strings.md).
+> This guide collects the detailed behavior notes formerly embedded in the project README. It is reference material, not a status checklist; see [Development progress](kbconnector-development-progress.md) for current evidence and limits. Connection-string settings are documented separately in [Connection Strings](connection-strings.md).
 
 ## Protocol scope
 
