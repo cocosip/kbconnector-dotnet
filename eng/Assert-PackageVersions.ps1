@@ -31,6 +31,16 @@ foreach ($id in @('KingbaseConnector', 'KingbaseConnector.DependencyInjection'))
         if ([string]$metadata.readme -cne 'README.md' -or $null -eq $readme -or $readme.Length -le 0) {
             throw "The $id package must contain a README.md declared as its NuGet readme."
         }
+        $license = $metadata.SelectSingleNode('*[local-name()="license"]')
+        if ($null -eq $license -or $license.GetAttribute('type') -cne 'expression' -or $license.InnerText -cne 'MIT') {
+            throw "The $id nuspec must declare the MIT license expression."
+        }
+        foreach ($document in @('LICENSE', 'THIRD-PARTY-NOTICES.md')) {
+            $entry = $archive.GetEntry($document)
+            if ($null -eq $entry -or $entry.Length -le 0) {
+                throw "The $id package is missing $document."
+            }
+        }
         foreach ($target in @('netstandard2.0', 'netstandard2.1', 'net8.0', 'net9.0', 'net10.0')) {
             $assembly = $archive.GetEntry("lib/$target/$id.dll")
             if ($null -eq $assembly -or $assembly.Length -le 0) {
@@ -40,4 +50,4 @@ foreach ($id in @('KingbaseConnector', 'KingbaseConnector.DependencyInjection'))
     }
     finally { $archive.Dispose() }
 }
-Write-Host "PASS: core and DI package identities, versions, repository metadata, READMEs and five assets match $Version."
+Write-Host "PASS: core and DI package identities, versions, repository metadata, MIT license, READMEs, notices and five assets match $Version."

@@ -15,10 +15,10 @@ function New-PackageFixture([string]$Id, [string]$Version, [string]$FileNameVers
     try {
         $writer = [IO.StreamWriter]::new($archive.CreateEntry("$Id.nuspec").Open())
         try {
-            $writer.Write("<package><metadata><id>$Id</id><version>$Version</version><readme>README.md</readme><repository type=`"git`" url=`"https://github.com/cocosip/kbconnector-dotnet`" /></metadata></package>")
+            $writer.Write("<package><metadata><id>$Id</id><version>$Version</version><readme>README.md</readme><license type=`"expression`">MIT</license><repository type=`"git`" url=`"https://github.com/cocosip/kbconnector-dotnet`" /></metadata></package>")
         }
         finally { $writer.Dispose() }
-        foreach ($entry in @('README.md') + @('netstandard2.0', 'netstandard2.1', 'net8.0', 'net9.0', 'net10.0' | ForEach-Object { "lib/$_/$Id.dll" })) {
+        foreach ($entry in @('README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md') + @('netstandard2.0', 'netstandard2.1', 'net8.0', 'net9.0', 'net10.0' | ForEach-Object { "lib/$_/$Id.dll" })) {
             $entryWriter = [IO.StreamWriter]::new($archive.CreateEntry($entry).Open())
             try { $entryWriter.Write('fixture') } finally { $entryWriter.Dispose() }
         }
@@ -70,7 +70,7 @@ try {
         try { & $versionCheck -PackageDirectory $feed -Version 0.2.0-rc.1 -Tag $tag } catch { $rejected = $true }
         if (!$rejected) { throw 'A prerelease tag must match the configured prerelease version exactly.' }
     }
-    Write-Host 'PASS: package provenance/versions (exact bytes; core/DI nuspec identity/version/repository/README/assets; standard and prerelease matching tags; mismatches rejected).'
+    Write-Host 'PASS: package provenance/versions (exact bytes; core/DI nuspec identity/version/repository/README/license/notices/assets; standard and prerelease matching tags; mismatches rejected).'
 }
 finally {
     $resolvedFixture = [IO.Path]::GetFullPath($fixture)

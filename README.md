@@ -2,12 +2,13 @@
 
 [![CI/CD](https://github.com/cocosip/kbconnector-dotnet/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/cocosip/kbconnector-dotnet/actions/workflows/ci-cd.yml)
 [![NuGet](https://img.shields.io/nuget/v/KingbaseConnector.svg)](https://www.nuget.org/packages/KingbaseConnector/)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 An independent, managed ADO.NET driver for KingbaseES V9. It exposes connections, commands, transactions, parameters, readers, batches, DataAdapters and pooling through the standard .NET data APIs.
 
 KingbaseES PostgreSQL, Oracle, MySQL and SQL Server compatibility modes all speak PG-wire; `Compatibility Mode` selects the server SQL semantics. The driver does not implement the native MySQL client protocol.
 
-The connector is a preview. Broad V9 feature coverage and four-mode LIVE acceptance are recorded against one private V9 deployment on Windows x64 (`net8.0`, `net9.0` and `net10.0`); full V9 release-gate acceptance, package identity/licensing decisions, other server builds and non-Windows runtimes remain open. See the [development progress tracker](docs/kbconnector-development-progress.md) for current evidence, delivered features and open limits.
+The connector is a preview. Broad V9 feature coverage and four-mode LIVE acceptance are recorded against one private V9 deployment on Windows x64 (`net8.0`, `net9.0` and `net10.0`); full V9 release-gate acceptance, package-name/trademark review, other server builds and non-Windows runtimes remain open. See the [development progress tracker](docs/kbconnector-development-progress.md) for current evidence, delivered features and open limits.
 
 Start with the [documentation index](docs/README.md):
 
@@ -163,3 +164,7 @@ This restores, builds, runs the offline tests, packs both packages and checks th
 | [Official driver inventory](docs/reference/official-driver-inventory.json) | Paths and SHA-256 identities of the reference Kdbndp binaries |
 
 Project documentation is maintained in English. Official reference DLLs are comparison inputs only and are excluded from product references and packages.
+
+## License
+
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md).
