@@ -311,10 +311,23 @@ internal sealed class PgParameterPlan
 
     static int SkipMysqlQuote(string sql, int start, char quote)
     {
-        var end = SkipQuote(sql, start, quote, false);
-        // Backslash behavior also depends on unconfirmed MySQL SQL-mode flags.
-        for (var i = start + 1; i < end; i++) if (sql[i] == '\\') throw InvalidPlan();
-        return end;
+        for (var i = start + 1; i < sql.Length;)
+        {
+            if (sql[i] == '\\')
+            {
+                var runStart = i;
+                while (i < sql.Length && sql[i] == '\\') i++;
+                // MySQL backslash escapes depend on sql_mode (NO_BACKSLASH_ESCAPES), which the server does not
+                // report through ParameterStatus. An odd run directly before the delimiter would move the body
+                // boundary between modes; an even run, or a backslash elsewhere, keeps the boundary identical.
+                if (i >= sql.Length || (sql[i] == quote && ((i - runStart) & 1) != 0)) throw InvalidPlan();
+                continue;
+            }
+            if (sql[i] != quote) { i++; continue; }
+            if (At(sql, i + 1, quote)) { i += 2; continue; }
+            return i + 1;
+        }
+        throw InvalidPlan();
     }
 
     static int SkipComment(string sql, int start)

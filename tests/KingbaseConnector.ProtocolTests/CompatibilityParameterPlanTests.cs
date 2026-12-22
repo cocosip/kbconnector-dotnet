@@ -43,6 +43,7 @@ public sealed class CompatibilityParameterPlanTests
     [Theory]
     [InlineData(KingbaseCompatibilityMode.Oracle, "SELECT q'[unterminated :p'")]
     [InlineData(KingbaseCompatibilityMode.MySql, "SELECT `unterminated :p")]
+    [InlineData(KingbaseCompatibilityMode.MySql, "SELECT 'a\\")]
     [InlineData(KingbaseCompatibilityMode.MySql, "SELECT /*! :p */ 1")]
     [InlineData(KingbaseCompatibilityMode.MySql, "SELECT /*M! :p */ 1")]
     [InlineData(KingbaseCompatibilityMode.SqlServer, "SELECT [unterminated :p")]
@@ -53,14 +54,26 @@ public sealed class CompatibilityParameterPlanTests
     [InlineData("SELECT /*! 1 */ 1")]
     [InlineData("SELECT /*M! 1 */ 1")]
     [InlineData("SELECT /*m! 1 */ 1")]
-    [InlineData("SELECT `a\\b`")]
-    [InlineData("SELECT \"a\\b\"")]
-    [InlineData("SELECT 'a\\b'")]
-    [InlineData("SELECT N'a\\b'")]
-    [InlineData("SELECT E'a\\b'")]
-    [InlineData("SELECT U&'a\\0062'")]
-    public void MysqlUnconfirmedSyntaxRejectsWithoutAnUnrelatedBindingFailure(string sql) =>
+    [InlineData(@"SELECT 'a\'")]
+    [InlineData(@"SELECT 'a\''")]
+    [InlineData(@"SELECT 'a\\\'b'")]
+    [InlineData(@"SELECT `a\`")]
+    [InlineData(@"SELECT ""a\""")]
+    public void MysqlAmbiguousOrExecutableSyntaxRejects(string sql) =>
         Assert.Throws<ArgumentException>(() => PgParameterPlan.Create(sql, [], KingbaseCompatibilityMode.MySql, true));
+
+    [Fact]
+    public void MysqlBackslashBodiesPreserveBoundariesAndParameterOffsets()
+    {
+        const string search = @"WHERE LOCATE('\\', `l`.`Name`) > 0";
+        Assert.Equal(search, PgParameterPlan.Create(search, [], KingbaseCompatibilityMode.MySql, true).Sql);
+
+        const string sql = @"SELECT '\\', `a\\b`, ""a\\b"", 'a\b', E'\\', N'a\b', U&'a\0062', @'a\b', 'a\\:hidden;b', :p";
+        var plan = PgParameterPlan.Create(sql, ["p"], KingbaseCompatibilityMode.MySql, true);
+        Assert.Equal(sql.Replace(":p", "$1"), plan.Sql);
+        Assert.Equal(new[] { 0 }, plan.ParameterIndexes);
+        Assert.Equal(1, plan.StatementCount);
+    }
 
     [Theory]
     [InlineData("SELECT @`a:p;`, :p", "SELECT @`a:p;`, $1")]
