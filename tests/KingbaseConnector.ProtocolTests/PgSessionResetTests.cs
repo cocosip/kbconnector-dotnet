@@ -26,7 +26,7 @@ public sealed class PgSessionResetTests
     static byte[] Error(char status = 'I') => Join(Frame('E', Encoding.ASCII.GetBytes("SERROR\0C42501\0Mprivate-reset-error\0\0")), Frame('Z', [(byte)status]));
     static byte[] FreshCatalog(uint start = 12000) => Catalog(new[] { ("bool", (short)1), ("int2", (short)2), ("int4", (short)4),
         ("int8", (short)8), ("text", (short)-1), ("bytea", (short)-1) }.Select((t, i) => new PgTypeDescription(start + (uint)i, 90, t.Item1, t.Item2, 'b', 'U', 0, 0, 0, -1)));
-    internal static KingbaseConnectionStringBuilder PoolSettings(TcpListener listener)
+    internal static KingbaseConnectionStringBuilder PoolSettings(LoopbackListener listener)
     {
         var settings = Settings(listener); settings.Pooling = true; settings.ApplicationName = Baseline()[6];
         settings.SearchPath = Baseline()[7]; settings.Timezone = Baseline()[8];

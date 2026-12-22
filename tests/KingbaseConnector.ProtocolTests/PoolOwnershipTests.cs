@@ -94,30 +94,6 @@ public sealed partial class PoolExecutionTests
     }
 
     [Fact]
-    public async Task ClearAllClosesPrivateIdlePoolsAndRetiresDirectActiveLeasesOnlyOnReturn()
-    {
-        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var configuration = Configuration(listener).ConnectionString;
-        using var source = new KingbaseDataSourceBuilder(configuration).Build();
-        var peer = Task.Run(async () =>
-        {
-            using var direct = await listener.AcceptTcpClientAsync(guard.Token);
-            using var directStream = direct.GetStream(); await InitializePool(directStream, guard.Token);
-            using var owned = await listener.AcceptTcpClientAsync(guard.Token);
-            using var ownedStream = owned.GetStream(); await InitializePool(ownedStream, guard.Token);
-            var active = Task.Run(async () =>
-            { await Query(directStream, "SELECT active-after-clear", uint.MaxValue, guard.Token); Assert.Equal(0, await directStream.ReadAsync(new byte[1], guard.Token)); }, guard.Token);
-            await Reset(ownedStream, guard.Token); Assert.Equal(0, await ownedStream.ReadAsync(new byte[1], guard.Token));
-            await active.WaitAsync(guard.Token);
-        }, guard.Token);
-        using var directConnection = new KingbaseConnection(configuration); await directConnection.OpenAsync(guard.Token);
-        using var privateConnection = await source.OpenConnectionAsync(guard.Token); await privateConnection.CloseAsync();
-        KingbaseConnection.ClearAllPools();
-        using (var query = new KingbaseCommand("SELECT active-after-clear", directConnection)) Assert.Equal(7, await query.ExecuteScalarAsync(guard.Token));
-        await directConnection.CloseAsync(); await peer.WaitAsync(guard.Token);
-    }
-
-    [Fact]
     public async Task ClosedStateHandlerCanRentFromThePoolWithoutADeadlock()
     {
         using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));

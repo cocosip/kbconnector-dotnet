@@ -204,12 +204,7 @@ public class PgTransportTests
     static Task<PgTransport> Connect(bool async, string host, int port, KingbaseSslMode mode, CancellationToken cancellationToken) =>
         async ? PgTransport.ConnectAsync(host, port, mode, cancellationToken) : Task.Run(() => PgTransport.Connect(host, port, mode, cancellationToken), cancellationToken);
 
-    static TcpListener Listen()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return listener;
-    }
+    static LoopbackListener Listen() => PublicExecutionTests.ListenLocalhost();
 
     static async Task AssertSslRequest(Stream stream, CancellationToken cancellationToken)
     {

@@ -21,7 +21,7 @@ public sealed class PgCustomCaTests
     {
         using var certificates = new TlsTestCertificates();
         using var file = new TlsCertificateFile(der ? certificates.Root.RawData : System.Text.Encoding.UTF8.GetBytes(certificates.Root.ExportCertificatePem()));
-        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var listener = ListenLocalhost(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var peer = Serve(listener, certificates, true, guard.Token);
         var settings = Configuration(listener, file.Path);
         using var owner = source ? new KingbaseDataSourceBuilder(settings.ConnectionString).Build() : null;
@@ -44,7 +44,7 @@ public sealed class PgCustomCaTests
         using var certificates = new TlsTestCertificates(host: failure == "hostname" ? "wrong.invalid" : "localhost", expired: failure == "expired", clientOnly: failure == "purpose");
         using var other = new TlsTestCertificates();
         using var file = new TlsCertificateFile((failure == "authority" ? other : certificates).Root.ExportCertificatePem());
-        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var listener = ListenLocalhost(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var peer = Serve(listener, certificates, false, guard.Token);
         var settings = Configuration(listener, failure == "system-only" ? "" : file.Path);
         using var connection = new KingbaseConnection(settings.ConnectionString);
@@ -57,7 +57,7 @@ public sealed class PgCustomCaTests
     {
         using var certificates = new TlsTestCertificates(intermediate: true);
         using var file = new TlsCertificateFile(certificates.Intermediate!.ExportCertificatePem() + "\n" + certificates.Root.ExportCertificatePem());
-        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var listener = ListenLocalhost(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         // The server sends only the leaf; the configured bundle must provide the intermediate.
         var peer = Serve(listener, certificates, true, guard.Token);
         using var connection = new KingbaseConnection(Configuration(listener, file.Path).ConnectionString);
@@ -110,7 +110,7 @@ public sealed class PgCustomCaTests
             })
         });
         if (kind == "missing") File.Delete(file.Path);
-        using var listener = Listen();
+        using var listener = ListenLocalhost();
         using var source = new KingbaseDataSourceBuilder(Configuration(listener, file.Path).ConnectionString).Build();
         using var connection = source.CreateConnection();
         var error = await Assert.ThrowsAsync<AuthenticationException>(() => connection.OpenAsync());
@@ -144,9 +144,9 @@ public sealed class PgCustomCaTests
     public async Task StalledCustomCaTlsHonorsTheOriginalOpenCancellationAndDisposal(string cause)
     {
         using var certificates = new TlsTestCertificates(); using var file = new TlsCertificateFile(certificates.Root.RawData);
-        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var listener = ListenLocalhost(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var caller = new CancellationTokenSource(); var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var settings = Configuration(listener, file.Path); settings.Host = "127.0.0.1"; settings.Timeout = 1;
+        var settings = Configuration(listener, file.Path); settings.Timeout = 1;
         using var source = new KingbaseDataSourceBuilder(settings.ConnectionString).Build(); using var connection = source.CreateConnection();
         var peer = Task.Run(async () =>
         {
@@ -171,7 +171,7 @@ public sealed class PgCustomCaTests
     public async Task PooledReuseKeepsItsTlsSessionAndClearReloadsTheCaFileWithCapacityRecovery()
     {
         using var certificates = new TlsTestCertificates(); using var file = new TlsCertificateFile(certificates.Root.ExportCertificatePem());
-        using var listener = Listen(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var listener = ListenLocalhost(); using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var settings = PoolExecutionTests.Configuration(listener); settings.Host = "localhost"; settings.SslMode = KingbaseSslMode.VerifyFull; settings.RootCertificate = file.Path;
         using var source = new KingbaseDataSourceBuilder(settings.ConnectionString).Build();
         async Task Peer(int borrowers)
@@ -201,13 +201,13 @@ public sealed class PgCustomCaTests
         var nextPeer = Peer(1); await Borrow(); source.Dispose(); await nextPeer.WaitAsync(guard.Token);
     }
 
-    internal static KingbaseConnectionStringBuilder Configuration(TcpListener listener, string path) => new()
+    internal static KingbaseConnectionStringBuilder Configuration(LoopbackListener listener, string path) => new()
     {
         Host = "localhost", Port = ((IPEndPoint)listener.LocalEndpoint).Port, Database = "db", Username = "user",
         SslMode = KingbaseSslMode.VerifyFull, RootCertificate = path, Pooling = false
     };
 
-    static async Task Serve(TcpListener listener, TlsTestCertificates certificates, bool success, CancellationToken token)
+    static async Task Serve(LoopbackListener listener, TlsTestCertificates certificates, bool success, CancellationToken token)
     {
         using var socket = await listener.AcceptTcpClientAsync(token); using var stream = socket.GetStream();
         try

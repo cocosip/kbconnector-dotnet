@@ -9,7 +9,7 @@ namespace KingbaseConnector.ProtocolTests;
 
 public sealed class PasswordProviderExecutionTests
 {
-    internal static KingbaseDataSourceBuilder Builder(TcpListener listener, bool pooling = false)
+    internal static KingbaseDataSourceBuilder Builder(LoopbackListener listener, bool pooling = false)
     {
         var settings = pooling ? PoolExecutionTests.Configuration(listener) : Settings(listener);
         settings.Remove("Password"); settings.Pooling = pooling;

@@ -42,7 +42,7 @@ public sealed partial class PoolExecutionTests
         using var source2 = new KingbaseDataSourceBuilder(settings.ConnectionString).Build();
         var peer = Task.Run(async () =>
         {
-            var sockets = new List<TcpClient>();
+            var sockets = new List<LoopbackClient>();
             try
             {
                 for (var i = 0; i < 4; i++)

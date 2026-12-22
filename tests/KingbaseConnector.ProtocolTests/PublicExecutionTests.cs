@@ -561,8 +561,9 @@ public sealed class PublicExecutionTests
         connection.Close(); await peer.WaitAsync(guard.Token);
     }
 
-    internal static TcpListener Listen() { var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); return listener; }
-    internal static KingbaseConnectionStringBuilder Settings(TcpListener listener) => new()
+    internal static LoopbackListener Listen() => PgTestPeer.LoopbackListener();
+    internal static LoopbackListener ListenLocalhost() => PgTestPeer.LoopbackListener(ipv6: true);
+    internal static KingbaseConnectionStringBuilder Settings(LoopbackListener listener) => new()
     {
         Host = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port, Username = "user", Database = "db",
         Password = "private-password", SslMode = KingbaseSslMode.Disable, Pooling = false

@@ -239,7 +239,7 @@ public sealed class PgPhysicalSessionTests
         await peer.WaitAsync(guard.Token);
     }
 
-    static async Task ServeSuccessAsync(TcpListener listener, CancellationToken token, bool mode, bool optional)
+    static async Task ServeSuccessAsync(LoopbackListener listener, CancellationToken token, bool mode, bool optional)
     {
         using var client = await listener.AcceptTcpClientAsync(token);
         using var stream = client.GetStream();
@@ -261,7 +261,7 @@ public sealed class PgPhysicalSessionTests
         Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
     }
 
-    static async Task ServeBlockedAsync(TcpListener listener, string phase, TaskCompletionSource blocked, CancellationToken token)
+    static async Task ServeBlockedAsync(LoopbackListener listener, string phase, TaskCompletionSource blocked, CancellationToken token)
     {
         using var client = await listener.AcceptTcpClientAsync(token);
         using var stream = client.GetStream();
@@ -290,13 +290,10 @@ public sealed class PgPhysicalSessionTests
         blocked.SetResult();
         Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
     }
-    static KingbaseConnectionStringBuilder Settings(TcpListener listener) => new()
+    static KingbaseConnectionStringBuilder Settings(LoopbackListener listener) => new()
     {
         Host = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port, Username = "user", Database = "db",
         Password = "private-password", SslMode = KingbaseSslMode.Disable
     };
-    static TcpListener Listen()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); return listener;
-    }
+    static LoopbackListener Listen() => PublicExecutionTests.Listen();
 }

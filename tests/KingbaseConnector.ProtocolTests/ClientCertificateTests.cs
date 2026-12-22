@@ -41,8 +41,7 @@ public sealed class ClientCertificateTests
     [Fact]
     public async Task MutualTlsHandshakePresentsTheConfiguredPkcs12Certificate()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
+        using var listener = PublicExecutionTests.ListenLocalhost();
         using var serverCertificate = ServerCertificate();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var pfx = ClientPfx("client-secret");
@@ -106,8 +105,7 @@ public sealed class ClientCertificateTests
     [Fact]
     public async Task MutualTlsHandshakePresentsSeparatePemCertificateAndKey()
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
+        using var listener = PublicExecutionTests.ListenLocalhost();
         using var serverCertificate = ServerCertificate();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var (certPem, keyPem) = ClientPem();
@@ -190,8 +188,7 @@ public sealed class ClientCertificateTests
 
     static async Task MutualTlsAsync(string certPath, string? keyPath, string password, byte[] payload)
     {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
+        using var listener = PublicExecutionTests.ListenLocalhost();
         using var serverCertificate = ServerCertificate();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;

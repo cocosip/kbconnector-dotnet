@@ -1,4 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- LIVE tests require an explicitly configured database; keep them out of ordinary test runs. -->
+    <IsTestProject Condition="'$(KINGBASE_TEST_LIVE)' != '1'">false</IsTestProject>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/KingbaseConnector/KingbaseConnector.csproj" />
     <Compile Include="../Shared/TlsTestCertificates.cs" Link="TlsTestCertificates.cs" />

@@ -25,7 +25,7 @@ public sealed class TargetSessionAttributesTests
         return builder;
     }
 
-    static int Port(TcpListener listener) => ((IPEndPoint)listener.LocalEndpoint).Port;
+    static int Port(LoopbackListener listener) => ((IPEndPoint)listener.LocalEndpoint).Port;
 
     static async Task HandshakeAsync(Stream stream, CancellationToken token)
     {
@@ -44,7 +44,7 @@ public sealed class TargetSessionAttributesTests
         await stream.WriteAsync(Join(Description(2, 25, -1), Row([recovery, readOnly]), Complete(), Ready()), token);
     }
 
-    static Task RejectingEndpointAsync(TcpListener listener, string recovery, string readOnly, CancellationToken token) =>
+    static Task RejectingEndpointAsync(LoopbackListener listener, string recovery, string readOnly, CancellationToken token) =>
         Task.Run(async () =>
         {
             using var client = await listener.AcceptTcpClientAsync(token);
@@ -53,7 +53,7 @@ public sealed class TargetSessionAttributesTests
             Assert.Equal(0, await stream.ReadAsync(new byte[1], token));
         }, token);
 
-    static Task AcceptingEndpointAsync(TcpListener listener, string recovery, string readOnly, CancellationToken token, bool expectRole = true) =>
+    static Task AcceptingEndpointAsync(LoopbackListener listener, string recovery, string readOnly, CancellationToken token, bool expectRole = true) =>
         Task.Run(async () =>
         {
             using var client = await listener.AcceptTcpClientAsync(token);

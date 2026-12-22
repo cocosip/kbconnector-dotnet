@@ -9,7 +9,7 @@ namespace KingbaseConnector.ProtocolTests;
 /// <summary>C15: Keep Alive probes a caller-held idle connection with SQL.</summary>
 public sealed class IdleKeepAliveTests
 {
-    static KingbaseConnectionStringBuilder Settings(TcpListener listener, int commandTimeout = 5)
+    static KingbaseConnectionStringBuilder Settings(LoopbackListener listener, int commandTimeout = 5)
     {
         return new KingbaseConnectionStringBuilder
         {

@@ -6,6 +6,10 @@ namespace KingbaseConnector.ProtocolTests;
 
 internal static class PgTestPeer
 {
+    // Bind an explicit loopback address (never a wildcard, which makes the Windows firewall prompt).
+    // "localhost" resolves to ::1 first on Windows, so tests using it listen on IPv6 loopback;
+    // otherwise connecting falls back to IPv4 after ~2 s.
+    internal static LoopbackListener LoopbackListener(bool ipv6 = false) => new(ipv6);
     internal static byte[] StartupResponse(bool mode = true) => Join(Frame('R', Int32(0)),
         Status("client_encoding", "UTF8"), Status("server_version", "14.0-kernel"),
         mode ? Status("database_mode", "pg") : [], Frame('K', Join(Int32(1), Int32(2))), Ready());
