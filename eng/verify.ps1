@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$ContinuousIntegration,
-    [string]$PackageReleaseNotes = ''
+    [string]$PackageReleaseNotes = '',
+    [switch]$SkipPack
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,6 +27,9 @@ try {
     Invoke-DotNet restore KingbaseConnector.slnx
     Invoke-DotNet build KingbaseConnector.slnx -c Release --no-restore @ciProperties
     Invoke-DotNet test KingbaseConnector.slnx -c Release --no-build --no-restore @testReporting
+    # Pull requests and manual runs verify tests only; packages are built and verified on
+    # master and version tag pushes.
+    if ($SkipPack) { return }
     Invoke-DotNet pack src/KingbaseConnector -c Release --no-build --no-restore -o artifacts/packages @packProperties
     Invoke-DotNet pack src/KingbaseConnector.DependencyInjection -c Release --no-build --no-restore -o artifacts/packages @packProperties
 

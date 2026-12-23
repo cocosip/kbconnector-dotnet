@@ -1,5 +1,15 @@
 name: CI/CD Pipeline
 
+# Shared conventions with the sibling connectors (obconnector-dotnet, opengauss-connector-dotnet):
+#   push master / pull request -> master : restore, build, offline tests
+#   push master                          : the above plus pack, verify and consume the packages (Windows)
+#   push a version tag (v0.2.0 or 0.2.0): the above plus publish to NuGet and create the GitHub Release
+#   workflow_dispatch                    : restore, build, offline tests; never packages or publishes
+#   other branches / non-version tags    : nothing
+#
+# The single source of the version is <Version> in Directory.Build.props; eng/New-ReleaseNotes.ps1
+# validates the tag against it and writes artifacts/packages/RELEASE_NOTES.md.
+# No database credentials are used: KINGBASE_TEST_LIVE=0 keeps the live gate visibly skipped.
 on:
   push:
     branches: [master]
@@ -17,6 +27,8 @@ concurrency:
 
 env:
   CI: true
+  DOTNET_NOLOGO: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
   KINGBASE_TEST_LIVE: '0'
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
@@ -27,55 +39,57 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    env:
-      # Only default-branch and tag pushes retain publishable package artifacts; PRs and manual runs only test.
-      PACKAGE_BUILD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) }}
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
       release: ${{ steps.version.outputs.release }}
+    env:
+      # Only default-branch and version tag pushes produce publishable package artifacts;
+      # PRs and manual runs only build and test.
+      PACKAGE_BUILD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Resolve the centrally managed version
+      - name: Resolve version
         id: version
         shell: pwsh
-        run: |
-          [xml]$properties = Get-Content -LiteralPath Directory.Build.props -Raw
-          $version = [string]$properties.Project.PropertyGroup.Version
-          if ($version -cnotmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z') {
-            throw 'Directory.Build.props must define a standard major.minor.patch version with an optional prerelease suffix.'
-          }
-          $release = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF.StartsWith('refs/tags/')
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "release=$($release.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+        run: ./eng/Resolve-Version.ps1
 
-      - name: Validate release tag and generate notes
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Validate release tag and generate release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: ./eng/New-ReleaseNotes.ps1 -Tag $env:RELEASE_TAG
 
-      - name: Setup .NET SDK and test runtimes
+      - name: Check release tooling
+        shell: pwsh
+        run: ./eng/Test-ReleaseNotes.ps1
+
+      # Tests target net8.0, net9.0 and net10.0, so all three runtimes are needed on both OSes;
+      # the SDK lines provide them and build the five package assets.
+      - name: Setup .NET SDKs and test runtimes
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
+            10.0.x
             8.0.x
             9.0.x
-            10.0.x
 
-      - name: Cache NuGet dependencies
+      - name: Cache NuGet packages
         uses: actions/cache@v6
         with:
           path: ${{ env.NUGET_PACKAGES }}
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props', '**/Directory.Build.props', 'NuGet.Config') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', '**/Directory.Packages.props', 'NuGet.Config') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
 
-      - name: Verify offline tests and all package assets
+      # Windows master/tag pushes run the complete verifier: restore, build, tests, pack,
+      # package provenance/version checks and the five package consumers.
+      - name: Verify tests and packages (Windows)
+        if: env.PACKAGE_BUILD == 'true' && runner.os == 'Windows'
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -86,6 +100,24 @@ jobs:
           }
           ./eng/verify.ps1 @verification
 
+      # Every other leg (PRs, manual runs, and the Linux leg of master/tag pushes) only tests.
+      - name: Verify tests only
+        if: ${{ !(env.PACKAGE_BUILD == 'true' && runner.os == 'Windows') }}
+        shell: pwsh
+        run: ./eng/verify.ps1 -ContinuousIntegration -SkipPack
+
+      - name: Verify package versions against the configuration
+        if: env.PACKAGE_BUILD == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./eng/Assert-PackageVersions.ps1 -PackageDirectory artifacts/packages -Version $env:VERSION
+
+      - name: Stage package version checker
+        if: env.PACKAGE_BUILD == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item -LiteralPath eng/Assert-PackageVersions.ps1, eng/release.json -Destination artifacts/packages
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v7
@@ -95,24 +127,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Stage the tested release version checker
-        if: env.PACKAGE_BUILD == 'true' && runner.os == 'Windows'
-        shell: pwsh
-        run: Copy-Item -LiteralPath eng/Assert-PackageVersions.ps1 -Destination artifacts/packages/Assert-PackageVersions.ps1
-
       - name: Upload verified packages and release notes
         if: env.PACKAGE_BUILD == 'true' && runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: nuget-packages
           path: |
-            artifacts/packages/KingbaseConnector*.nupkg
+            artifacts/packages/*.nupkg
+            artifacts/packages/*.snupkg
             artifacts/packages/RELEASE_NOTES.md
             artifacts/packages/Assert-PackageVersions.ps1
+            artifacts/packages/release.json
           if-no-files-found: error
           retention-days: 30
 
-  # Publish exactly the tested Windows artifact after the full OS matrix succeeds.
+  # Publishing only consumes the artifacts built and verified from the same run:
+  # no checkout, restore or build.
   publish:
     needs: build-and-test
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && needs.build-and-test.outputs.release == 'true'
@@ -120,9 +150,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      id-token: write
+      id-token: write # NuGet trusted publishing exchanges this OIDC token for a temporary key
     steps:
-      - uses: actions/setup-dotnet@v6
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -138,7 +169,7 @@ jobs:
           VERSION: ${{ needs.build-and-test.outputs.version }}
         run: ./artifacts/packages/Assert-PackageVersions.ps1 -PackageDirectory artifacts/packages -Version $env:VERSION -Tag $env:GITHUB_REF_NAME
 
-      - name: NuGet login with trusted publishing
+      - name: NuGet login (OIDC -> temporary API key)
         id: login
         uses: NuGet/login@v1
         with:
@@ -148,15 +179,15 @@ jobs:
         shell: bash
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
-          VERSION: ${{ needs.build-and-test.outputs.version }}
         run: |
           set -euo pipefail
-          packages=(
-            "artifacts/packages/KingbaseConnector.$VERSION.nupkg"
-            "artifacts/packages/KingbaseConnector.DependencyInjection.$VERSION.nupkg"
-          )
+          shopt -s nullglob
+          packages=(artifacts/packages/*.nupkg)
           test -s artifacts/packages/RELEASE_NOTES.md
-          for package in "${packages[@]}"; do test -s "$package"; done
+          if [ ${#packages[@]} -eq 0 ]; then
+            echo "No packages were downloaded." >&2
+            exit 1
+          fi
           for package in "${packages[@]}"; do
             dotnet nuget push "$package" \
               --api-key "$NUGET_API_KEY" \
@@ -164,7 +195,7 @@ jobs:
               --skip-duplicate
           done
 
-      - name: Create GitHub Release
+      - name: Create the GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -176,8 +207,9 @@ jobs:
           if [[ "$VERSION" == *-* ]]; then
             flags+=(--prerelease --latest=false)
           fi
+          shopt -s nullglob
+          assets=(artifacts/packages/*.nupkg artifacts/packages/*.snupkg)
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "KingbaseConnector $VERSION" \
             --notes-file artifacts/packages/RELEASE_NOTES.md \
-            "${flags[@]}" \
-            artifacts/packages/*.nupkg artifacts/packages/RELEASE_NOTES.md
+            "${flags[@]}" "${assets[@]}"

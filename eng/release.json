@@ -1,0 +1,18 @@
+{
+  "product": "KingbaseConnector",
+  "repository": "https://github.com/cocosip/kbconnector-dotnet",
+  "packages": [
+    "KingbaseConnector",
+    "KingbaseConnector.DependencyInjection"
+  ],
+  "license": "MIT",
+  "icon": "kingbase.png",
+  "documents": [
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "footer": [
+    "See [implementation and acceptance status]({repo}/blob/{tag}/docs/kbconnector-development-progress.md) and [compatibility scope]({repo}/blob/{tag}/README.md).",
+    "Offline tests and CI results do not establish real Kingbase server acceptance."
+  ]
+}
