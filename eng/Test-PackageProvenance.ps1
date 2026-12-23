@@ -15,10 +15,10 @@ function New-PackageFixture([string]$Id, [string]$Version, [string]$FileNameVers
     try {
         $writer = [IO.StreamWriter]::new($archive.CreateEntry("$Id.nuspec").Open())
         try {
-            $writer.Write("<package><metadata><id>$Id</id><version>$Version</version><readme>README.md</readme><license type=`"expression`">MIT</license><repository type=`"git`" url=`"https://github.com/cocosip/kbconnector-dotnet`" /></metadata></package>")
+            $writer.Write("<package><metadata><id>$Id</id><version>$Version</version><readme>README.md</readme><icon>kingbase.png</icon><license type=`"expression`">MIT</license><repository type=`"git`" url=`"https://github.com/cocosip/kbconnector-dotnet`" /></metadata></package>")
         }
         finally { $writer.Dispose() }
-        foreach ($entry in @('README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md') + @('netstandard2.0', 'netstandard2.1', 'net8.0', 'net9.0', 'net10.0' | ForEach-Object { "lib/$_/$Id.dll" })) {
+        foreach ($entry in @('README.md', 'kingbase.png', 'LICENSE', 'THIRD-PARTY-NOTICES.md') + @('netstandard2.0', 'netstandard2.1', 'net8.0', 'net9.0', 'net10.0' | ForEach-Object { "lib/$_/$Id.dll" })) {
             $entryWriter = [IO.StreamWriter]::new($archive.CreateEntry($entry).Open())
             try { $entryWriter.Write('fixture') } finally { $entryWriter.Dispose() }
         }

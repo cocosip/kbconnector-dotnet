@@ -31,6 +31,11 @@ foreach ($id in @('KingbaseConnector', 'KingbaseConnector.DependencyInjection'))
         if ([string]$metadata.readme -cne 'README.md' -or $null -eq $readme -or $readme.Length -le 0) {
             throw "The $id package must contain a README.md declared as its NuGet readme."
         }
+        $icon = $metadata.SelectSingleNode('*[local-name()="icon"]')
+        $iconEntry = $archive.GetEntry('kingbase.png')
+        if ($null -eq $icon -or $icon.InnerText -cne 'kingbase.png' -or $null -eq $iconEntry -or $iconEntry.Length -le 0) {
+            throw "The $id package must contain a kingbase.png declared as its NuGet icon."
+        }
         $license = $metadata.SelectSingleNode('*[local-name()="license"]')
         if ($null -eq $license -or $license.GetAttribute('type') -cne 'expression' -or $license.InnerText -cne 'MIT') {
             throw "The $id nuspec must declare the MIT license expression."
@@ -50,4 +55,4 @@ foreach ($id in @('KingbaseConnector', 'KingbaseConnector.DependencyInjection'))
     }
     finally { $archive.Dispose() }
 }
-Write-Host "PASS: core and DI package identities, versions, repository metadata, MIT license, READMEs, notices and five assets match $Version."
+Write-Host "PASS: core and DI package identities, versions, repository metadata, MIT license, READMEs, icons, notices and five assets match $Version."
