@@ -1,4 +1,5 @@
 using KingbaseConnector.Protocol;
+using System.Runtime.CompilerServices;
 using Xunit.Sdk;
 
 namespace KingbaseConnector.IntegrationTests;
@@ -88,20 +89,34 @@ internal static class LiveProfile
 
 internal sealed class LiveFactAttribute : FactAttribute
 {
-    public LiveFactAttribute(bool writes = false) => Skip = LiveProfile.SkipReason(writes);
+    public LiveFactAttribute(
+        bool writes = false,
+        [CallerFilePath] string? sourceFilePath = null,
+        [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipReason(writes);
 }
 
 internal sealed class LiveTheoryAttribute : TheoryAttribute
 {
-    public LiveTheoryAttribute(bool writes = false) => Skip = LiveProfile.SkipReason(writes);
+    public LiveTheoryAttribute(
+        bool writes = false,
+        [CallerFilePath] string? sourceFilePath = null,
+        [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipReason(writes);
 }
 
 internal sealed class LiveTlsTheoryAttribute : TheoryAttribute
 {
-    public LiveTlsTheoryAttribute() => Skip = LiveProfile.SkipTlsReason();
+    public LiveTlsTheoryAttribute(
+        [CallerFilePath] string? sourceFilePath = null,
+        [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipTlsReason();
 }
 
 internal sealed class LiveAuthTheoryAttribute : TheoryAttribute
 {
-    public LiveAuthTheoryAttribute() => Skip = LiveProfile.SkipAuthReason();
+    public LiveAuthTheoryAttribute(
+        [CallerFilePath] string? sourceFilePath = null,
+        [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipAuthReason();
 }

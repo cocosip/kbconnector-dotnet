@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Runtime.CompilerServices;
 using KingbaseConnector.Protocol;
 
 namespace KingbaseConnector.ProtocolTests;
@@ -27,7 +28,10 @@ public class PgTransportTests
 
     public sealed class Ipv6FactAttribute : FactAttribute
     {
-        public Ipv6FactAttribute()
+        public Ipv6FactAttribute(
+            [CallerFilePath] string? sourceFilePath = null,
+            [CallerLineNumber] int sourceLineNumber = -1)
+            : base(sourceFilePath, sourceLineNumber)
         {
             if (!Socket.OSSupportsIPv6) Skip = "IPv6 is unavailable on this test host.";
         }

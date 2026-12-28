@@ -20,7 +20,7 @@ try {
     $ciProperties = @()
     if ($ContinuousIntegration) { $ciProperties += '-p:ContinuousIntegrationBuild=true' }
     $testReporting = if ($ContinuousIntegration) {
-        @('--logger', 'trx;LogFilePrefix=offline', '--results-directory', (Join-Path (Get-Location) 'artifacts/test-results'))
+        @('--results-directory', (Join-Path (Get-Location) 'artifacts/test-results'), '--report-xunit-trx')
     } else { @() }
     $packProperties = @($ciProperties)
     if ($PackageReleaseNotes) { $packProperties += "-p:PackageReleaseNotes=$PackageReleaseNotes" }

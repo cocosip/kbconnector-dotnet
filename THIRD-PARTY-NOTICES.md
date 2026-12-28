@@ -13,7 +13,7 @@ The NuGet packages declare their runtime dependencies rather than embedding thos
 
 The `KingbaseConnector.DependencyInjection` package also depends on the matching `KingbaseConnector` package version. Inclusive minimums are centrally managed in `Directory.Packages.props`; applications may resolve newer dependencies. Transitive dependencies are declared by their owning packages and resolved by NuGet. The generated package nuspec and restore assets are authoritative.
 
-`Microsoft.NET.Test.Sdk`, `xunit` and `xunit.runner.visualstudio` are development/test tooling and are not declared runtime dependencies of either product package.
+`Microsoft.NET.Test.Sdk`, `xunit.v3` and `xunit.runner.visualstudio` are development/test tooling and are not declared runtime dependencies of either product package.
 
 ## Reference inputs
 
