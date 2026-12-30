@@ -7,5 +7,6 @@
     <Project Path="tests/KingbaseConnector.UnitTests/KingbaseConnector.UnitTests.csproj" />
     <Project Path="tests/KingbaseConnector.ProtocolTests/KingbaseConnector.ProtocolTests.csproj" />
     <Project Path="tests/KingbaseConnector.IntegrationTests/KingbaseConnector.IntegrationTests.csproj" />
+    <Project Path="tests/KingbaseConnector.DifferentialProbe/KingbaseConnector.DifferentialProbe.csproj" />
   </Folder>
 </Solution>

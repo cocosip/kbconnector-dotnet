@@ -3,5 +3,6 @@
     <ProjectReference Include="../../src/KingbaseConnector/KingbaseConnector.csproj" />
     <ProjectReference Include="../../src/KingbaseConnector.DependencyInjection/KingbaseConnector.DependencyInjection.csproj" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <Compile Include="../Shared/DifferentialProtocol.cs" Link="DifferentialProtocol.cs" />
   </ItemGroup>
 </Project>

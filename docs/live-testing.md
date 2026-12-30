@@ -67,6 +67,38 @@ record; the progress tracker contains only opaque profile IDs and sanitized
 subcase results. This privacy rule takes precedence over publishing full profile
 identity in the progress table.
 
+## Official-driver differential comparison (G08)
+
+The differential harness is an additional LIVE opt-in. Set
+`KINGBASE_TEST_DIFFERENTIAL=1` and `KINGBASE_TEST_DIFFERENTIAL_OFFICIAL` to the
+path of an existing official `Kdbndp.dll` (outside this repository), together
+with the four `KINGBASE_TEST_*` mode strings. `KINGBASE_TEST_LIVE=1` is also
+required; `KINGBASE_TEST_DIFFERENTIAL_OFFICIAL` is mandatory when the opt-in is
+enabled and a missing file fails rather than skips.
+
+Each case starts the isolated `KingbaseConnector.DifferentialProbe` process
+(`tests/KingbaseConnector.DifferentialProbe`, built for `net8.0`) once for this
+driver and once for the official driver, passing the synthetic request through
+temporary JSON files outside the repository. The official probe loads the
+inspected driver and its sibling assemblies through `AssemblyLoadContext`; the
+test only translates the connection profile to the official driver's SSL
+keywords (`SSL Mode=Require;Trust Server Certificate=true`, or `Disable` when the
+profile disables TLS). The probe references `System.Diagnostics.PerformanceCounter`
+because the inspected 4.0.x official driver initializes performance counters at
+open. Responses include driver identity, optional open SQLSTATE/error type,
+per-case success/SQLSTATE/error type, result sets, columns and normalized values;
+raw server messages and connection strings are not written or asserted.
+
+Comparison covers open outcome, per-case success or error type/SQLSTATE, result
+set and row counts, column names, normalized `GetDataTypeName` spelling (including
+typmod stripping and catalog synonyms) and typed values. The current baseline
+case set is `scalar`, `numeric-bool-unicode`, `VALUES rows`, `empty`,
+`decimal/text/int/null parameters` and a missing-table server error, run in all
+four compatibility modes. A mismatch reports the case id, field path and the
+two normalized values; official-driver defects are recorded as differences, not
+silently accepted. This is a synthetic protocol/behavior baseline, not proof of
+full API or failure-mode parity.
+
 Credential-source cases log in without an explicit password through `PGPASSFILE`, the `passfile` keyword and `PGPASSWORD`, using a temporary passfile written under the operating-system temp directory and deleted afterwards; they also require one login without any configured source to fail, which proves the file was consulted. They run in a non-parallel collection because they set process environment variables. Current cases cover four-mode bootstrap/catalog/scalar discovery and PG public
 scalar parameters, typed NULL, server-error synchronization, internal named
 statement execution/Close, public Prepare/Unprepare with value changes, shared
@@ -315,8 +347,8 @@ synchronization. Typed row events skip or replace commands and report original
 command identities/counts, including retained base event arguments. Original-NULL flags and explicit transaction rollback preserve pending DataRow changes when configured. Returned INSERT rows and accept-change policies are
 checked independently. Read-only constant queries establish adapter-owned
 connection opening/closing, including a query error. CommandBuilder and batching
-have the separate acceptance scopes below; streaming and other public
-compatibility modes remain open.
+have the separate acceptance scopes below; streaming and full other-mode
+DataAdapter acceptance remain open.
 
 
 CommandBuilder acceptance covers generated quoted/aliased CRUD (including names
@@ -332,7 +364,10 @@ generation, and rejection of ONLY/repeated/complex/no-key update projections.
 Alternate index collations and nondefault opclasses cannot authorize equality-based
 write keys. Unicode identifier generation also runs with standard_conforming_strings
 off. All fixtures are temporary; the suite does not accept ONLY generation,
-additional compatibility modes, platforms/builds or real TLS.
+platforms/builds or real TLS. Generated INSERT/UPDATE/DELETE, Fill, optimistic
+conflicts and row insert/delete acceptance are also LIVE-verified in all four
+compatibility modes; generated commands reject execution after their connection
+mode changes.
 
 DataAdapter batching acceptance covers logical sizes 0/2/257, 300-row groups
 crossing the 256-command physical boundary, byte/value snapshots, explicit and
@@ -359,7 +394,7 @@ Mode-specific cases keep Oracle q strings, MySQL backtick/hash bodies and SQL
 Server brackets out of parameter binding. Temporary-table batches independently
 check stored updates and rollback; SQL Server additionally rolls back to a
 savepoint through ROLLBACK TRANSACTION name and keeps its provider transaction.
-Cached PG-generated writes reject after reopening the same connection in each
+Cached generated writes reject after reopening the same connection in each
 other mode, through direct, per-row and batched adapter paths, before changing
 the target fixture.
 

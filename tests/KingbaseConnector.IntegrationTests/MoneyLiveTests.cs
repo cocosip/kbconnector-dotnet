@@ -136,6 +136,75 @@ public sealed class MoneyLiveTests
         Assert.Equal(-1.5m, Convert.ToDecimal(await check.ExecuteScalarAsync(token), System.Globalization.CultureInfo.InvariantCulture));
     });
 
+    [LiveTheory(true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql, "en_GB.UTF-8", "£1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.Oracle, "en_GB.UTF-8", "£1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.MySql, "en_GB.UTF-8", "£1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.SqlServer, "en_GB.UTF-8", "£1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql, "zh_CN.UTF-8", "￥1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.Oracle, "zh_CN.UTF-8", "￥1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.MySql, "zh_CN.UTF-8", "￥1,234.56")]
+    [InlineData(KingbaseCompatibilityMode.SqlServer, "zh_CN.UTF-8", "￥1,234.56")]
+    public Task SymbolLocalizedMoneyParsesAndFormatsInEveryMode(KingbaseCompatibilityMode mode, string locale, string expected) =>
+        LiveProfile.Run(mode, async (settings, token) =>
+        {
+            await using var connection = await Open(settings, token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await Execute(connection, "SET LOCAL lc_monetary = '" + locale + "'", token);
+            await using (var command = new KingbaseCommand(
+                "SELECT CAST('1234.56' AS pg_catalog.money), CAST('-12.50' AS pg_catalog.money), " +
+                "CAST(CAST('1234.56' AS pg_catalog.money) AS pg_catalog.text)", connection))
+            await using (var reader = await command.ExecuteReaderAsync(token))
+            {
+                Assert.True(await reader.ReadAsync(token));
+                Assert.Equal(1234.56m, reader.GetDecimal(0));
+                Assert.Equal(-12.50m, reader.GetDecimal(1));
+                Assert.Equal(expected, reader.GetString(2));
+            }
+            await transaction.RollbackAsync(token);
+        });
+
+    [LiveTheory(true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task MoneyDomainReadsAndBindsInEveryMode(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        await using var connection = await Open(settings, token);
+        var schema = "kb_money_domain_" + Guid.NewGuid().ToString("N")[..8];
+        await Execute(connection, "CREATE SCHEMA " + schema, token);
+        try
+        {
+            await Execute(connection, "CREATE DOMAIN " + schema + ".kb_money AS pg_catalog.money", token);
+            await connection.ReloadTypesAsync(token);
+            await Execute(connection, "CREATE TEMPORARY TABLE kb_money_domain_t(id int, m " + schema + ".kb_money)", token);
+            await Execute(connection, "INSERT INTO kb_money_domain_t VALUES(1, CAST('1234.56' AS pg_catalog.money)),(2, NULL)", token);
+            await using (var insert = new KingbaseCommand("INSERT INTO kb_money_domain_t VALUES(:id, :m)", connection))
+            {
+                insert.Parameters.AddWithValue("id", 3);
+                insert.Parameters.Add(new KingbaseParameter("m", 9.99m) { DataTypeName = schema + ".kb_money" });
+                Assert.Equal(1, await insert.ExecuteNonQueryAsync(token));
+            }
+            await using var command = new KingbaseCommand("SELECT id, m FROM kb_money_domain_t ORDER BY id", connection);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(1234.56m, reader.GetDecimal(1));
+            Assert.True(await reader.ReadAsync(token));
+            Assert.True(reader.IsDBNull(1));
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(9.99m, reader.GetDecimal(1));
+            Assert.False(await reader.ReadAsync(token));
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await using var cleanupConnection = new KingbaseConnection(settings.ConnectionString);
+            await cleanupConnection.OpenAsync(cleanup.Token);
+            await Execute(cleanupConnection, "DROP SCHEMA IF EXISTS " + schema + " CASCADE", cleanup.Token);
+        }
+    });
+
     static async Task Execute(KingbaseConnection connection, string sql, CancellationToken token)
     {
         await using var command = new KingbaseCommand(sql, connection);

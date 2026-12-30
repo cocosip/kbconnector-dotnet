@@ -31,11 +31,11 @@ public sealed class CompatibilityExecutionLiveTests
             setup.CommandText = "CREATE TEMP TABLE kb_live_cached_builder(id pg_catalog.int4 PRIMARY KEY,value pg_catalog.text)";
             await setup.ExecuteNonQueryAsync(token);
             setup.CommandText = "INSERT INTO kb_live_cached_builder VALUES(1,'old')"; await setup.ExecuteNonQueryAsync(token);
-            if (size == 0) Assert.Contains("PG-generated", Assert.Throws<NotSupportedException>(() => update.ExecuteNonQuery()).Message);
+            if (size == 0) Assert.Contains("compatibility mode they were created for", Assert.Throws<NotSupportedException>(() => update.ExecuteNonQuery()).Message);
             else
             {
                 table.Rows[0]["value"] = "changed"; adapter.UpdateBatchSize = size;
-                Assert.Equal(0, adapter.Update(table)); Assert.Contains("PG-generated", table.Rows[0].RowError);
+                Assert.Equal(0, adapter.Update(table)); Assert.Contains("compatibility mode they were created for", table.Rows[0].RowError);
                 Assert.Equal(DataRowState.Modified, table.Rows[0].RowState);
             }
             setup.CommandText = "SELECT value FROM kb_live_cached_builder WHERE id=1";

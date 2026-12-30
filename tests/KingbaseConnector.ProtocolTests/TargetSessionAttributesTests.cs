@@ -220,4 +220,45 @@ public sealed class TargetSessionAttributesTests
         Assert.Contains("invalid role probe result", error.Message, StringComparison.Ordinal);
         await peer.WaitAsync(guard.Token);
     }
+
+    [Fact]
+    public async Task StrictTargetRetiresAPooledPhysicalSessionAfterPostOpenMismatch()
+    {
+        using var listener = Listen();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var settings = Settings(KingbaseTargetSessionAttributes.Primary, Port(listener));
+        settings.Pooling = true;
+        using var connection = new KingbaseConnection(settings.ConnectionString);
+        var peer = Task.Run(async () =>
+        {
+            using (var client = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = client.GetStream())
+            {
+                await HandshakeAndRoleAsync(stream, "f", "off", guard.Token);
+                Assert.Contains("FROM sys_catalog.sys_type", await ReadQueryAsync(stream, guard.Token));
+                await stream.WriteAsync(Catalog(), guard.Token);
+                await PgSessionResetTests.Capture(stream, guard.Token);
+                Assert.Equal("SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_setting('transaction_read_only')",
+                    await ReadQueryAsync(stream, guard.Token));
+                await stream.WriteAsync(Join(Description(2, 25, -1), Row(["t", "off"]), Complete(), Ready()), guard.Token);
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], guard.Token));
+            }
+            using (var client = await listener.AcceptTcpClientAsync(guard.Token))
+            using (var stream = client.GetStream())
+            {
+                await HandshakeAndRoleAsync(stream, "f", "off", guard.Token);
+                Assert.Contains("FROM sys_catalog.sys_type", await ReadQueryAsync(stream, guard.Token));
+                await stream.WriteAsync(Catalog(), guard.Token);
+                await PgSessionResetTests.Capture(stream, guard.Token);
+            }
+        }, guard.Token);
+        await connection.OpenAsync(guard.Token);
+        using (var command = new KingbaseCommand("SELECT 42", connection))
+            await Assert.ThrowsAsync<IOException>(() => command.ExecuteScalarAsync(guard.Token));
+        connection.Close();
+        await connection.OpenAsync(guard.Token);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        connection.Close();
+        await peer.WaitAsync(guard.Token);
+    }
 }

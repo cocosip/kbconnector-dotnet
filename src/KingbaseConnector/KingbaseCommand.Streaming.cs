@@ -55,8 +55,7 @@ public sealed partial class KingbaseCommand
             else
             {
             await session.ValidateTargetRoleAsync(caller).ConfigureAwait(false);
-            if (RequiresPgMetadata && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
-                throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
+            EnsureGeneratedMode(session);
             var queries = session.Queries;
             bool? conforming = queries.Parameters.TryGetValue("standard_conforming_strings", out var status)
                 ? status switch { "on" => true, "off" => false, _ => null } : null;

@@ -20,7 +20,7 @@ public sealed class KingbaseBatchCommand
     internal PgPreparedStatement? Prepared { get; set; }
     internal long PreparedGeneration { get; set; }
     internal bool ProcedureCall { get; set; }
-    internal bool RequiresPgMetadata { get; set; }
+    internal KingbaseCompatibilityMode? RequiredCompatibilityMode { get; set; }
     internal int Affected = -1;
     bool _binaryResults;
     public KingbaseBatchCommand() { }

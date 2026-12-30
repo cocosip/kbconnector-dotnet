@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/KingbaseConnector/KingbaseConnector.csproj" />
+    <ProjectReference Include="../KingbaseConnector.DifferentialProbe/KingbaseConnector.DifferentialProbe.csproj" ReferenceOutputAssembly="false" />
     <Compile Include="../Shared/TlsTestCertificates.cs" Link="TlsTestCertificates.cs" />
+    <Compile Include="../Shared/DifferentialProtocol.cs" Link="DifferentialProtocol.cs" />
   </ItemGroup>
 </Project>

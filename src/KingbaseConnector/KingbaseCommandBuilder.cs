@@ -10,10 +10,11 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace KingbaseConnector;
 
-/// <summary>Generates commands for proven direct PG table projections.</summary>
+/// <summary>Generates commands for proven direct table projections in every PG-wire compatibility mode.</summary>
 public sealed class KingbaseCommandBuilder : DbCommandBuilder
 {
     DataTable? _refreshSnapshot;
+    KingbaseCompatibilityMode? _requiredMode;
     bool _namesGenerated;
     bool _refreshNames;
     bool _only;
@@ -497,7 +498,7 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     protected override DbCommand InitializeCommand(DbCommand? command)
     {
         var result = base.InitializeCommand(command);
-        ((KingbaseCommand)result).RequiresPgMetadata = true;
+        ((KingbaseCommand)result).RequiredCompatibilityMode = _requiredMode;
         // BCL regeneration can rename parameters in an order that temporarily duplicates existing names.
         result.Parameters.Clear();
         return result;
@@ -516,6 +517,8 @@ public sealed class KingbaseCommandBuilder : DbCommandBuilder
     }
     protected override DataTable GetSchemaTable(DbCommand sourceCommand)
     {
+        if (sourceCommand.Connection is KingbaseConnection sourceConnection && sourceConnection.EffectiveCompatibilityMode is { } mode)
+            _requiredMode = mode;
         if (_refreshSnapshot is { } snapshot) return snapshot;
         var schema = base.GetSchemaTable(sourceCommand) ?? throw new InvalidOperationException("Command generation requires column metadata.");
         // An ONLY projection keeps generated UPDATE/DELETE on the named relation instead of its inheritance children.

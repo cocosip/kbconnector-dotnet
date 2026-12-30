@@ -50,8 +50,8 @@ internal sealed partial class KingbaseReaderExecution
         }
         token.ThrowIfCancellationRequested(); ValidateSession();
         var command = _batchCommands![_batchIndex];
-        if (command.RequiresPgMetadata && _session!.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
-            throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
+        if (command.RequiredCompatibilityMode is { } required && _session!.Identity.EffectiveMode != required)
+            throw new NotSupportedException("Generated commands require the compatibility mode they were created for.");
         if (_transaction is not null && !_connection.OwnsTransaction(_transaction)) throw new InvalidOperationException("The batch transaction is no longer active on this connection.");
         if (command.CommandType is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))
             throw new NotSupportedException("Only Text, StoredProcedure and TableDirect batch commands are implemented.");

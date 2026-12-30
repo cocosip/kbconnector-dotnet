@@ -80,6 +80,10 @@ public sealed partial class KingbaseConnection : DbConnection
             }
         }
     }
+    internal KingbaseCompatibilityMode? EffectiveCompatibilityMode
+    {
+        get { lock (_sync) return _session?.Identity.EffectiveMode; }
+    }
     public override ConnectionState State { get { lock (_sync) return _state; } }
     protected override DbProviderFactory DbProviderFactory => KingbaseFactory.Instance;
     public override void Open() => OpenAsync(CancellationToken.None).GetAwaiter().GetResult();

@@ -24,8 +24,8 @@ public sealed partial class KingbaseCommand
             try
             {
                 checkCancellation(); checkMode();
-                if (command.RequiresPgMetadata && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
-                    throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
+                if (command.RequiredCompatibilityMode is { } required && session.Identity.EffectiveMode != required)
+                    throw new NotSupportedException("Generated commands require the compatibility mode they were created for.");
                 if (transaction is not null && !connection.OwnsTransaction(transaction))
                     throw new InvalidOperationException("The batch transaction is no longer active on this connection.");
                 if (command.CommandType is not (CommandType.Text or CommandType.StoredProcedure or CommandType.TableDirect))

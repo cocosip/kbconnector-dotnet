@@ -225,17 +225,20 @@ public sealed class SystemTransactionLiveTests
     public Task ExpiredScopeRollsBackAndLeavesTheConnectionUsable(KingbaseCompatibilityMode mode) =>
         LiveProfile.Run(mode, (settings, token) => WithTable(settings, mode, async (admin, table) =>
         {
+            using var connection = new KingbaseConnection(settings.ConnectionString);
+            // Open outside the short-lived scope so connection setup and pool/catalog initialization cannot
+            // consume the expiry budget under parallel LIVE load; enlist explicitly before the insert.
+            await connection.OpenAsync(token);
             var options = new TransactionOptions
             {
                 IsolationLevel = IsolationLevel.ReadCommitted,
-                Timeout = TimeSpan.FromMilliseconds(500)
+                Timeout = TimeSpan.FromSeconds(1)
             };
             var scope = new TransactionScope(TransactionScopeOption.Required, options, TransactionScopeAsyncFlowOption.Enabled);
             var disposed = false;
             try
             {
-                using var connection = new KingbaseConnection(settings.ConnectionString);
-                await connection.OpenAsync(token);
+                connection.EnlistTransaction(Transaction.Current);
                 await Execute(connection, $"INSERT INTO {table} (id) VALUES (70)", token);
                 var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
                 while (Transaction.Current!.TransactionInformation.Status == TransactionStatus.Active &&

@@ -218,6 +218,40 @@ public sealed class CommandBuilderLiveTests
         Assert.Equal(1, Convert.ToInt32(await Scalar(connection, "SELECT count(*) FROM ONLY kb_only_child", token)));
     });
 
+    [LiveTheory(writes: true)]
+    [InlineData(KingbaseCompatibilityMode.PostgreSql)]
+    [InlineData(KingbaseCompatibilityMode.Oracle)]
+    [InlineData(KingbaseCompatibilityMode.MySql)]
+    [InlineData(KingbaseCompatibilityMode.SqlServer)]
+    public Task BuilderGeneratesAndExecutesCrudCommandsInEveryMode(KingbaseCompatibilityMode mode) => LiveProfile.Run(mode, async (settings, token) =>
+    {
+        using var connection = new KingbaseConnection(settings.ConnectionString); await connection.OpenAsync(token);
+        await Scalar(connection, "CREATE TEMP TABLE kb_builder_mode(id int PRIMARY KEY, value varchar(20))", token);
+        await Scalar(connection, "INSERT INTO kb_builder_mode VALUES(1,'old'),(2,'two')", token);
+        using var select = new KingbaseCommand("SELECT id,value FROM kb_builder_mode ORDER BY id", connection);
+        using var adapter = new KingbaseDataAdapter(select);
+        using var builder = new KingbaseCommandBuilder(adapter);
+        using var table = new DataTable();
+        Assert.Equal(2, adapter.Fill(table));
+        table.Rows[0]["value"] = "new";
+        table.Rows[1].Delete();
+        var added = table.NewRow();
+        added["id"] = 3; added["value"] = "three";
+        table.Rows.Add(added);
+        Assert.Equal(3, adapter.Update(table));
+        var rows = new List<(int Id, string Value)>();
+        using (var check = new KingbaseCommand("SELECT id,value FROM kb_builder_mode ORDER BY id", connection))
+        using (var reader = await check.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token)) rows.Add((reader.GetInt32(0), reader.GetString(1)));
+        Assert.Equal(new[] { (1, "new"), (3, "three") }, rows);
+        // Generated commands honor optimistic concurrency when the underlying row changed.
+        using var changed = new KingbaseCommand("UPDATE kb_builder_mode SET value='concurrent' WHERE id=1", connection);
+        await changed.ExecuteNonQueryAsync(token);
+        table.AcceptChanges();
+        table.Rows[0]["value"] = "local";
+        Assert.Throws<DBConcurrencyException>(() => adapter.Update(table));
+    });
+
     static async Task<object?> Scalar(KingbaseConnection connection, string sql, CancellationToken token)
     { using var command = new KingbaseCommand(sql, connection); return await command.ExecuteScalarAsync(token); }
 }

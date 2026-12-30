@@ -54,6 +54,9 @@ internal static class LiveProfile
     internal static string? SkipAuthReason() =>
         SkipTlsReason() ?? (Environment.GetEnvironmentVariable("KINGBASE_TEST_AUTH") != "1" ? "LIVE authentication profiles not enabled." : null);
 
+    internal static string? SkipDifferentialReason() =>
+        SkipReason(false) ?? (Environment.GetEnvironmentVariable("KINGBASE_TEST_DIFFERENTIAL") != "1" ? "LIVE differential testing not enabled." : null);
+
     internal static async Task RunAuth(KingbaseCompatibilityMode mode, string method,
         Func<KingbaseConnectionStringBuilder, CancellationToken, Task> action)
     {
@@ -119,4 +122,20 @@ internal sealed class LiveAuthTheoryAttribute : TheoryAttribute
         [CallerFilePath] string? sourceFilePath = null,
         [CallerLineNumber] int sourceLineNumber = -1)
         : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipAuthReason();
+}
+
+internal sealed class LiveDifferentialFactAttribute : FactAttribute
+{
+    public LiveDifferentialFactAttribute(
+        [CallerFilePath] string? sourceFilePath = null,
+        [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipDifferentialReason();
+}
+
+internal sealed class LiveDifferentialTheoryAttribute : TheoryAttribute
+{
+    public LiveDifferentialTheoryAttribute(
+        [CallerFilePath] string? sourceFilePath = null,
+        [CallerLineNumber] int sourceLineNumber = -1)
+        : base(sourceFilePath, sourceLineNumber) => Skip = LiveProfile.SkipDifferentialReason();
 }

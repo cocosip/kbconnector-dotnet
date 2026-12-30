@@ -18,7 +18,7 @@ public sealed partial class KingbaseCommand : DbCommand
     internal object SyncRoot => _sync;
     internal Action<IReadOnlyList<PgTextResult>, PgTypeCatalog>? ValidateResultSchema { get; set; }
     internal (Stopwatch Elapsed, long Budget)? SharedDeadline { get; set; }
-    internal bool RequiresPgMetadata { get; set; }
+    internal KingbaseCompatibilityMode? RequiredCompatibilityMode { get; set; }
     internal KingbaseCommand(KingbaseBatch batch) => _batch = batch;
     KingbaseConnection? _connection;
     KingbaseTransaction? _transaction;
@@ -382,8 +382,7 @@ public sealed partial class KingbaseCommand : DbCommand
             writeAttempts = queries.WriteAttempts;
             CheckMode();
             await session.ValidateTargetRoleAsync(linked.Token).ConfigureAwait(false);
-            if (RequiresPgMetadata && session.Identity.EffectiveMode != KingbaseCompatibilityMode.PostgreSql)
-                throw new NotSupportedException("PG-generated commands require PostgreSql compatibility mode.");
+            EnsureGeneratedMode(session);
             if (batchCommands is not null)
             {
                 reader = await ExecuteBatchOwnedAsync(batchCommands, operation, behavior, connection, session, generation,
@@ -730,6 +729,12 @@ public sealed partial class KingbaseCommand : DbCommand
             owned?.Dispose();
         }
         base.Dispose(disposing);
+    }
+
+    internal void EnsureGeneratedMode(PgPhysicalSession session)
+    {
+        if (RequiredCompatibilityMode is { } required && session.Identity.EffectiveMode != required)
+            throw new NotSupportedException("Generated commands require the compatibility mode they were created for.");
     }
 
     async Task EnsureOwnedConnectionAsync(CancellationToken caller)
