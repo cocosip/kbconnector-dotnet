@@ -8,9 +8,9 @@ Official Kingbase JDBC (`kingbase8`/PostgreSQL JDBC) and ADO.NET (`Kdbndp`) driv
 
 ## Current status at a glance
 
-- **Core ADO.NET surface implemented**: connections (sync/async), commands, parameters, readers, typed results, local transactions, savepoints, DataAdapters, CommandBuilder and `GetSchema` over PG-wire in the four compatibility modes.
-- **Opt-in extensions implemented**: built-in pooling, automatic preparation and binary results, batches, text/typed/raw binary COPY, LOBs, LISTEN/NOTIFY, refcursors, output parameters, `TransactionScope` enlistment, `KingbaseDataSource` and dependency injection integration, and diagnostics (`EventListener`/Activity/Meter).
-- **Live evidence is narrow**: four compatibility modes on one private V9 deployment, Windows x64, `net8.0`/`net9.0`/`net10.0`. Earlier/other server builds, non-Windows runtimes, high availability, stress and full release-gate acceptance remain open.
+- **Core ADO.NET surface implemented**: connections (sync/async), commands, parameters, readers, typed results, local transactions, savepoints, DataAdapters, CommandBuilder (generated CRUD in all four compatibility modes) and `GetSchema` over PG-wire in the four compatibility modes.
+- **Opt-in extensions implemented**: built-in pooling, automatic preparation and binary results, batches, text/typed/raw binary COPY, LOBs, LISTEN/NOTIFY, refcursors, output parameters, `TransactionScope` enlistment, `KingbaseDataSource` and dependency injection integration, diagnostics (`EventListener`/Activity/Meter), and an isolated official-driver differential probe.
+- **Live evidence is narrow**: four compatibility modes on one private V9 deployment, Windows x64, `net8.0`/`net9.0`/`net10.0`, including an opt-in synthetic differential baseline against the official driver. Earlier/other server builds, non-Windows runtimes, high availability, stress and full release-gate acceptance remain open.
 - **Recorded limits**: `ReturnValue` is unsupported; SQL Server `CALL` has no INOUT row or return code; GSS/SSPI, SM4 and two-phase/distributed transactions are not implemented; some typed binary layouts and extension families remain on the text path. Details and evidence live in the tracker and feature guide.
 
 ## Documents

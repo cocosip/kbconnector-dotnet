@@ -148,6 +148,8 @@ The repository requires an SDK that supports `net10.0` and `.slnx`, plus the .NE
 
 This restores, builds, runs the offline tests, packs both packages and checks their assets. Tests do not contact a database by default. Real-server tests are opt-in and configured through process environment variables; see the [live testing guide](docs/live-testing.md).
 
+The optional official-driver differential baseline is a separate LIVE opt-in and requires a private `KINGBASE_TEST_DIFFERENTIAL_OFFICIAL` DLL path; see the same guide for its environment variables and comparison scope.
+
 ## Documentation
 
 | Document | Contents |

@@ -3,9 +3,9 @@
 The [workflow](../.github/workflows/ci-cd.yml) follows the shared connector conventions used by
 `obconnector-dotnet` and `opengauss-connector-dotnet`. The version comes only from
 `Directory.Build.props`; use a standard `major.minor.patch` version with an optional prerelease suffix
-such as `0.3.0-preview.1`. The repository has no `global.json`; the default SDK line is .NET 10. CI
-installs the .NET 8, 9 and 10 SDK lines on both operating systems, whose runtimes run the tests and
-package consumers.
+such as `0.3.0-preview.1`. The repository `global.json` selects the Microsoft.Testing.Platform test
+runner and does not pin an SDK version; the default SDK line is .NET 10. CI installs the .NET 8, 9 and
+10 SDK lines on both operating systems, whose runtimes run the tests and package consumers.
 
 | Trigger | Validation | Publication |
 | --- | --- | --- |
@@ -71,8 +71,11 @@ repositories; only `release.json` differs.
 
 ## Preparing a release
 
-1. Update `<Version>` in `Directory.Build.props`.
-2. Run `./eng/verify.ps1 -ContinuousIntegration`, review the change, and commit on `master`.
+1. Update `<Version>` in `Directory.Build.props` and align the maintained documentation with the
+   release. Add or update `docs/release-notes/<version>.md` when version-specific release notes are
+   needed; the generator includes it verbatim after the install commands.
+2. Run `./eng/Test-ReleaseNotes.ps1`, `./eng/Test-PackageProvenance.ps1` and
+   `./eng/verify.ps1 -ContinuousIntegration`, review the change, and commit on `master`.
 3. Wait for the `master` push workflow to pass; it packs and verifies the packages before any tag exists.
 4. Create and push an annotated or lightweight tag equal to the version, optionally prefixed with a
    lowercase `v`, at that commit. Publishing the tag runs the workflow; a version with a prerelease
